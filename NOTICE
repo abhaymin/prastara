@@ -35,6 +35,15 @@ It also carries, ported to Rust (crates/strata-media/src/acestep, parler_hf.rs):
 - The loading of Parler-TTS mini multilingual v1.1 (Apache-2.0, Hugging Face) and Indic Parler-TTS (Apache-2.0,
   AI4Bharat) into candle's Parler model; their weights and Flan-T5's tokenizer (Apache-2.0, Google) are downloaded on
   request.
+- OmniVoice (crates/strata-media/src/omnivoice.rs): the generation (prompt layout, iterative masked decoding with
+  classifier-free guidance, the time-step schedule, the rule-based duration estimate, the voice-design tags) ported to
+  Rust from k2-fsa/OmniVoice (https://github.com/k2-fsa/OmniVoice, Apache-2.0, Copyright 2026 Xiaomi Corp., commit
+  4d5ed0f). Its weights are CC-BY-NC-4.0 (non-commercial) and are not shipped; Prastara marks the model non-commercial
+  and private.
+- The Higgs Audio v2 audio tokenizer (crates/strata-media/src/higgs_codec.rs): written from the structure of
+  transformers' HiggsAudioV2TokenizerModel, DAC and HuBERT modules (Apache-2.0, The HuggingFace Team). Its weights
+  (bosonai/higgs-audio-v2-tokenizer, Boson AI) are under the Boson Higgs Audio 2 Community License, are not shipped and
+  are used only through OmniVoice.
 
 The coding-agent setup (crates/am2strata/src/agents.rs: `am2strata-run agent` start/setup/reset and `agentrun`,
 Settings › Connect) is modelled on Unsloth's `unsloth start` (https://github.com/unslothai/unsloth, Apache-2.0,

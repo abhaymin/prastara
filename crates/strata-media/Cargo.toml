@@ -39,6 +39,8 @@ base64 = "0.22"
 candle-core = { package = "candle-core-mold", git = "https://github.com/utensils/candle.git", rev = "bf2cd29a791dbc053df826b4377d092c3809d17f" }
 candle-nn = { package = "candle-nn-mold", git = "https://github.com/utensils/candle.git", rev = "bf2cd29a791dbc053df826b4377d092c3809d17f" }
 candle-transformers = { package = "candle-transformers-mold", git = "https://github.com/utensils/candle.git", rev = "bf2cd29a791dbc053df826b4377d092c3809d17f" }
+# the Unicode categories OmniVoice's duration estimate reads (already in the build through tokenizers)
+unicode_categories = "0.1"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 # ONNX Runtime 1.23 (API 23), opened with dlopen when an ONNX model loads
@@ -48,6 +50,10 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "fla
 [[bin]]
 name = "am2strata-media"
 path = "src/bin/am2strata-media.rs"
+
+[[bin]]
+name = "am2strata-omnivoice"
+path = "src/bin/am2strata-omnivoice.rs"
 
 [[bin]]
 name = "am2strata-textgate"

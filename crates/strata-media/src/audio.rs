@@ -72,7 +72,17 @@ pub const CATALOG: &[Entry] = &[
     Entry { name: "indic-parler-tts", display: "Indic Parler-TTS", repo: "ai4bharat/indic-parler-tts", task: "tts",
             about: "text to speech in Hindi and 20 Indian languages; the voice is described in words. Gated: accept its terms on Hugging Face first",
             licence: "Apache-2.0", size_gb: 3.75, family: "parler-tts-hf", files: HF3, extra: FLAN_T5, languages: INDIC_LANGUAGES },
+    // OmniVoice (Vani): its weights are CC-BY-NC-4.0 and its codec under the Boson Higgs Audio 2 Community License, so it
+    // is non-commercial and private; its files are a folder of their own (omnivoice::find_dir), not the HF cache
+    Entry { name: "omnivoice", display: "OmniVoice (non-commercial)", repo: "k2-fsa/OmniVoice", task: "tts",
+            about: "text to speech in 600+ languages (Hindi, Malayalam, Tamil and the other Indic ones) in the voice of a short clip, or a voice designed from tags; CC-BY-NC weights: private, not for monetised use",
+            licence: "CC-BY-NC-4.0", size_gb: 3.27, family: "omnivoice", files: OMNIVOICE, extra: &[], languages: OMNIVOICE_LANGUAGES },
 ];
+
+const OMNIVOICE: &[&str] = &["model.safetensors", "tokenizer.json", "config.json", "audio_tokenizer/model.safetensors", "audio_tokenizer/config.json"];
+/// The languages Vani offers OmniVoice for (it reads 600+; these are the ones named in the app)
+const OMNIVOICE_LANGUAGES: &[&str] = &["en", "hi", "ml", "ta", "te", "bn", "mr", "gu", "kn", "pa", "or", "as", "ne", "ur", "sa",
+    "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ar", "tr", "ja", "ko", "zh", "sw"];
 
 /// A language's English name ("Hindi" for "hi"); the code when it is not known here.
 pub fn language_name(code: &str) -> String {
@@ -160,6 +170,11 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn local(e: &Entry) -> Option<Vec<PathBuf>> {
+    if e.family == "omnivoice" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::omnivoice::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
     let cache = hf_hub::Cache::new(cache_dir());
     let repo = cache.model(e.repo.to_string());
     let mut files: Vec<PathBuf> = e.files.iter().map(|f| repo.get(f)).collect::<Option<_>>()?;
@@ -176,6 +191,11 @@ pub fn voices_dir() -> PathBuf {
 
 /// The model's whole Hugging Face cache folder (blobs, snapshots, refs): what removing it deletes.
 pub fn folder(e: &Entry) -> PathBuf {
+    if e.family == "omnivoice" {
+        if let Some(d) = crate::omnivoice::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
     cache_dir().join(format!("models--{}", e.repo.replace('/', "--")))
 }
 
@@ -294,6 +314,7 @@ pub fn list() -> Vec<Value> {
                      else if !e.languages.is_empty() { json!(e.languages.iter().map(|c| json!({"code": c, "name": language_name(c)})).collect::<Vec<_>>()) }
                      else { Value::Null },
         "gated": e.name == "indic-parler-tts",
+        "private": e.family == "omnivoice",
         "runtime": if e.family == "chatterbox" { json!("onnx") } else { json!("candle") },
     })).collect()
 }
