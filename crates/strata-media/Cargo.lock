@@ -3809,6 +3809,7 @@ dependencies = [
  "mp4",
  "openh264",
  "ort",
+ "rustfft",
  "serde",
  "serde_json",
  "symphonia",

@@ -1161,10 +1161,11 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
           <button type="button" role="tab" data-vn-step="dub" aria-selected="false"><span>Dub</span></button>
           <button type="button" role="tab" data-vn-step="transcribe" aria-selected="false"><span>Transcribe</span></button>
           <button type="button" role="tab" data-vn-step="audiobook" aria-selected="false"><span>Audiobook</span></button>
+          <button type="button" role="tab" data-vn-step="dictate" aria-selected="false"><span>Dictation</span></button>
           <button type="button" role="tab" data-vn-step="voices" aria-selected="false"><span>Voice library</span></button>
           <button type="button" role="tab" data-vn-step="engines" aria-selected="false"><span>Engines and licences</span></button>
         </div>
-        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook …</code></p>
+        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook|dictate …</code></p>
       </nav>
       <main class="ws-work vn-work" id="vn-work">
         <div class="msg-error" id="vn-error" hidden></div>
@@ -1222,6 +1223,10 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
             <div class="ws-form">
               <div class="ws-field"><label class="st-label" for="vn-u-file">Speech to dub (WAV, MP3, …)</label><input class="st-input" type="file" id="vn-u-file" accept="audio/*,video/mp4"></div>
               <div class="ws-field"><label class="st-label" for="vn-u-bg">Music or background to keep (optional)</label><input class="st-input" type="file" id="vn-u-bg" accept="audio/*"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-diarize"> Several speakers: a voice each</label>
+                <input class="st-input" id="vn-u-voices" placeholder="S1=Asha, S2=laura (the rest: the voice below)"></div>
+              <div class="ws-field"><label class="ws-check small" title="Needs a separation model that is not downloaded yet"><input type="checkbox" id="vn-u-isolate" disabled> Separate the voice from the music first</label>
+                <span class="muted small">Needs a vocal-separation model (not downloaded yet). Until then give the music as the background.</span></div>
               <div class="ws-field ws-field--wide"><label class="st-label" for="vn-u-lines">Your own translation (optional: one line per heard line)</label>
                 <textarea class="st-input" id="vn-u-lines" rows="3" placeholder="Left empty: the loaded model translates"></textarea></div>
             </div>
@@ -1239,6 +1244,8 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
                 <select class="st-input" id="vn-t-format"><option value="text">Text</option><option value="srt">Subtitles (SRT)</option>
                   <option value="vtt">Subtitles (WebVTT)</option><option value="verbose_json">JSON with times</option></select></div>
               <div class="ws-field"><label class="st-label" for="vn-t-lang">Language</label><input class="st-input" id="vn-t-lang" placeholder="auto (or hi, ml, ta …)"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-t-diarize"> Name the speakers (S1, S2 …)</label>
+                <input class="st-input" id="vn-t-speakers" type="number" min="1" max="10" placeholder="How many (blank: find out)"></div>
             </div>
             <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="transcribe">Transcribe</button></div>
             <pre class="ws-cmd vn-out" id="vn-t-out" hidden></pre>
@@ -1256,6 +1263,24 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
             </div>
             <div class="ws-form vn-common" data-vn-common="audiobook"></div>
             <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="audiobook">Make the audiobook</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="dictate" hidden>
+          <header class="ws-panel__head"><h3>Dictation</h3><p class="muted">Hold the button (or hold <kbd>Alt</kbd>+<kbd>Space</kbd> anywhere in the app) and speak; Whisper writes as you talk, over the live connection. Let go and the text goes into the chat box, or is copied.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-x-model">Speech-to-text model</label><select class="st-input" id="vn-x-model"></select></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-lang">Language</label><input class="st-input" id="vn-x-lang" placeholder="auto (or hi, ml, ta …)" list="vn-langs"></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-to">When you let go</label>
+                <select class="st-input" id="vn-x-to"><option value="chat">Put it in the chat box</option><option value="copy">Copy it</option><option value="here">Keep it here</option></select></div>
+            </div>
+            <div class="vn-ptt"><button type="button" class="st-btn st-btn--primary vn-ptt__btn" id="vn-x-btn" aria-pressed="false">
+              <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-mic"/></svg><span>Hold to talk</span></button>
+              <span class="muted small" id="vn-x-state"></span></div>
+            <textarea class="st-input" id="vn-x-text" rows="5" placeholder="What you say appears here."></textarea>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="vn-x-copy">Copy</button>
+              <button type="button" class="st-btn st-btn--secondary" id="vn-x-chat">Send to the chat box</button></div>
           </div>
         </section>
 

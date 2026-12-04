@@ -104,11 +104,21 @@
       const lines = el("vn-u-lines").value.split("\n").map((l) => l.trim()).filter(Boolean);
       if (lines.length) b.lines = lines;
       if (!b.language) throw new Error("Say which language to dub into");
+      if (el("vn-u-diarize").checked) {
+        b.diarize = true;
+        const voices = {};
+        for (const pair of val("vn-u-voices").split(",")) {
+          const [k, v] = pair.split("=").map((x) => (x || "").trim());
+          if (k && v) voices[k.toUpperCase()] = v;
+        }
+        if (Object.keys(voices).length) b.voices = voices;
+      }
     }
     if (kind === "transcribe") {
       b.audio = await file("vn-t-file", "the audio");
       b.format = el("vn-t-format").value;
       if (val("vn-t-lang")) b.language = val("vn-t-lang");
+      if (el("vn-t-diarize").checked) { b.diarize = true; if (+val("vn-t-speakers") > 0) b.speakers = +val("vn-t-speakers"); }
     }
     if (kind === "audiobook") {
       b.title = val("vn-a-title") || "Audiobook";
@@ -215,6 +225,9 @@
       state = v;
       el("vn-consent-text").textContent = v.consent || "Only clone voices you have permission to use.";
       for (const k of ["speak", "clone", "design", "dub", "audiobook"]) common(k);
+      const stt = state.engines.filter((e) => e.task === "stt" && e.downloaded);
+      el("vn-x-model").innerHTML = stt.map((e) => `<option value="${esc(e.name)}"${e.name === "whisper-base" ? " selected" : ""}>${esc(e.display_name || e.name)}</option>`).join("");
+
       renderVoices();
       renderEngines();
       fail(v.available === false ? new Error("The media engine is not built on this server: Vani needs it") : null);
@@ -273,6 +286,77 @@
     }
   }
 
+  // ------------------------------------------------------------------ dictation: push to talk, live Whisper over the live channel
+  const ptt = {rec: null, chunks: [], timer: null, busy: false, stream: null};
+  async function hear(final) {
+    if (ptt.busy && !final) return;
+    if (!ptt.chunks.length) return;
+    ptt.busy = true;
+    try {
+      const wav = await window.vaniWav.toWav(new Blob(ptt.chunks, {type: ptt.chunks[0].type || "audio/webm"}));
+      const body = {file: await fileUrl(wav), response_format: "json", model: el("vn-x-model").value || undefined};
+      const lang = el("vn-x-lang").value.trim();
+      if (lang && lang !== "auto") body.language = lang;
+      // over the live connection (wss:// on HTTPS) when it is up, else HTTP (app.js's api())
+      const r = await window.api("/v1/audio/transcriptions", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
+      const j = await r.json();
+      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+      el("vn-x-text").value = (j.text || "").trim();
+      el("vn-x-state").textContent = final ? "Done." : "Listening…";
+    } catch (e) { el("vn-x-state").textContent = String(e.message || e); }
+    finally { ptt.busy = false; }
+  }
+  async function pttStart() {
+    if (ptt.rec) return;
+    try {
+      ptt.stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      ptt.chunks = [];
+      ptt.rec = new MediaRecorder(ptt.stream);
+      ptt.rec.ondataavailable = (e) => { if (e.data.size) ptt.chunks.push(e.data); };
+      ptt.rec.start(500);
+      el("vn-x-btn").setAttribute("aria-pressed", "true");
+      el("vn-x-btn").classList.add("rec-on");
+      el("vn-x-state").textContent = "Listening…";
+      ptt.timer = setInterval(() => hear(false), 2500);
+      showPttBadge(true);
+    } catch (e) { el("vn-x-state").textContent = "The microphone could not be opened (it needs https:// or this PC's own address): " + e.message; }
+  }
+  async function pttStop() {
+    if (!ptt.rec) return;
+    clearInterval(ptt.timer);
+    const rec = ptt.rec;
+    ptt.rec = null;
+    await new Promise((ok) => { rec.onstop = ok; rec.stop(); });
+    ptt.stream.getTracks().forEach((t) => t.stop());
+    el("vn-x-btn").setAttribute("aria-pressed", "false");
+    el("vn-x-btn").classList.remove("rec-on");
+    showPttBadge(false);
+    el("vn-x-state").textContent = "Writing it down…";
+    while (ptt.busy) await new Promise((r) => setTimeout(r, 100));
+    await hear(true);
+    deliver(el("vn-x-to").value);
+  }
+  function deliver(to) {
+    const t = el("vn-x-text").value.trim();
+    if (!t) return;
+    if (to === "copy") { copyText(t); return; }
+    if (to === "chat") {
+      const box = document.getElementById("input");
+      if (box) { box.value = box.value ? `${box.value.trimEnd()} ${t}` : t; box.dispatchEvent(new Event("input")); }
+      toast("success", "In the chat box", t.slice(0, 80));
+    }
+  }
+  function showPttBadge(on) {
+    let b = el("vn-ptt-badge");
+    if (!b) {
+      b = document.createElement("div");
+      b.id = "vn-ptt-badge"; b.className = "vn-ptt-badge"; b.setAttribute("role", "status");
+      b.textContent = "Listening… let go to finish";
+      document.body.appendChild(b);
+    }
+    b.hidden = !on;
+  }
+
   function step(name) {
     for (const b of el("vn-steps").querySelectorAll("[data-vn-step]")) b.setAttribute("aria-selected", String(b.dataset.vnStep === name));
     for (const p of document.querySelectorAll("[data-vn-panel]")) p.hidden = p.dataset.vnPanel !== name;
@@ -285,6 +369,13 @@
     for (const b of el("vn-steps").querySelectorAll("[data-vn-step]")) b.onclick = () => step(b.dataset.vnStep);
     for (const b of document.querySelectorAll("[data-vn-go]")) b.onclick = () => go(b.dataset.vnGo, b);
     el("vn-c-rec").onclick = () => record(el("vn-c-rec"));
+    const x = el("vn-x-btn");
+    x.addEventListener("pointerdown", (e) => { e.preventDefault(); pttStart(); });
+    for (const ev of ["pointerup", "pointerleave", "pointercancel"]) x.addEventListener(ev, () => pttStop());
+    x.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); pttStart(); } });
+    x.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") pttStop(); });
+    el("vn-x-copy").onclick = () => deliver("copy");
+    el("vn-x-chat").onclick = () => deliver("chat");
     el("vn-c-file").onchange = () => { recorded = null; const f = el("vn-c-file").files[0]; if (f) { const p = el("vn-c-play"); p.src = URL.createObjectURL(f); p.hidden = false; } };
     if (!el("vn-langs")) {
       const dl = document.createElement("datalist");
@@ -294,6 +385,12 @@
     }
     step(store.get("strata.vani.step", "speak"));
   }
+
+  // push to talk anywhere in the app: hold Alt+Space (the Vani tab's settings: model, language, where the text goes)
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && e.code === "Space" && !e.repeat) { e.preventDefault(); wire(); if (!state.engines.length) load(); pttStart(); }
+  });
+  document.addEventListener("keyup", (e) => { if (e.code === "Space" || e.key === "Alt") pttStop(); });
 
   window.vaniTab = (visible) => {
     on = visible;

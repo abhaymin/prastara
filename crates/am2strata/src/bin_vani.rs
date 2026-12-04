@@ -9,6 +9,7 @@
 //!   dub <audio> --language xx [--voice V] [--lines lines.json] [--background bed.wav] --out dub.wav
 //!   transcribe <audio> [--format text|srt|vtt|json] [--language xx] [--out file]
 //!   audiobook <book.md> [--title T] [--voice V] --out book.wav   (each # heading a chapter; chapter marks in the meta)
+//!   dictate <recording> [--language xx]       the recording as text, quickly
 //!   jobs                                      the Vani jobs (the batch queue)
 //!   job <id> [--out file]
 
@@ -74,6 +75,18 @@ pub struct VaniOpts {
     pub format: Option<String>,
     #[arg(long)]
     pub seed: Option<u64>,
+    /// transcribe, dub: name the speakers (S1, S2 …)
+    #[arg(long)]
+    pub diarize: bool,
+    /// transcribe, dub: how many speakers there are (default: found)
+    #[arg(long)]
+    pub speakers: Option<u64>,
+    /// dub: each speaker's voice, "S1=Asha,S2=laura" (with --diarize)
+    #[arg(long)]
+    pub voices: Option<String>,
+    /// dub: separate the voice from the music first (needs a separation model)
+    #[arg(long)]
+    pub isolate: bool,
     /// queue it and print the job id, without waiting
     #[arg(long)]
     pub no_wait: bool,
@@ -133,10 +146,16 @@ pub fn request(action: &str, first: Option<&str>, o: &VaniOpts) -> Result<Value,
                 r["lines"] = v;
             }
             if let Some(b) = &o.background { r["background"] = json!(audio_arg(b)?); }
+            if o.diarize { r["diarize"] = json!(true); }
+            if let Some(n) = o.speakers { r["speakers"] = json!(n); }
+            if o.isolate { r["isolate"] = json!(true); }
+            if let Some(v) = &o.voices { r["voices"] = voices_map(v)?; }
         }
         "transcribe" => {
             r["audio"] = json!(audio_arg(first.ok_or("transcribe needs the audio")?)?);
             r["format"] = json!(o.format.clone().unwrap_or_else(|| "text".into()));
+            if o.diarize { r["diarize"] = json!(true); }
+            if let Some(n) = o.speakers { r["speakers"] = json!(n); }
         }
         "audiobook" => {
             let f = o.file.as_deref().or(first).ok_or("audiobook needs the book (a Markdown or text file)")?;
@@ -152,6 +171,16 @@ pub fn request(action: &str, first: Option<&str>, o: &VaniOpts) -> Result<Value,
     if o.monetised { r["monetised"] = json!(true); }
     if let Some(s) = o.seed { r["seed"] = json!(s); }
     Ok(r)
+}
+
+/// "S1=Asha, S2=laura" as {"S1": "Asha", "S2": "laura"}.
+pub fn voices_map(v: &str) -> Result<Value, String> {
+    let mut m = serde_json::Map::new();
+    for pair in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (k, val) = pair.split_once('=').ok_or_else(|| format!("--voices: {pair:?} is not SPEAKER=voice"))?;
+        m.insert(k.trim().to_uppercase(), json!(val.trim()));
+    }
+    Ok(Value::Object(m))
 }
 
 fn lic(l: &Value) -> String {
@@ -215,6 +244,26 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             let id = first.ok_or("job needs an id")?;
             follow(client, send, url, id, o)?;
         }
+        "dictate" => {
+            // a recording as text, quickly (the web app's push-to-talk does the same from the microphone)
+            let audio = audio_arg(first.ok_or("dictate needs a recording")?)?;
+            let mut body = json!({"file": audio, "response_format": "json"});
+            if let Some(l) = &o.language { body["language"] = json!(l); }
+            // the speech-to-text model asked for, else the fastest one downloaded (dictation wants speed)
+            let model = match &o.engine {
+                Some(m) => Some(m.clone()),
+                None => {
+                    let v = get("/api/vani")?;
+                    let stt: Vec<&Value> = v["engines"].as_array().into_iter().flatten().filter(|e| e["task"] == "stt" && e["downloaded"] == true).collect();
+                    ["whisper-base", "whisper-small", "whisper-large-v3-turbo"].iter()
+                        .find(|n| stt.iter().any(|e| e["name"] == **n)).map(|n| n.to_string())
+                        .or_else(|| stt.first().and_then(|e| e["name"].as_str().map(str::to_string)))
+                }
+            };
+            if let Some(m) = model { body["model"] = json!(m); }
+            let j: Value = send(client.post(format!("{url}/v1/audio/transcriptions")).json(&body))?.json().map_err(|e| e.to_string())?;
+            println!("{}", j["text"].as_str().unwrap_or("").trim());
+        }
         "speak" | "clone" | "design" | "dub" | "transcribe" | "audiobook" => {
             if action == "clone" {
                 eprintln!("Only clone voices you have permission to use.");
@@ -229,7 +278,7 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             if o.no_wait { return Ok(()); }
             follow(client, send, url, &id, o)?;
         }
-        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, jobs, job")),
+        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, dictate, jobs, job")),
     }
     Ok(())
 }
@@ -289,5 +338,9 @@ mod tests {
         assert_eq!(r["description"], "a calm voice");
         assert!(request("dub", Some("/no/such/file.wav"), &VaniOpts::default()).is_err());
         assert_eq!(request("transcribe", Some("mj-12"), &VaniOpts::default()).unwrap()["audio"], "mj-12");
+        let t = request("transcribe", Some("mj-12"), &VaniOpts { diarize: true, speakers: Some(2), ..Default::default() }).unwrap();
+        assert_eq!((t["diarize"].as_bool(), t["speakers"].as_u64()), (Some(true), Some(2)));
+        assert_eq!(voices_map("s1=Asha, S2 = laura").unwrap(), json!({"S1": "Asha", "S2": "laura"}));
+        assert!(voices_map("Asha").is_err());
     }
 }

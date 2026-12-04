@@ -55,6 +55,8 @@ mod sing;
 mod parler_hf;
 #[path = "../higgs_codec.rs"]
 mod higgs_codec;
+#[path = "../diarize.rs"]
+mod diarize;
 #[path = "../omnivoice.rs"]
 mod omnivoice;
 #[path = "../acestep/mod.rs"]
@@ -235,6 +237,24 @@ fn syllables_op(cmd: &Value) -> Result<Value> {
                     out["problem"] = json!(e.to_string()); }
     }
     Ok(out)
+}
+
+/// `{"op": "diarize", "audio": <base64 file>, "segments"?: [{"start", "end"}], "speakers"?: N, "threshold"?: 0.12}`:
+/// a speaker label (0, 1, …) per segment (fixed 2 s windows without segments). CPU only, no model (diarize.rs).
+fn diarize_op(cmd: &Value) -> Result<Value> {
+    let b64 = cmd["audio"].as_str().ok_or_else(|| anyhow!("diarize needs \"audio\""))?;
+    let (pcm, r, _) = audio::decode(base64::engine::general_purpose::STANDARD.decode(b64).context("audio: base64")?)?;
+    let x = audio::resample(&pcm, r, diarize::RATE);
+    let secs = x.len() as f64 / diarize::RATE as f64;
+    let segs: Vec<(f64, f64)> = match cmd["segments"].as_array() {
+        Some(a) => a.iter().map(|g| (g["start"].as_f64().unwrap_or(0.0), g["end"].as_f64().unwrap_or(0.0))).collect(),
+        None => diarize::windows(secs, 2.0),
+    };
+    let speakers = cmd["speakers"].as_u64().filter(|n| *n > 0).map(|n| n as usize);
+    let labels = diarize::diarize(&x, &segs, speakers, cmd["threshold"].as_f64().map(|t| t as f32).unwrap_or(diarize::THRESHOLD));
+    let n = labels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    Ok(json!({"event": "diarized", "labels": labels, "speakers": n,
+              "segments": segs.iter().zip(&labels).map(|((a, b), l)| json!({"start": a, "end": b, "speaker": l})).collect::<Vec<_>>()}))
 }
 
 fn speak(st: &mut State, cmd: &Value) -> Result<Value> {
@@ -1264,6 +1284,7 @@ fn main() {
                     emit(r)
                 }
                 "syllables" => emit(syllables_op(&cmd)?),
+                "diarize" => emit(diarize_op(&cmd)?),
                 "video_frames" => emit(video_frames(&cmd)?),
                 "speak" => {
                     let r = speak(&mut st, &cmd)?;

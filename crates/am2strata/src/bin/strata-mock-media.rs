@@ -177,6 +177,12 @@ fn main() {
                 emit(serde_json::json!({"event": "speech", "format": "wav", "sample_rate": 44100, "seconds": 0.5,
                     "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=="}));
             }
+            // speaker diarization: alternating speakers over the segments given (or one per 2 s window of a 4 s clip)
+            "diarize" => {
+                let n = cmd["segments"].as_array().map(|a| a.len()).unwrap_or(2);
+                let labels: Vec<usize> = (0..n).map(|i| i % 2).collect();
+                emit(serde_json::json!({"event": "diarized", "labels": labels, "speakers": n.min(2)}));
+            }
             "unload" | "unload_audio" => emit(serde_json::json!({"event": "unloaded"})),
             "load" => emit(serde_json::json!({"event": "loaded", "model": cmd["model"]})),
             "pull" => {

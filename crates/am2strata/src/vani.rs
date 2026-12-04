@@ -28,6 +28,10 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Separating the voice from music needs a model this server does not have yet (its download awaits the owner's yes).
+pub const ISOLATION_MISSING: &str = "vocal isolation needs a separation model (Demucs v4 \"htdemucs\", MIT, about 84 MB) that is not \
+    downloaded yet; dub without \"isolate\", or give the music as \"background\"";
+
 pub const KINDS: [&str; 6] = ["speak", "clone", "design", "dub", "transcribe", "audiobook"];
 
 /// The consent line every clone shows (the web app and the CLI print it too).
@@ -494,6 +498,9 @@ pub async fn queue(s: &AppState, mut req: Value) -> Result<Value, String> {
     if kind == "speak" && what.chars().count() > crate::audio_api::MAX_SPEECH_CHARS {
         return Err(format!("text: at most {} characters; make it an audiobook", crate::audio_api::MAX_SPEECH_CHARS));
     }
+    if kind == "dub" && req["isolate"] == true {
+        return Err(ISOLATION_MISSING.into());
+    }
     let engine = pick_engine(&engines, &kind, text_of(&req, "engine"), voice.as_ref(), language.as_deref(), &s.media.tts_model())?;
     if kind != "transcribe" {
         let e = find(&engines, &engine).ok_or_else(|| format!("{engine} is not a speech engine here"))?;
@@ -713,10 +720,90 @@ async fn run_transcribe(s: &AppState, req: &Value) -> Result<(String, Vec<u8>, V
     let audio = source(s, req["audio"].as_str().unwrap_or("")).await?;
     let format = match req["format"].as_str().unwrap_or("text") { f @ ("text" | "srt" | "vtt" | "json" | "verbose_json") => f, _ => "text" };
     let lang = text_of(req, "language").filter(|l| *l != "auto");
-    let out = transcribe(s, &audio, lang, format).await?;
     let mime = match format { "srt" => "application/x-subrip", "vtt" => "text/vtt", "json" | "verbose_json" => "application/json", _ => "text/plain" };
+    if req["diarize"] == true {
+        // who speaks when: Whisper's segments, then a speaker label for each (the media engine's diarize op)
+        let t = transcribe(s, &audio, lang, "verbose_json").await?;
+        let mut v: Value = serde_json::from_str(&t).map_err(|e| format!("the transcript: {e}"))?;
+        let segs = v["segments"].as_array().cloned().unwrap_or_default();
+        let labels = diarize(s, &audio, &segs, req["speakers"].as_u64()).await?;
+        let speakers = labels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+        if let Some(a) = v["segments"].as_array_mut() {
+            for (g, l) in a.iter_mut().zip(&labels) {
+                g["speaker"] = json!(speaker_name(*l));
+            }
+        }
+        let out = speaker_transcript(&v["segments"], format, &v);
+        return Ok((mime.into(), out.into_bytes(), json!({"format": format, "speakers": speakers, "diarized": true})));
+    }
+    let out = transcribe(s, &audio, lang, format).await?;
     let words = if format == "text" { out.split_whitespace().count() } else { 0 };
     Ok((mime.into(), out.into_bytes(), json!({"format": format, "words": words})))
+}
+
+pub fn speaker_name(l: usize) -> String {
+    format!("S{}", l + 1)
+}
+
+/// The speaker label of each Whisper segment (0, 1, … in order of first appearance).
+async fn diarize(s: &AppState, audio: &[u8], segs: &[Value], speakers: Option<u64>) -> Result<Vec<usize>, String> {
+    if segs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let segments: Vec<Value> = segs.iter().map(|g| json!({"start": g["start"], "end": g["end"]})).collect();
+    let mut cmd = json!({"op": "diarize", "audio": b64(audio), "segments": segments});
+    if let Some(n) = speakers.filter(|n| *n > 0) {
+        cmd["speakers"] = json!(n);
+    }
+    let r = s.media.call(cmd, |_| {}).await.map_err(|e| format!("speaker diarization: {e:#}"))?;
+    let labels: Vec<usize> = r["labels"].as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect()).unwrap_or_default();
+    if labels.len() != segs.len() {
+        return Err("speaker diarization: the labels do not match the segments".into());
+    }
+    Ok(labels)
+}
+
+fn stamp(t: f64, sep: char) -> String {
+    let ms = (t * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02}{sep}{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// A diarized transcript as text ("S1: …" per turn), SRT/VTT ("[S1] …") or JSON (segments with "speaker").
+pub fn speaker_transcript(segs: &Value, format: &str, whole: &Value) -> String {
+    let a = segs.as_array().cloned().unwrap_or_default();
+    match format {
+        "json" | "verbose_json" => {
+            let mut w = whole.clone();
+            w["segments"] = json!(a);
+            serde_json::to_string_pretty(&w).unwrap_or_default()
+        }
+        "srt" | "vtt" => {
+            let sep = if format == "vtt" { '.' } else { ',' };
+            let mut out = if format == "vtt" { "WEBVTT\n\n".to_string() } else { String::new() };
+            for (i, g) in a.iter().enumerate() {
+                if format == "srt" {
+                    out.push_str(&format!("{}\n", i + 1));
+                }
+                out.push_str(&format!("{} --> {}\n[{}] {}\n\n", stamp(g["start"].as_f64().unwrap_or(0.0), sep),
+                                      stamp(g["end"].as_f64().unwrap_or(0.0), sep), g["speaker"].as_str().unwrap_or("S1"),
+                                      g["text"].as_str().unwrap_or("").trim()));
+            }
+            out
+        }
+        _ => {
+            // one line per turn: consecutive segments of one speaker joined
+            let mut out: Vec<(String, String)> = Vec::new();
+            for g in &a {
+                let sp = g["speaker"].as_str().unwrap_or("S1").to_string();
+                let t = g["text"].as_str().unwrap_or("").trim().to_string();
+                match out.last_mut() {
+                    Some((p, txt)) if *p == sp => { txt.push(' '); txt.push_str(&t); }
+                    _ => out.push((sp, t)),
+                }
+            }
+            out.iter().map(|(p, t)| format!("{p}: {t}")).collect::<Vec<_>>().join("\n") + "\n"
+        }
+    }
 }
 
 /// The lines translated by the loaded text model, one for one (the source when they are already in `language`).
@@ -748,6 +835,9 @@ pub fn parse_lines(text: &str, n: usize) -> Option<Vec<String>> {
 async fn run_dub(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec<u8>, Value), String> {
     let audio = source(s, req["audio"].as_str().unwrap_or("")).await?;
     let target = text_of(req, "language").unwrap_or("en").to_lowercase();
+    if req["isolate"] == true {
+        return Err(ISOLATION_MISSING.into());
+    }
     s.media_jobs.set_meta(n, json!({"now": "transcript"}));
     let t = transcribe(s, &audio, text_of(req, "source_language"), "verbose_json").await?;
     let tv: Value = serde_json::from_str(&t).map_err(|e| format!("the transcript: {e}"))?;
@@ -775,15 +865,39 @@ async fn run_dub(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec<u8>, 
     let engine = req["engine"].as_str().unwrap_or("");
     let fam = family_of(s, engine).await;
     let dir = voices_dir(&s.data_dir);
+    // several speakers: a label per heard line, and each speaker's own voice ("voices": {"S1": …, "S2": …})
+    let speakers: Vec<String> = if req["diarize"] == true {
+        s.media_jobs.set_meta(n, json!({"now": "speakers"}));
+        let segv: Vec<Value> = segs.iter().map(|g| json!({"start": g.0, "end": g.1})).collect();
+        diarize(s, &audio, &segv, req["speakers"].as_u64()).await?.into_iter().map(speaker_name).collect()
+    } else {
+        vec!["S1".to_string(); segs.len()]
+    };
+    let mut per_speaker: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    if let Some(m) = req["voices"].as_object() {
+        for (k, v) in m {
+            let name = v.as_str().unwrap_or("");
+            let rec = resolve_voice(&dir, name).ok_or_else(|| format!("voices.{k}: no voice {name:?} in the library"))?;
+            if rec["kind"] == "clone" && !clones(&fam) {
+                return Err(format!("voices.{k}: {engine} does not speak in a cloned voice"));
+            }
+            if req["monetised"] == true && rec["licence"]["commercial"] == false {
+                return Err(format!("voices.{k}: {name:?} is not cleared for commercial use; this job is marked monetised"));
+            }
+            per_speaker.insert(k.clone(), rec);
+        }
+    }
     let mut takes = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         s.media_jobs.set_meta(n, json!({"now": "speech", "part": i + 1, "parts": lines.len()}));
-        let body = speech_body(&dir, engine, &fam, voice_of(req), l, Some(&target), req["seed"].as_u64(), &format!("mj-{n}"))?;
+        let v = per_speaker.get(&speakers[i]).or(voice_of(req));
+        let body = speech_body(&dir, engine, &fam, v, l, Some(&target), req["seed"].as_u64(), &format!("mj-{n}"))?;
         let (wav, _) = speak(s, body).await.map_err(|e| format!("line {}: {e}", i + 1))?;
         takes.push(json!(format!("data:audio/wav;base64,{}", b64(&wav))));
     }
     s.media_jobs.set_meta(n, json!({"now": "mix"}));
-    let dlines: Vec<Value> = segs.iter().zip(&lines).map(|(g, l)| json!({"speaker": "voice", "text": l, "t0": g.0, "dur": (g.1 - g.0).max(0.1)})).collect();
+    let dlines: Vec<Value> = segs.iter().zip(&lines).zip(&speakers)
+        .map(|((g, l), sp)| json!({"speaker": sp, "text": l, "t0": g.0, "dur": (g.1 - g.0).max(0.1)})).collect();
     let mut dreq = json!({"lines": dlines, "takes": takes, "language": target});
     if let Some(bg) = text_of(req, "background") {
         let b = source(s, bg).await?;
@@ -792,7 +906,8 @@ async fn run_dub(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec<u8>, 
     let out = crate::media_dub::build(s, &dreq, false).await?;
     let raw = out["soundtrack"].as_str().unwrap_or("").split_once(";base64,").map(|(_, b)| b).unwrap_or("");
     let wav = base64::engine::general_purpose::STANDARD.decode(raw.trim_end_matches(';')).map_err(|e| format!("the soundtrack: {e}"))?;
-    let pairs: Vec<Value> = source_text.iter().zip(&lines).zip(&segs).map(|((a, b), g)| json!({"t0": g.0, "source": a, "dub": b})).collect();
+    let pairs: Vec<Value> = source_text.iter().zip(&lines).zip(&segs).zip(&speakers)
+        .map(|(((a, b), g), sp)| json!({"t0": g.0, "speaker": sp, "source": a, "dub": b})).collect();
     Ok(("audio/wav".into(), wav, json!({"seconds_of_audio": out["seconds"], "report": out["report"], "lines": pairs,
                                         "source_language": tv["language"], "language": target})))
 }
@@ -981,6 +1096,18 @@ mod tests {
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(b["voice_audio"].as_str().unwrap()).unwrap(), wav);
         assert!(speech_body(&dir, "parler-tts-mini-v1", "parler-tts", Some(&cl), "hi", None, None, "mj-1").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diarized_transcripts_name_the_speakers() {
+        let segs = json!([{"start": 0.0, "end": 1.5, "text": " Hello.", "speaker": "S1"}, {"start": 1.5, "end": 3.0, "text": "How are you?", "speaker": "S1"},
+                          {"start": 3.0, "end": 4.2, "text": "Fine.", "speaker": "S2"}]);
+        assert_eq!(speaker_transcript(&segs, "text", &json!({})), "S1: Hello. How are you?\nS2: Fine.\n");
+        let srt = speaker_transcript(&segs, "srt", &json!({}));
+        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,500\n[S1] Hello.\n\n"), "{srt}");
+        assert!(speaker_transcript(&segs, "vtt", &json!({})).contains("00:00:03.000 --> 00:00:04.200\n[S2] Fine."));
+        let j: Value = serde_json::from_str(&speaker_transcript(&segs, "json", &json!({"text": "x"}))).unwrap();
+        assert_eq!(j["segments"][2]["speaker"], "S2");
     }
 
     #[test]

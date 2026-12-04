@@ -200,3 +200,50 @@ fn vani_cli_speaks_clones_and_lists() {
     assert!(ok && out.contains("audiobook: tales"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vani_speakers_dubs_and_isolation() {
+    let s = Server::start(&[Model::default()], &[], json!({}));
+    // a transcript with its speakers named (the mock alternates them; its one segment is S1)
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "transcribe", "audio": wav(), "diarize": true, "format": "srt"}));
+    assert_eq!(c, 200, "{j}");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["meta"]["speakers"], 1);
+    let srt = String::from_utf8(content(&s, j["id"].as_str().unwrap())).unwrap();
+    assert!(srt.contains("[S1] Hello world."), "{srt}");
+    assert!(media_cmds(&s).iter().any(|l| l.contains("\"op\":\"diarize\"")));
+
+    // vocal isolation is refused plainly until its model is downloaded
+    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "isolate": true}));
+    assert_eq!(c, 400);
+    assert!(r["error"]["message"].as_str().unwrap().contains("separation model"), "{r}");
+
+    // a dub with its own lines, the speakers found and each speaker's own voice
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "lines": ["Hi there."],
+                                                  "diarize": true, "voices": {"S1": "gary"}}));
+    assert_eq!(c, 200, "{j}");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["meta"]["lines"][0]["speaker"], "S1");
+    assert_eq!(done["meta"]["lines"][0]["dub"], "Hi there.");
+    assert!(speaks_with(&s, "gary"), "S1 spoke in gary's voice");
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "lines": ["x"], "diarize": true,
+                                                  "voices": {"S1": "nobody"}}));
+    assert_eq!(c, 200, "{j}");
+    assert!(wait(&s, j["id"].as_str().unwrap())["error"].as_str().unwrap().contains("nobody"));
+}
+
+#[test]
+fn vani_cli_dictates_and_names_speakers() {
+    let s = Server::start(&[Model::default()], &[], json!({}));
+    let dir = s.dir.join("cli-texts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("me.wav");
+    use base64::Engine as _;
+    std::fs::write(&clip, base64::engine::general_purpose::STANDARD.decode(wav().split_once(',').unwrap().1).unwrap()).unwrap();
+    let (ok, out, err) = cli(&s, &["dictate", "--", clip.to_str().unwrap()]);
+    assert!(ok && out.trim() == "Hello world.", "{out} {err}");
+    let (ok, out, err) = cli(&s, &["transcribe", "--diarize", "--", clip.to_str().unwrap()]);
+    assert!(ok && out.contains("S1: Hello world."), "{out} {err}");
+}

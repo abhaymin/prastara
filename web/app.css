@@ -1099,3 +1099,9 @@ details.media-job__log ol { padding-left: 18px; margin: 4px 0 0; }
   .vn-side { border-left: 0; border-top: 1px solid var(--st-line-soft); }
   .vn-work { padding: var(--st-s-4); overflow: visible; }
 }
+.vn-ptt { display: flex; align-items: center; gap: var(--st-s-3); }
+.vn-ptt__btn { height: 48px; padding: 0 var(--st-s-6); touch-action: none; user-select: none; }
+.vn-ptt__btn.rec-on, .vn-ptt__btn[aria-pressed="true"] { background: var(--st-danger); border-color: var(--st-danger); color: #fff !important; }
+.vn-ptt-badge { position: fixed; left: 50%; bottom: var(--st-s-6); transform: translateX(-50%); z-index: 80; padding: var(--st-s-2) var(--st-s-4);
+  border-radius: var(--st-r-pill); background: var(--st-danger); color: #fff; font-size: var(--st-fs-sm); font-weight: var(--st-fw-bold); box-shadow: var(--st-sh-pop); }
+.vn-ptt-badge[hidden] { display: none; }

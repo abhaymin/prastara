@@ -477,7 +477,8 @@ enum Cmd {
     },
     /// Vani, the voice studio (the web app's Vani tab): engines | voices | rm-voice <id> | speak "text" --out a.wav |
     /// clone <clip> --name N --consent | design "description" | dub <audio> --language xx --out d.wav |
-    /// transcribe <audio> [--format srt] | audiobook <book.md> --out b.wav | jobs | job <id>. Every engine and voice shows
+    /// transcribe <audio> [--format srt] [--diarize] | audiobook <book.md> --out b.wav | dictate <rec> |
+    /// jobs | job <id>. Every engine and voice shows
     /// its licence; --monetised refuses non-commercial ones. A file argument goes after --
     Vani {
         action: String,
