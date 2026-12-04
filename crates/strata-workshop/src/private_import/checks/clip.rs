@@ -331,15 +331,18 @@ impl NameEmbeddings {
 
     pub fn read(p: &Path, key: &str) -> Result<NameEmbeddings> {
         let b = std::fs::read(p).with_context(|| format!("{}", p.display()))?;
-        if b.len() < 16 || &b[..8] != MAGIC {
+        if b.len() < 48 || &b[..8] != MAGIC {
             bail!("{}: not a name-embedding cache", p.display());
         }
         let n = u32::from_le_bytes(b[8..12].try_into()?) as usize;
         let d = u32::from_le_bytes(b[12..16].try_into()?) as usize;
-        if b.len() != 16 + 4 * n * d {
+        if &b[16..48] != format!("{key:<32}").as_bytes() {
+            bail!("{}: made for another model or list", p.display());
+        }
+        if b.len() != 48 + 4 * n * d {
             bail!("{}: {} bytes for {n} x {d}", p.display(), b.len());
         }
-        let data: Vec<f32> = b[16..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let data: Vec<f32> = b[48..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         if data.iter().any(|x| !x.is_finite()) {
             bail!("{}: a value that is not a number", p.display());
         }
@@ -356,6 +359,11 @@ impl NameEmbeddings {
             f.write_all(MAGIC)?;
             f.write_all(&(self.n as u32).to_le_bytes())?;
             f.write_all(&(self.d as u32).to_le_bytes())?;
+            let k = format!("{:<32}", self.key);
+            if k.len() != 32 {
+                bail!("a cache key of {} bytes", k.len());
+            }
+            f.write_all(k.as_bytes())?;
             let mut buf = Vec::with_capacity(self.data.len() * 4);
             for x in &self.data {
                 buf.extend_from_slice(&x.to_le_bytes());
@@ -536,11 +544,12 @@ pub(crate) mod tests {
         assert_eq!(sc[0].0, "named");
         assert!(sc[1].1 > 0.0 || sc[0].1 <= 0.5);
         // the cache round-trips and refuses a short file
-        let p = NameEmbeddings::path(&dir, "abc");
+        let p = NameEmbeddings::path(&dir, "k");
         names.write(&p).unwrap();
-        assert_eq!(NameEmbeddings::read(&p, "abc").unwrap().data, names.data);
+        assert_eq!(NameEmbeddings::read(&p, "k").unwrap().data, names.data);
+        assert!(NameEmbeddings::read(&p, "other").is_err(), "a cache under another key is refused");
         std::fs::write(&p, b"PRCLIPN1xxxx").unwrap();
-        assert!(NameEmbeddings::read(&p, "abc").is_err());
+        assert!(NameEmbeddings::read(&p, "k").is_err());
         assert_ne!(NameEmbeddings::key("m", "l", 30), NameEmbeddings::key("m", "l2", 30));
         std::fs::remove_dir_all(&dir).ok();
     }

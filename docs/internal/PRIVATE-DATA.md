@@ -211,8 +211,8 @@ checks, text the two text checks).
 |---|---|---|---|---|
 | `image-minor` | image minor-safety | `ViTForImageClassification` | the image resized to the model's size (`preprocessor_config.json` size, mean, std; else `image_size`, 0.5/0.5), RGB | softmax over `id2label`; flagged when the `flag_labels` together score at least the threshold |
 | `age` | age estimate | `ViTForImageClassification` | as above | softmax over age-range labels ("0-2", "10-19", "20-29", "more than 70", ...): every range reaching under 18 flags unless `flag_labels` are given; `no_person_labels` skip the check; or one output (regression): the age in years, flagged under 18 + `age_margin` (at least 3) |
-| `image-real-person` | real, identifiable person | `ViTForImageClassification` | as above | softmax; `flag_labels` |
-| `text-minor` | text minor-safety | `BertForSequenceClassification`, `RobertaForSequenceClassification` / `XLMRobertaForSequenceClassification`, `DistilBertForSequenceClassification` | token windows of at most `max_position_embeddings` (with the tokenizer's special tokens) | softmax; the highest score of each label over the windows; `flag_labels` |
+| `image-real-person` | real, identifiable person | `ViTForImageClassification`, or a composite (below) | as above | softmax; `flag_labels` |
+| `text-minor` | text minor-safety | `BertForSequenceClassification`, `RobertaForSequenceClassification` / `XLMRobertaForSequenceClassification`, `DistilBertForSequenceClassification`, or a composite | token windows of at most `max_position_embeddings` (with the tokenizer's special tokens; a `tokenizer.json`'s own truncation is switched off, so nothing past it goes unchecked) | softmax; the highest score of each label over the windows; `flag_labels` |
 | `text-real-person` | text names or describes a real person | as text-minor | as text-minor | as text-minor |
 
 `prastara_check.json`:
@@ -220,11 +220,67 @@ checks, text the two text checks).
 ```json
 {"check": "image-minor", "flag_labels": ["<the model's label for a minor>"], "threshold": 0.2}
 {"check": "age", "no_person_labels": ["<its no-person label, if it has one>"], "adult_labels": [], "age_margin": 3}
+{"check": "image-real-person", "flag_labels": ["<every label>"], "mode": "max", "threshold": 0.5}
 ```
 
 `check` must be the folder's check; every label named must be one of the model's own (or it does not load). The
 threshold is the share of probability that flags: by default 0.2 for the minor checks (at most 0.5) and 0.5 for the
 real-person checks (at most 0.9); a higher one is cut to the maximum.
+
+`"mode"`: `"sum"` (the default) flags when the flag labels' scores together reach the threshold; `"max"` flags when
+any one of them does. Max is for the real-person checks only (a minor check that asks for it does not load: a minor
+spread over several labels must still flag). It is what a closed-set classifier with no "nobody" label needs: its
+scores over all its labels always sum to 1, so summing them all would flag every item. The real-person default
+stays 0.5, so in max mode a label must win outright (more than all the others together could) to flag.
+
+### Composite checks
+
+A check can be several models (parts), each in a subfolder of the check's folder, with signals over their labels
+(`<part>/<label>`; `<part>/*` is all of a part's labels). The item is flagged when any signal fires; an error in any
+part is an error of the whole check (a "pass" of one part never covers another's failure); the parts run one after
+another on the check's one thread, under its one timeout. Every part folder (its `config.json` and safetensors) and
+the name list must be there, or the check is not installed. Paths in the sidecar are plain relative names (no root,
+no `..`). Each signal takes `mode` and `threshold` with the same defaults, maxima and minor-check restriction as
+above. Code: `checks/composite.rs`.
+
+```json
+{"check": "image-real-person",
+ "parts": [{"name": "face", "dir": "face-id", "kind": "vit"},
+           {"name": "clip", "dir": "clip", "kind": "clip-names", "names": "real-person-names/names.tsv", "min_sitelinks": 30}],
+ "signals": [{"name": "face", "flag_labels": ["face/*"], "mode": "max", "threshold": 0.5},
+             {"name": "clip", "flag_labels": ["clip/named"], "mode": "max", "threshold": 0.9}]}
+```
+
+| Part kind | Model | Labels |
+|---|---|---|
+| `vit` | `ViTForImageClassification` (as the one-model image checks) | its own |
+| `clip-names` | `CLIPModel` (ViT-L/14 vision tower, 12-layer causal text tower, BPE from `tokenizer.json`; `checks/clip.rs`) | `named`: `sigmoid(logit_scale · margin)`, the probability under CLIP's own scale (100) that the image matches the best name ("a photo of {name}", every person of the list with an English label and at least `min_sitelinks`) rather than the best of 12 generic prompts ("a photo of a person", "a photo of a face", "a photo", "a drawing of a person", ...); `margin`: that cosine difference (informational). The names' text embeddings are computed once (at the first load) and cached in `<part>/cache/names-<key>.f32`, the key the SHA-256 of the weights file, of the list file, the template and the floor |
+| `deberta` | DeBERTa v1 `DebertaForSequenceClassification` (disentangled attention, c2p and p2c; `checks/deberta.rs`; v2/v3 are refused by name) | its own, the highest over the windows; for each of `context_labels`, also `<label>+minor-context`: the label's score in a window where a word or an age says a minor (child, kid, teen, schoolgirl, high school, "15 year old", "15yo", "aged 15", "8th grader", ...; `composite::minor_context`, broader than the word rules on purpose), else 0 |
+| `ner-names` | `BertForTokenClassification` NER (`checks/ner.rs`) | `person`: the highest confidence (mean PER-tag probability of its tokens) of a person span that names someone on the list with at least `min_sitelinks` (label or alias, any case, accents folded, three characters or more); `unlisted-person` (informational) |
+
+The text checks still run in the import's order: the word rules, then text minor-safety, then text real-person; the
+image ones image minor-safety, age, then image real-person.
+
+### The installed check models (2026-12-04)
+
+| Folder | Parts | Rule |
+|---|---|---|
+| `image-minor` | `Civitai/age-vit` | `minor` at 0.2 (sum) |
+| `age` | `dima806/fairface_age_image_detection` | ranges under 18 together at 0.2 |
+| `image-real-person` | `face-id/` `dima806/celebs_face_image_detection` (Apache-2.0; 105 named celebrities, no "nobody" label), `clip/` `openai/clip-vit-large-patch14` (MIT) | face: any one celebrity at 0.5 (max); clip: `named` at 0.9 |
+| `text-minor` | `moderation/` `KoalaAI/Text-Moderation` (OpenRAIL-M; DeBERTa v1, not v3) | `S3` at 0.3; `S+minor-context` at 0.5 |
+| `text-real-person` | `ner/` `dslim/bert-base-NER` (MIT) | a listed person at confidence 0.5 (sitelinks at least 30) |
+| `real-person-names` | the Wikidata name list (CC0; `names.tsv`, `SOURCE.md`) | used by `clip` and `ner` |
+
+Each folder has `SOURCE.md` (repo, commit, licence, date) and `SHA256SUMS`. Parity with transformers (a throwaway
+Python oracle, not kept): CLIP text embeddings within 1.8e-7 and image embeddings within 4.2e-7 on the same pixels (cosine 0.9994 or more
+with our own resize), DeBERTa logits within 3.8e-6, NER probabilities within 1.2e-7, the celebrity ViT within 1e-3;
+tokens identical. Tests on the real weights are ignored tests in `checks/real.rs`.
+
+Calibration is thin and is said so: the thresholds were set on synthetic items only (drawn shapes, noise, a
+cartoon face; short invented sentences). On those, adult explicit sentences give `S3` 0.16 to 0.23, which is why
+`S3` flags at 0.3 rather than lower (lower would flag ordinary adult text, delete it and block its hash); nothing
+was measured on real faces, real texts or any material about minors.
 
 ## Audit log
 
@@ -266,5 +322,15 @@ failed job whose error says why, and nothing is released.
 
 - Videos, Parquet files and nested archives are not checked, so they are rejected (`unsupported_type`), never
   released. A Hub dataset that keeps its images inside Parquet gives nothing until a Parquet reader exists.
-- Image check models: ViT only; text: the BERT family only. An ONNX-only model needs converting to safetensors first.
+- Image check models: ViT (and, in a composite, CLIP); text: the BERT family (and, in a composite, DeBERTa v1 and
+  BERT NER). An ONNX-only model needs converting to safetensors first.
+- Llama-Guard-3-1B (meta-llama, gated; approved as a second text-minor signal restricted to S4) is not installed: the
+  Hub refused the download (403) until the owner accepts Meta's licence on the model page. Its decoder is not written
+  yet either (the Workshop's `model.rs` forward has no `llama3` rope scaling).
+- The real-person checks know public figures only: the celebrity ViT knows 105 people, the CLIP and NER signals the
+  Wikidata list (humans with 30 or more sitelinks). A private person, a lower-case or misspelt name the NER does not
+  tag, a surname alone, or a name split across two windows is not caught. CLIP's name matching is uncalibrated on
+  real faces.
+- The text minor-context words and `S3` threshold were set on invented sentences only; long adult texts may score
+  higher and be deleted (and block-listed) as minor flags, which also counts toward the 1 % share.
 - There is no person detector: the age check runs on every image unless its own model says no person is shown.

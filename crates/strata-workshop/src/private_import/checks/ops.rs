@@ -52,9 +52,16 @@ impl Tensors {
     }
 }
 
-/// `x [.., in] · wᵀ + b`.
+/// `x [.., in] · wᵀ + b`, as one 2-D product (candle's CPU `broadcast_matmul` of a 3-D `x` by a 2-D weight runs
+/// some 40 times slower than the same product flattened).
 pub fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
-    let y = x.broadcast_matmul(&w.t()?)?;
+    let dims = x.dims().to_vec();
+    let k = *dims.last().ok_or_else(|| anyhow!("a scalar is not a row"))?;
+    let rows: usize = dims[..dims.len() - 1].iter().product();
+    let y = x.reshape((rows, k))?.matmul(&w.t()?)?;
+    let mut out = dims.clone();
+    *out.last_mut().unwrap() = w.dim(0)?;
+    let y = y.reshape(out)?;
     Ok(match b { Some(b) => y.broadcast_add(b)?, None => y })
 }
 
@@ -148,5 +155,30 @@ pub(crate) mod tests {
         let m: Vec<Vec<f32>> = causal_mask(3).unwrap().to_vec2().unwrap();
         assert_eq!(m[0][1], -1e9);
         assert_eq!(m[1][0], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn linear_layouts_speed() {
+        let x = crate::private_import::nets::tests::t(&[64, 12, 768], 1);
+        let w = crate::private_import::nets::tests::t(&[3072, 768], 2);
+        let wt = w.t().unwrap().contiguous().unwrap();
+        let flops = 2.0 * 64.0 * 12.0 * 768.0 * 3072.0;
+        let time = |name: &str, f: &dyn Fn() -> Tensor| {
+            f();
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 { f(); }
+            let s = t0.elapsed().as_secs_f64() / 5.0;
+            println!("{name}: {:.1} GFLOP/s", flops / s / 1e9);
+        };
+        time("broadcast_matmul(w.t())", &|| x.broadcast_matmul(&w.t().unwrap()).unwrap());
+        time("broadcast_matmul(wt contiguous)", &|| x.broadcast_matmul(&wt).unwrap());
+        time("2d matmul(w.t())", &|| x.reshape((768, 768)).unwrap().matmul(&w.t().unwrap()).unwrap());
+        time("2d matmul(wt contiguous)", &|| x.reshape((768, 768)).unwrap().matmul(&wt).unwrap());
     }
 }

@@ -124,6 +124,7 @@ pub(crate) mod tests {
         assert_eq!(l.lookup("ADA LOVELACE").unwrap().qid, "Q1", "two people of one name: the one with more sitelinks");
         assert_eq!(l.lookup("एडा लवलेस").unwrap().qid, "Q1", "an Indic label");
         assert_eq!(l.lookup("j doe").unwrap().qid, "Q3");
+        assert_eq!((l.people.len(), l.names()), (4, 8));
         assert!(l.lookup("JD").is_none(), "too short to index");
         assert!(l.lookup("Ada").is_none(), "no partial names");
         assert!(NameList::parse("x\ty\n").is_err());
