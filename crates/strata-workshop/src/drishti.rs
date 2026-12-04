@@ -11,8 +11,14 @@
 //! ([`crate::chatdata::ChatTokenizer::encode_with_images`]); rows without `images` are plain text conversations.
 //!
 //! **Features.** Each picture's features (`last_hidden_state`, [729, 1152] f32) are computed once and kept in a
-//! [`FeatureCache`] keyed by the picture's bytes and the encoder's files; a run computes the missing ones before it
-//! starts. The 3.4 MB a picture costs on disk is read back per pass.
+//! [`FeatureCache`] keyed by the picture's bytes, the encoder's files and the entry's [`FeatureLayout`]: by default
+//! after the fixed pooling (pool 2: [196, 4608], zero padding included) in f16, 1.8 MB a picture (the first format,
+//! raw f32 before the pooling, was 3.4 MB). The pooling is a fixed rearrangement before the projector's first
+//! (learned) layer, so caching after it changes nothing the training sees beyond the f16 rounding; it is a
+//! space-to-depth (the squares' rows side by side), not an average, so it keeps every value and the entry is about as
+//! large as the pre-pool one: `--feature-prepool` keeps the grid as it comes instead (1.7 MB in f16, usable by a
+//! projector of any pool). A run computes the missing entries before it starts (`am2strata-workshop drishti-encode`
+//! fills them ahead), and reads them back to f32 per pass.
 //!
 //! **Projector.** [`Projector`]: the features' 27 x 27 grid padded with zero rows to a multiple of `pool` and each
 //! `pool x pool` square's rows side by side ([`pool_rows`], dy outer and dx inner), then
@@ -78,12 +84,16 @@ pub struct VisionSettings {
     pub encoder_exe: Option<PathBuf>,
     /// the encoder's threads (0: its default)
     pub encoder_threads: usize,
+    /// how the feature cache stores values (f16 by default; read back to f32)
+    pub feature_dtype: FeatureDtype,
+    /// cache the encoder's grid before the pooling (pool 1) instead of after it
+    pub feature_prepool: bool,
 }
 
 impl VisionSettings {
     pub fn new(encoder: impl Into<PathBuf>) -> Self {
         VisionSettings { encoder: encoder.into(), projector: ProjectorInit::New, pool: DEFAULT_POOL, mid: None, adapter: None, train_lora: false,
-                         feature_cache: None, encoder_exe: None, encoder_threads: 0 }
+                         feature_cache: None, encoder_exe: None, encoder_threads: 0, feature_dtype: FeatureDtype::F16, feature_prepool: false }
     }
 }
 
@@ -331,63 +341,196 @@ pub fn encoder_fingerprint(dir: &Path) -> Result<Value> {
     Ok(json!({"format": 1, "features": "last_hidden_state f32", "config_sha256": sha("config.json"), "preprocessor_sha256": sha("preprocessor_config.json"), "weights": files}))
 }
 
-/// The encoder's features of pictures, one raw little-endian f32 file each, under a folder of the encoder's own.
+/// How a cached value is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureDtype {
+    /// half the bytes; training reads them back to f32 (relative rounding 2^-11, the features' range fits)
+    F16,
+    /// the encoder's own bits
+    F32,
+}
+
+impl FeatureDtype {
+    pub fn from_s(s: &str) -> Result<Self> {
+        match s {
+            "f16" => Ok(FeatureDtype::F16),
+            "f32" => Ok(FeatureDtype::F32),
+            o => bail!("feature dtype {o:?}: f16 or f32"),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            FeatureDtype::F16 => "f16",
+            FeatureDtype::F32 => "f32",
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            FeatureDtype::F16 => 2,
+            FeatureDtype::F32 => 4,
+        }
+    }
+}
+
+/// What a cache entry holds: a picture's features after the fixed `pool x pool` rearrangement ([`pool_rows`], the
+/// zero padding included), in `dtype`. Pool 1 is the encoder's grid as it comes (pre-pool, usable by a projector of
+/// any pool). Both are in the entry's file name (`<sha256>.p<pool>.<dtype>`), so entries of one layout are never read
+/// as another's; the first cache's raw f32 files (`<sha256>.f32`) are a different name again, and [`FeatureCache::fill`]
+/// converts them instead of encoding the picture again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureLayout {
+    pub pool: usize,
+    pub dtype: FeatureDtype,
+}
+
+impl Default for FeatureLayout {
+    fn default() -> Self {
+        FeatureLayout { pool: DEFAULT_POOL, dtype: FeatureDtype::F16 }
+    }
+}
+
+impl FeatureLayout {
+    /// A run's layout: its projector's pool (1 with `feature_prepool`) in its dtype.
+    pub fn for_run(v: &VisionSettings, pool: usize) -> Self {
+        FeatureLayout { pool: if v.feature_prepool { 1 } else { pool.max(1) }, dtype: v.feature_dtype }
+    }
+
+    /// The entry files' extension.
+    pub fn ext(&self) -> String {
+        format!("p{}.{}", self.pool, self.dtype.name())
+    }
+
+    /// Values an entry holds.
+    pub fn values(&self, info: &EncoderInfo) -> usize {
+        info.rows(self.pool) * info.pooled_width(self.pool)
+    }
+
+    /// Bytes an entry takes.
+    pub fn bytes(&self, info: &EncoderInfo) -> usize {
+        self.values(info) * self.dtype.bytes()
+    }
+
+    pub fn describe(&self, info: &EncoderInfo) -> String {
+        if self.pool == 1 {
+            format!("pre-pool {} x {} {}", info.grid * info.grid, info.width, self.dtype.name())
+        } else {
+            format!("pooled {p}x{p}: {} x {} {}", info.rows(self.pool), info.pooled_width(self.pool), self.dtype.name(), p = self.pool)
+        }
+    }
+}
+
+/// What [`FeatureCache::fill`] did.
+#[derive(Debug, Clone, Default)]
+pub struct FillReport {
+    /// distinct pictures (by their bytes) asked for
+    pub pictures: usize,
+    /// already in the cache in this layout
+    pub cached: usize,
+    /// encoded now
+    pub computed: usize,
+    /// converted from the first cache's raw f32 entries (no encoding)
+    pub converted: usize,
+    /// pictures that could not be read or encoded, with the reason (left out)
+    pub skipped: Vec<(PathBuf, String)>,
+    pub seconds: f64,
+}
+
+/// The encoder's features of pictures, one file each in a [`FeatureLayout`], under a folder of the encoder's own.
 pub struct FeatureCache {
     pub dir: PathBuf,
     pub info: EncoderInfo,
+    pub layout: FeatureLayout,
     encoder: PathBuf,
-    /// picture path -> its file in the cache (the bytes' hash, computed once)
-    keys: std::sync::Mutex<HashMap<PathBuf, PathBuf>>,
+    /// picture path -> its bytes' SHA-256 (computed once)
+    keys: std::sync::Mutex<HashMap<PathBuf, String>>,
     pub computed: usize,
 }
 
 impl FeatureCache {
-    /// The cache for `encoder` under `root`: `<root>/<fingerprint's hash>/` with a `manifest.json`.
+    /// The cache for `encoder` under `root` in the default layout (pool 2, f16).
     pub fn open(root: &Path, encoder: &Path) -> Result<Self> {
+        Self::open_with(root, encoder, FeatureLayout::default())
+    }
+
+    /// The cache for `encoder` under `root`: `<root>/<fingerprint's hash>/` with a `manifest.json`, entries in `layout`.
+    pub fn open_with(root: &Path, encoder: &Path, layout: FeatureLayout) -> Result<Self> {
+        if !(1..=8).contains(&layout.pool) {
+            bail!("feature pool {}: 1 to 8", layout.pool);
+        }
         let fp = encoder_fingerprint(encoder)?;
         let h = format!("{:x}", Sha256::digest(fp.to_string().as_bytes()));
         let dir = root.join(&h[..16]);
         std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
         let manifest = dir.join("manifest.json");
         if !manifest.exists() {
-            std::fs::write(&manifest, serde_json::to_string_pretty(&json!({"encoder": encoder.display().to_string(), "fingerprint": fp}))?)?;
+            std::fs::write(&manifest, serde_json::to_string_pretty(&json!({"encoder": encoder.display().to_string(), "fingerprint": fp,
+                "entries": "<sha256 of the picture>.p<pool>.<f16|f32>: the features pooled (pool_rows) in that dtype; <sha256>.f32: raw f32 (the first format)"}))?)?;
         }
-        Ok(FeatureCache { dir, info: EncoderInfo::from_dir(encoder)?, encoder: encoder.to_path_buf(), keys: Default::default(), computed: 0 })
+        Ok(FeatureCache { dir, info: EncoderInfo::from_dir(encoder)?, layout, encoder: encoder.to_path_buf(), keys: Default::default(), computed: 0 })
     }
 
-    /// The cache file of a picture (its bytes' SHA-256).
-    pub fn path_of(&self, image: &Path) -> Result<PathBuf> {
-        if let Some(p) = self.keys.lock().unwrap().get(image) {
-            return Ok(p.clone());
+    /// A picture's key (its bytes' SHA-256).
+    pub fn key_of(&self, image: &Path) -> Result<String> {
+        if let Some(k) = self.keys.lock().unwrap().get(image) {
+            return Ok(k.clone());
         }
         let bytes = std::fs::read(image).with_context(|| format!("the picture {}", image.display()))?;
-        let p = self.dir.join(format!("{:x}.f32", Sha256::digest(&bytes)));
-        self.keys.lock().unwrap().insert(image.to_path_buf(), p.clone());
-        Ok(p)
+        let k = format!("{:x}", Sha256::digest(&bytes));
+        self.keys.lock().unwrap().insert(image.to_path_buf(), k.clone());
+        Ok(k)
     }
 
-    /// Put features in for a picture (the encoder's output, or a test's).
-    pub fn put(&self, image: &Path, features: &[f32]) -> Result<()> {
-        if features.len() != self.info.feature_len() {
-            bail!("{} feature values for a picture; the encoder gives {}", features.len(), self.info.feature_len());
+    /// The cache file of a picture in this layout.
+    pub fn path_of(&self, image: &Path) -> Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.{}", self.key_of(image)?, self.layout.ext())))
+    }
+
+    /// The first format's file (raw f32, pre-pool) of a picture.
+    fn legacy_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.f32"))
+    }
+
+    /// The encoder's raw output ([grid^2, width] f32) as this layout's entry bytes.
+    pub fn encode_entry(&self, raw: &[f32]) -> Result<Vec<u8>> {
+        if raw.len() != self.info.feature_len() {
+            bail!("{} feature values for a picture; the encoder gives {}", raw.len(), self.info.feature_len());
         }
-        let p = self.path_of(image)?;
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, features.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        std::fs::rename(&tmp, &p)?;
+        let pooled = pool_rows(raw, self.info.width, self.info.grid, self.layout.pool);
+        Ok(match self.layout.dtype {
+            FeatureDtype::F32 => pooled.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            FeatureDtype::F16 => pooled.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect(),
+        })
+    }
+
+    fn write_entry(&self, dst: &Path, raw: &[f32]) -> Result<()> {
+        let bytes = self.encode_entry(raw)?;
+        let tmp = dst.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, dst)?;
         Ok(())
     }
 
+    /// Put features in for a picture: the encoder's raw output ([grid^2, width] f32), kept in this layout.
+    pub fn put(&self, image: &Path, features: &[f32]) -> Result<()> {
+        self.write_entry(&self.path_of(image)?, features)
+    }
+
+    /// A picture's entry as f32: [rows(pool), pooled width(pool)] of this layout.
     pub fn get(&self, image: &Path) -> Result<Vec<f32>> {
         let p = self.path_of(image)?;
         let b = std::fs::read(&p).with_context(|| format!("the features of {} ({}) are not in the cache", image.display(), p.display()))?;
-        if b.len() != self.info.feature_len() * 4 {
-            bail!("{}: {} bytes, a picture's features are {}", p.display(), b.len(), self.info.feature_len() * 4);
+        if b.len() != self.layout.bytes(&self.info) {
+            bail!("{}: {} bytes, a picture's features are {} ({})", p.display(), b.len(), self.layout.bytes(&self.info), self.layout.describe(&self.info));
         }
-        Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(match self.layout.dtype {
+            FeatureDtype::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            FeatureDtype::F16 => b.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+        })
     }
 
-    /// The pictures whose features are not in the cache yet.
+    /// The pictures whose features are not in the cache yet in this layout (one of each, by bytes).
     pub fn missing(&self, images: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -400,15 +543,55 @@ impl FeatureCache {
         Ok(out)
     }
 
-    /// Compute what is missing with the encoder program (one process for all of them); `on_log` hears the progress.
-    pub fn fill(&mut self, images: &[PathBuf], exe: Option<&Path>, threads: usize, on_log: &mut dyn FnMut(String)) -> Result<usize> {
+    /// Compute what is missing: an entry of the first format is converted, the rest go through the encoder program
+    /// (one process for all of them, started only when needed). Each entry is written when its picture is done, so a
+    /// stopped fill resumes where it stopped. Pictures that cannot be read or that the encoder refuses are left out
+    /// (in the report); `on_log` hears the progress with the rate and the time left.
+    pub fn fill(&mut self, images: &[PathBuf], exe: Option<&Path>, threads: usize, on_log: &mut dyn FnMut(String)) -> Result<FillReport> {
         use std::io::{BufRead, BufReader, Write};
-        let todo = self.missing(images)?;
+        let t0 = std::time::Instant::now();
+        let mut rep = FillReport::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = Vec::new();
+        for img in images {
+            match self.key_of(img) {
+                Err(e) => {
+                    if seen.insert(format!("unreadable:{}", img.display())) {
+                        rep.skipped.push((img.clone(), format!("{e:#}")));
+                    }
+                }
+                Ok(k) => {
+                    if !seen.insert(k.clone()) {
+                        continue;
+                    }
+                    rep.pictures += 1;
+                    let dst = self.dir.join(format!("{k}.{}", self.layout.ext()));
+                    if dst.exists() {
+                        rep.cached += 1;
+                        continue;
+                    }
+                    let old = self.legacy_path(&k);
+                    if old.metadata().is_ok_and(|m| m.len() as usize == self.info.feature_len() * 4) {
+                        let b = std::fs::read(&old)?;
+                        let raw: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        self.write_entry(&dst, &raw)?;
+                        rep.converted += 1;
+                        continue;
+                    }
+                    todo.push((img.clone(), dst));
+                }
+            }
+        }
+        if rep.converted > 0 {
+            on_log(format!("picture features: {} converted from the first cache's raw f32 entries to {}", rep.converted, self.layout.describe(&self.info)));
+        }
         if todo.is_empty() {
-            return Ok(0);
+            rep.seconds = t0.elapsed().as_secs_f64();
+            return Ok(rep);
         }
         let exe = find_encoder_exe(exe)?;
-        on_log(format!("picture features: {} to compute with {} ({} cached)", todo.len(), exe.display(), images.len() - todo.len()));
+        on_log(format!("picture features: {} to compute with {} into {} ({} cached, {} each as {})", todo.len(), exe.display(), self.dir.display(), rep.cached,
+                       crate::profile::human_bytes(self.layout.bytes(&self.info) as u64), self.layout.describe(&self.info)));
         let mut c = std::process::Command::new(&exe);
         c.arg("--siglip").arg(&self.encoder).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         if threads > 0 {
@@ -419,39 +602,68 @@ impl FeatureCache {
         let mut lines = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?).lines();
         let ready = lines.next().transpose()?.unwrap_or_default();
         if !ready.starts_with("READY") {
+            let _ = child.wait();
             bail!("{}: {ready}", exe.display());
         }
-        let t0 = std::time::Instant::now();
-        let mut done = 0;
-        for img in &todo {
-            let dst = self.path_of(img)?.with_extension("part");
+        let t1 = std::time::Instant::now();
+        let (mut done, mut last) = (0usize, 0f64);
+        let part = self.dir.join(format!("encoding-{}.part", std::process::id()));
+        for (k, (img, dst)) in todo.iter().enumerate() {
             let abs = std::path::absolute(img)?;
-            writeln!(stdin, "ENC {} {}", abs.display(), dst.display())?;
-            let reply = lines.next().transpose()?.ok_or_else(|| anyhow!("{} stopped", exe.display()))?;
-            let n: usize = reply.strip_prefix("OK ").and_then(|n| n.trim().parse().ok())
-                .ok_or_else(|| anyhow!("{}: {}: {reply}", exe.display(), img.display()))?;
-            if n != self.info.grid * self.info.grid {
-                bail!("{}: {n} rows for {}; the encoder's grid is {} x {}", exe.display(), img.display(), self.info.grid, self.info.grid);
+            let s = abs.display().to_string();
+            if s.split_whitespace().count() != 1 {
+                rep.skipped.push((img.clone(), "a path with white space (the encoder's protocol splits on it)".into()));
+                continue;
             }
-            std::fs::rename(&dst, self.path_of(img)?)?;
-            done += 1;
-            if done % 16 == 0 || done == todo.len() {
-                on_log(format!("picture features: {done} of {} ({:.1} s a picture)", todo.len(), t0.elapsed().as_secs_f64() / done as f64));
+            writeln!(stdin, "ENC {s} {}", part.display())?;
+            let reply = lines.next().transpose()?.ok_or_else(|| anyhow!("{} stopped", exe.display()))?;
+            match reply.strip_prefix("OK ").and_then(|n| n.trim().parse::<usize>().ok()) {
+                None => rep.skipped.push((img.clone(), reply.trim_start_matches("ERR ").to_string())),
+                Some(n) if n != self.info.grid * self.info.grid => {
+                    bail!("{}: {n} rows for {}; the encoder's grid is {} x {}", exe.display(), img.display(), self.info.grid, self.info.grid)
+                }
+                Some(_) => {
+                    let b = std::fs::read(&part)?;
+                    let raw: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    self.write_entry(dst, &raw)?;
+                    done += 1;
+                }
+            }
+            let el = t1.elapsed().as_secs_f64();
+            let n = k + 1;
+            if n == todo.len() || n % 16 == 0 || el - last >= 30.0 {
+                last = el;
+                let rate = n as f64 / el.max(1e-9);
+                on_log(format!("picture features: {n} of {} ({:.2} pictures a second, {:.2} s a picture){}{}", todo.len(), rate, el / n as f64,
+                               if n < todo.len() { format!(", about {} left", crate::profile::human_seconds((todo.len() - n) as f64 / rate)) } else { String::new() },
+                               if rep.skipped.is_empty() { String::new() } else { format!(", {} skipped", rep.skipped.len()) }));
             }
         }
+        std::fs::remove_file(&part).ok();
         writeln!(stdin, "QUIT").ok();
         drop(stdin);
         let _ = child.wait();
         self.computed += done;
-        Ok(done)
+        rep.computed = done;
+        rep.seconds = t0.elapsed().as_secs_f64();
+        Ok(rep)
     }
 
-    /// A pass's projector input: each picture's features pooled, end to end: [pictures * rows, pooled width].
+    /// A pass's projector input: each picture's features pooled by `pool`, end to end: [pictures * rows, pooled
+    /// width], f32. A pooled layout must have the run's pool; a pre-pool one (pool 1) is pooled here.
     pub fn pooled(&self, images: &[&PathBuf], pool: usize, dev: &Device) -> Result<Tensor> {
         let (rows, w) = (self.info.rows(pool), self.info.pooled_width(pool));
+        if self.layout.pool != 1 && self.layout.pool != pool {
+            bail!("the feature cache holds pictures pooled {} x {}; the projector pools {pool} x {pool}", self.layout.pool, self.layout.pool);
+        }
         let mut x = Vec::with_capacity(images.len() * rows * w);
         for i in images {
-            x.extend(pool_rows(&self.get(i)?, self.info.width, self.info.grid, pool));
+            let f = self.get(i)?;
+            if self.layout.pool == pool {
+                x.extend(f);
+            } else {
+                x.extend(pool_rows(&f, self.info.width, self.info.grid, pool));
+            }
         }
         Ok(Tensor::from_vec(x, (images.len() * rows, w), dev)?)
     }
@@ -503,14 +715,15 @@ pub fn estimate_lines(v: &VisionSettings, data: Option<&Path>, hidden: usize, th
         lines.push(format!("{}: {} conversations, {with} with pictures, {} pictures: {} picture tokens in all ({:.0} a conversation on average)", d.display(),
                            rows_read.len(), pics.len(), pics.len() * (rows + 2), (pics.len() * (rows + 2)) as f64 / rows_read.len().max(1) as f64));
         let root = v.feature_cache.clone().unwrap_or_else(default_feature_root);
-        let missing = match FeatureCache::open(&root, &v.encoder) {
+        let layout = FeatureLayout::for_run(v, pool);
+        let missing = match FeatureCache::open_with(&root, &v.encoder, layout) {
             Ok(c) => c.missing(&pics).map(|m| m.len()).unwrap_or(pics.len()),
             Err(_) => pics.len(),
         };
         let t = ENCODER_SECONDS_4_THREADS * 4.0 / threads.clamp(1, 64) as f64;
-        lines.push(format!("feature cache: {} for the pictures ({} each) under {}; {missing} to compute, about {} on {} CPU threads",
-                           crate::profile::human_bytes((pics.len() * info.feature_len() * 4) as u64), crate::profile::human_bytes((info.feature_len() * 4) as u64),
-                           root.display(), crate::profile::human_seconds(missing as f64 * t), threads.clamp(1, 64)));
+        lines.push(format!("feature cache: {} for the pictures ({} each, {}) under {}; {missing} to compute, about {} on {} CPU threads (drishti-encode fills it ahead)",
+                           crate::profile::human_bytes((pics.len() * layout.bytes(&info)) as u64), crate::profile::human_bytes(layout.bytes(&info) as u64),
+                           layout.describe(&info), root.display(), crate::profile::human_seconds(missing as f64 * t), threads.clamp(1, 64)));
     }
     Ok(lines)
 }

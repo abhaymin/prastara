@@ -814,9 +814,13 @@ impl Runner {
                     bail!("the projector maps {} values to {}; this encoder pooled {} x {} gives {} and the text model takes {}", proj.in_dim, proj.out_dim,
                           proj.pool, proj.pool, info.pooled_width(proj.pool), cfg.hidden_size);
                 }
-                let mut features = crate::drishti::FeatureCache::open(&v.feature_cache.clone().unwrap_or_else(crate::drishti::default_feature_root), &v.encoder)?;
+                let mut features = crate::drishti::FeatureCache::open_with(&v.feature_cache.clone().unwrap_or_else(crate::drishti::default_feature_root), &v.encoder,
+                                                                           crate::drishti::FeatureLayout::for_run(v, proj.pool))?;
                 let images: Vec<PathBuf> = data.train.iter().chain(&data.eval).flat_map(|e| e.images.iter().cloned()).collect();
-                features.fill(&images, v.encoder_exe.as_deref(), v.encoder_threads, &mut |l| on_event(Event::Log(l)))?;
+                let filled = features.fill(&images, v.encoder_exe.as_deref(), v.encoder_threads, &mut |l| on_event(Event::Log(l)))?;
+                if let Some((p, why)) = filled.skipped.first() {
+                    bail!("{} pictures could not be encoded (the first, {}: {why}); fix or drop their rows (drishti-encode lists them)", filled.skipped.len(), p.display());
+                }
                 let tokens = crate::drishti::ImageTokens::of(&ChatTokenizer::load(&s.model, s.chat_template.as_deref())?)?;
                 on_event(Event::Log(format!("Drishti: {} pictures, {} rows each ({}x{} grid of {}-wide features pooled {}x{}), a {}-{}-{} projector of {} parameters{}",
                                             images.len(), info.rows(proj.pool), info.grid, info.grid, info.width, proj.pool, proj.pool, proj.in_dim, proj.mid, proj.out_dim,
@@ -1455,7 +1459,7 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
         "lisa": s.lisa.map(|l| json!({"layers": l.layers, "interval": l.interval, "seed": l.seed})),
         "packing": {"packed": s.pack, "units": units, "units_per_epoch": run.sched.per_epoch(), "seqs_per_pass": run.seqs_per_pass},
         "vision": run.vision.as_ref().map(|v| json!({"projector_params": v.proj.params(), "pool": v.proj.pool, "pictures_encoded": v.features.computed,
-                                                     "feature_cache": v.features.dir.display().to_string(), "lora_trained": v.lora.is_some()})),
+                                                     "feature_cache": v.features.dir.display().to_string(), "feature_layout": v.features.layout.ext(), "lora_trained": v.lora.is_some()})),
     }))?)?;
     Ok(report)
 }

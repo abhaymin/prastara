@@ -10,7 +10,7 @@ use candle_core::Device;
 use serde_json::json;
 use strata_workshop::chatdata::ChatTokenizer;
 use strata_workshop::dataset::Record;
-use strata_workshop::drishti::{self, EncoderInfo, FeatureCache, ImageTokens, Projector, ProjectorInit, VisionSettings};
+use strata_workshop::drishti::{self, EncoderInfo, FeatureCache, FeatureDtype, FeatureLayout, ImageTokens, Projector, ProjectorInit, VisionSettings};
 use strata_workshop::finetune::{self, Event, Resume, TrainSettings};
 use strata_workshop::layer_stream::StreamMode;
 use strata_workshop::model::{LoraSpec, Target};
@@ -42,7 +42,12 @@ fn pictures(root: &Path, enc: &Path, cache: &Path, n: usize) -> Vec<(PathBuf, us
 
 /// [`pictures`] in `sub`, each picture's features those of colour `seen(colour)` (a control that hides the colour).
 fn pictures_seen_as(root: &Path, enc: &Path, cache: &Path, n: usize, sub: &str, seen: impl Fn(usize) -> usize) -> Vec<(PathBuf, usize)> {
-    let fc = FeatureCache::open(cache, enc).unwrap();
+    pictures_into(root, enc, &[(cache, FeatureLayout::default())], n, sub, seen)
+}
+
+/// The pictures' raw features (16 rows of 8, f32, not f16-exact) put into each of `caches` in its layout.
+fn pictures_into(root: &Path, enc: &Path, caches: &[(&Path, FeatureLayout)], n: usize, sub: &str, seen: impl Fn(usize) -> usize) -> Vec<(PathBuf, usize)> {
+    let fcs: Vec<FeatureCache> = caches.iter().map(|(c, l)| FeatureCache::open_with(c, enc, *l).unwrap()).collect();
     let dir = root.join(sub);
     std::fs::create_dir_all(&dir).unwrap();
     let mut st = 99u64;
@@ -50,14 +55,20 @@ fn pictures_seen_as(root: &Path, enc: &Path, cache: &Path, n: usize, sub: &str, 
         let c = i % COLOURS.len();
         let p = dir.join(format!("p{i}.png"));
         std::fs::write(&p, format!("{sub}: picture {i} of colour {c}")).unwrap();
-        let fc_ = seen(c);
-        let f: Vec<f32> = (0..16 * 8).map(|k| {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let noise = ((st >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.2;
-            (if (k + 3 * fc_) % 4 == 0 { 2.0 } else { -0.5 }) + noise
-        }).collect();
-        fc.put(&p, &f).unwrap();
+        let f = raw_features(&mut st, seen(c));
+        for fc in &fcs {
+            fc.put(&p, &f).unwrap();
+        }
         (p, c)
+    }).collect()
+}
+
+/// One picture's raw features: the colour's own pattern over the 16 x 8 values, a little noise.
+fn raw_features(st: &mut u64, colour: usize) -> Vec<f32> {
+    (0..16 * 8).map(|k| {
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let noise = ((*st >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.2;
+        (if (k + 3 * colour) % 4 == 0 { 2.0 } else { -0.5 }) + noise
     }).collect()
 }
 
@@ -296,6 +307,148 @@ fn a_resumed_run_ends_where_an_uninterrupted_one_does() {
             assert_eq!(t.flatten_all().unwrap().to_vec1::<f32>().unwrap(), b[k].flatten_all().unwrap().to_vec1::<f32>().unwrap(), "{f} {k}");
         }
     }
+}
+
+/// The cache after the pooling in f16 (the default) trains as the pre-pool f32 features pooled per pass (the first
+/// cache's way, what an uncached run computes): the same steps within f16's rounding; the pooled f32 cache is the
+/// same bits as the pre-pool one (the pooling is a fixed rearrangement before the projector's first layer).
+#[test]
+fn pooled_f16_cache_trains_as_the_uncached_features() {
+    let (root, model, enc) = setup("f16");
+    let layouts = [("raw-f32", FeatureLayout { pool: 1, dtype: FeatureDtype::F32 }), ("pooled-f32", FeatureLayout { pool: 2, dtype: FeatureDtype::F32 }),
+                   ("pooled-f16", FeatureLayout { pool: 2, dtype: FeatureDtype::F16 })];
+    let roots: Vec<PathBuf> = layouts.iter().map(|(n, _)| root.join(n)).collect();
+    let caches: Vec<(&Path, FeatureLayout)> = roots.iter().zip(&layouts).map(|(r, (_, l))| (r.as_path(), *l)).collect();
+    let pics = pictures_into(&root, &enc, &caches, 12, "pics", |c| c);
+    let data = root.join("pics").join("train.jsonl");
+    common::write_jsonl(&data, &picture_rows(&pics));
+    let mut results = Vec::new();
+    for ((name, l), r) in layouts.iter().zip(&roots) {
+        let mut s = settings(&model, &data, &root.join(format!("out-{name}")));
+        let mut v = vision(&enc, r);
+        v.train_lora = true;
+        v.feature_dtype = l.dtype;
+        v.feature_prepool = l.pool == 1;
+        s.vision = Some(v);
+        s.epochs = 2.0;
+        s.pack = true;
+        let rep = run(&s);
+        let proj = tensors(&s.out.join("projector/projector.safetensors"));
+        results.push((rep.losses, proj));
+    }
+    let (raw, pooled32, half) = (&results[0], &results[1], &results[2]);
+    assert_eq!(raw.0, pooled32.0, "pooled f32 entries are the pre-pool features' bits");
+    let dl = raw.0.iter().zip(&half.0).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let mut dw = 0f32;
+    for (k, t) in &raw.1 {
+        assert_eq!(t.flatten_all().unwrap().to_vec1::<f32>().unwrap(), pooled32.1[k].flatten_all().unwrap().to_vec1::<f32>().unwrap(), "{k}");
+        let d = (t - &half.1[k]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        dw = dw.max(d);
+    }
+    eprintln!("{} steps: losses {:.5?} (f32) vs {:.5?} (f16); largest loss difference {dl:.2e}, largest projector weight difference {dw:.2e}",
+              raw.0.len(), raw.0, half.0);
+    assert!(raw.0.len() >= 6);
+    assert!(dl < 1e-4, "the f16 cache's losses are within f16's rounding of the f32 ones: {dl}");
+    assert!(dw < 5e-4, "the projector too: {dw}");
+    assert!(raw.0 != half.0 || dw > 0.0, "the f16 rounding is there (the features are not f16-exact)");
+}
+
+/// A stand-in encoder with am2strata-vision's protocol: for `ENC <picture> <out>` it copies `<picture>.raw` (the
+/// test's raw f32 features) to `<out>`, or answers ERR when there is none.
+fn fake_encoder(dir: &Path) -> PathBuf {
+    let p = dir.join("fake-vision.sh");
+    std::fs::write(&p, "#!/bin/sh\necho READY fake\nwhile read cmd img dst; do\n  case \"$cmd\" in\n    QUIT) exit 0;;\n    ENC) if [ -f \"$img.raw\" ]; then cp \"$img.raw\" \"$dst\" && echo OK 16; else echo \"ERR cannot decode $img\"; fi;;\n  esac\ndone\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// Through the encoder program: an entry read back is what the encoder's output pooled and rounded to f16 gives (a
+/// hit equals a recompute, byte for byte when recomputed); a second fill finds everything (it resumes); pictures
+/// that cannot be read or encoded are skipped and counted; the first format's raw f32 entries are converted, not
+/// encoded again; another layout never reads these entries. drishti-encode does the same from the command line.
+#[test]
+fn a_cache_hit_equals_a_recompute() {
+    let (root, _model, enc) = setup("hit");
+    let exe = fake_encoder(&root);
+    let cache = root.join("features");
+    let dir = root.join("pics");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = 7u64;
+    let mut raws = Vec::new();
+    let mut images = Vec::new();
+    for i in 0..4 {
+        let p = dir.join(format!("p{i}.png"));
+        std::fs::write(&p, format!("picture {i}")).unwrap();
+        let f = raw_features(&mut st, i);
+        std::fs::write(p.with_extension("png.raw"), f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        raws.push(f);
+        images.push(p);
+    }
+    let undecodable = dir.join("broken.png");
+    std::fs::write(&undecodable, "no features for this one").unwrap();
+    let gone = dir.join("missing.png");
+    let mut all = images.clone();
+    all.extend([undecodable.clone(), gone.clone(), images[0].clone()]);
+    let mut fc = FeatureCache::open(&cache, &enc).unwrap();
+    assert_eq!(fc.layout, FeatureLayout { pool: 2, dtype: FeatureDtype::F16 });
+    let mut log = Vec::new();
+    let r = fc.fill(&all, Some(&exe), 0, &mut |l| log.push(l)).unwrap();
+    assert_eq!((r.pictures, r.cached, r.computed, r.converted, r.skipped.len()), (5, 0, 4, 0, 2), "{r:?}");
+    assert!(log.iter().any(|l| l.contains("pictures a second")), "{log:?}");
+    let info = fc.info;
+    for (p, raw) in images.iter().zip(&raws) {
+        let want: Vec<f32> = drishti::pool_rows(raw, info.width, info.grid, 2).iter().map(|v| half::f16::from_f32(*v).to_f32()).collect();
+        assert_eq!(fc.get(p).unwrap(), want, "a hit is the encoder's output pooled and rounded to f16");
+        assert_eq!(std::fs::metadata(fc.path_of(p).unwrap()).unwrap().len() as usize, info.rows(2) * info.pooled_width(2) * 2);
+    }
+    // resumed: nothing to do; recomputed: the same bytes
+    let r2 = fc.fill(&all, Some(&exe), 0, &mut |_| {}).unwrap();
+    assert_eq!((r2.cached, r2.computed), (4, 0));
+    let entry = fc.path_of(&images[1]).unwrap();
+    let before = std::fs::read(&entry).unwrap();
+    std::fs::remove_file(&entry).unwrap();
+    let r3 = fc.fill(&all, Some(&exe), 0, &mut |_| {}).unwrap();
+    assert_eq!((r3.cached, r3.computed), (3, 1));
+    assert_eq!(std::fs::read(&entry).unwrap(), before, "a recompute writes the same entry");
+    // the first format's raw f32 entry is converted (the encoder has no .raw for this picture)
+    let old = dir.join("old.png");
+    std::fs::write(&old, "a picture from the first cache").unwrap();
+    let key = fc.key_of(&old).unwrap();
+    let raw_old = raw_features(&mut st, 2);
+    std::fs::write(fc.dir.join(format!("{key}.f32")), raw_old.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let r4 = fc.fill(std::slice::from_ref(&old), Some(&exe), 0, &mut |_| {}).unwrap();
+    assert_eq!((r4.converted, r4.computed, r4.skipped.len()), (1, 0, 0));
+    let want: Vec<f32> = drishti::pool_rows(&raw_old, info.width, info.grid, 2).iter().map(|v| half::f16::from_f32(*v).to_f32()).collect();
+    assert_eq!(fc.get(&old).unwrap(), want);
+    // other layouts keep their own entries
+    let other = FeatureCache::open_with(&cache, &enc, FeatureLayout { pool: 1, dtype: FeatureDtype::F16 }).unwrap();
+    assert_eq!(other.dir, fc.dir);
+    assert_eq!(other.missing(&images).unwrap().len(), 4);
+    let f32c = FeatureCache::open_with(&cache, &enc, FeatureLayout { pool: 2, dtype: FeatureDtype::F32 }).unwrap();
+    assert_eq!(f32c.missing(&images).unwrap().len(), 4);
+    // a pool 3 run cannot read pool 2 entries; a pre-pool cache serves any pool
+    assert!(fc.pooled(&[&images[0]], 3, &Device::Cpu).is_err());
+    // drishti-encode: the dataset's pictures, resumed, the unreadable ones counted
+    let rows: Vec<serde_json::Value> = all.iter().map(|p| json!({"messages": [{"role": "user", "content": "<image>\nWhat?"}, {"role": "assistant", "content": "That."}],
+                                                               "images": [p.file_name().unwrap().to_str().unwrap()]})).collect();
+    let data = dir.join("rows.jsonl");
+    common::write_jsonl(&data, &rows);
+    let encode = |extra: &[&str]| -> Vec<serde_json::Value> {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_am2strata-workshop")).args(["--json", "drishti-encode", "--data"]).arg(&data).arg("--vision").arg(&enc)
+            .arg("--feature-cache").arg(&cache).arg("--vision-exe").arg(&exe).args(extra).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let ev = encode(&["--feature-prepool"]);
+    let done = ev.iter().find(|e| e["event"] == "done").unwrap_or_else(|| panic!("{ev:?}"));
+    assert_eq!((done["computed"].as_u64(), done["skipped"].as_u64(), done["layout"].as_str()), (Some(4), Some(2), Some("p1.f16")), "{done}");
+    let again = encode(&["--feature-prepool"]);
+    let done = again.iter().find(|e| e["event"] == "done").unwrap();
+    assert_eq!((done["cached"].as_u64(), done["computed"].as_u64()), (Some(4), Some(0)));
+    let pre = FeatureCache::open_with(&cache, &enc, FeatureLayout { pool: 1, dtype: FeatureDtype::F16 }).unwrap();
+    let a = pre.pooled(&[&images[0]], 2, &Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert_eq!(a, fc.get(&images[0]).unwrap(), "pre-pool f16 pooled per pass = pooled f16 entries");
 }
 
 /// The whole path with the real encoder (ignored; AM2_SIGLIP_DIR and the engine's am2strata-vision, found as

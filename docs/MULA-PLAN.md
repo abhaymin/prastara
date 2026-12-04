@@ -364,5 +364,9 @@ contexts, and Mula refining itself on Prastara's own tasks.
   - `am2strata-workshop export-mmproj` writes the encoder and projector as one mmproj GGUF (projector type
     `drishti`), which `am2strata-vision --mmproj` reads and a Kosha pack carries; the Rust engine takes the rows in
     GENI on qwen3 / qwen3moe with the loop (CPU path).
+  - the feature cache keeps each picture after the fixed 2 x 2 pooling in f16 (`<sha256>.p2.f16`, 1.8 MB a picture,
+    was 3.4 MB raw f32; the pooling is a space-to-depth, so it keeps every value: a quarter-size cache would need an
+    averaging pool, a different projector); `--feature-prepool` / `--feature-dtype f32` keep the other layouts, and
+    `am2strata-workshop drishti-encode --data <jsonl> --vision <dir>` fills it ahead (resumable, 5.9 s a picture here);
   - open: the projector's real training run (GPU), the device graph taking rows, Mula's chat template writing
     `<|vision_start|><|image_pad|><|vision_end|>` for the server, OCR data.
