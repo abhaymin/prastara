@@ -4942,7 +4942,9 @@ async function wsSubmit(body, btn) {
   const label = btn.textContent; btn.disabled = true;
   try {
     for (const k of Object.keys(body)) if (body[k] === "") delete body[k];
-    const node = $("ws-runon").hidden ? "" : $("ws-node").value;
+    // a training on a released private dataset (Use in Drishti training) never names another machine
+    const privateTrain = body.kind === "train" && $("ws-t-data").dataset.private === "1";
+    const node = $("ws-runon").hidden || privateTrain ? "" : $("ws-node").value;
     if (node) { body.node = node; if (node !== "any" && $("ws-keep").checked) body.keep_on_node = true; }
     const j = await wsFetch("v1/workshop/jobs", {method: "POST", body: JSON.stringify(body)});
     toast("success", `Job #${j.id} queued`, `${body.kind}${j.node ? ` on ${j.node}` : j.picked ? ` on ${j.picked}` : ""}: it shows under Jobs`);
@@ -5274,10 +5276,11 @@ $("ws-pi-go").onclick = async (e) => {
   const what = p.network ? "Fetch" : "Copy";
   if (!confirm(`${what} this source into the private quarantine?\n\n${p.what}\n${fmtBytes(p.bytes || 0)} (${p.bytes} bytes) in ${p.files} files` +
     `${p.commit ? `\ncommit ${p.commit}` : ""}\n\nNothing is released until every item has passed the checks on this PC.`)) return;
-  wsPiStart({kind: "private-import", name, source, attestation: $("ws-pi-attest").value.trim(), confirm_bytes: p.bytes}, btn);
+  wsPiStart({kind: "private-import", name, source, attestation: $("ws-pi-attest").value.trim(), confirm_bytes: p.bytes,
+    drishti: $("ws-pi-drishti").checked}, btn);
 };
 const wsPiCounts = (c) => c ? `fetched ${c.fetched ?? 0} · checked ${c.checked ?? 0} of ${c.items ?? 0} · rejected ${c.rejected ?? 0} · ` +
-  `deleted ${c.deleted ?? 0} · released ${c.released ?? 0}` : "";
+  `deleted ${c.deleted ?? 0} · released ${c.released ?? 0}` + (c.drishti_pairs || c.captions ? ` · Drishti pairs ${c.drishti_pairs ?? 0}` : "") : "";
 let wsPiAt = 0;
 async function wsPiRefresh(jobs) {
   const live = jobs.filter((x) => x.kind === "private-import" && (x.state === "running" || x.state === "queued"));
@@ -5293,18 +5296,37 @@ async function wsPiRefresh(jobs) {
     (i.reason ? `<br><span class="muted">${esc(i.reason)}</span>` : "") +
     (live.length ? "" : ` <button type="button" class="st-btn st-btn--ghost" data-pi-resume="${esc(i.id)}" data-pi-name="${esc(i.name)}">Check again</button>` +
       ` <button type="button" class="st-btn st-btn--ghost" data-pi-discard="${esc(i.id)}">Discard</button>`) + "</li>");
-  const sets = (l.datasets || []).map((d) => `<li><span class="ws-tag ws-tag--private">private</span> <span class="mono">${esc(d.name)}</span></li>`);
+  const sets = (l.datasets || []).map((d) => `<li><span class="ws-tag ws-tag--private">private</span> <span class="mono">${esc(d.name)}</span>` +
+    (d.drishti ? ` <button type="button" class="st-btn st-btn--ghost" data-pi-drishti="${esc(d.drishti)}">Use in Drishti training</button>` : "") + "</li>");
   $("ws-pi-list").innerHTML = (rows.length ? `<p>In quarantine (nothing in it is used or shown):</p><ul>${rows.join("")}</ul>` : "") +
     (sets.length ? `<p>Released:</p><ul>${sets.join("")}</ul>` : "") +
     `<p class="muted">Check models go in <code>${esc(l.check_models || "")}</code> (see docs/internal/PRIVATE-DATA.md).</p>`;
   for (const b of document.querySelectorAll("[data-pi-resume]")) b.onclick = (e) =>
     wsPiStart({kind: "private-import", name: b.dataset.piName, resume: b.dataset.piResume}, e.currentTarget);
+  // the Train step pre-filled with the released pairs; it is marked private there, so it never gets a "node"
+  for (const b of document.querySelectorAll("[data-pi-drishti]")) b.onclick = () => wsUseForDrishti(b.dataset.piDrishti);
   for (const b of document.querySelectorAll("[data-pi-discard]")) b.onclick = async () => {
     if (!confirm(`Delete everything import ${b.dataset.piDiscard} holds in quarantine? It cannot be undone.`)) return;
     try { await wsFetch(`v1/workshop/private-imports/${encodeURIComponent(b.dataset.piDiscard)}/discard`, {method: "POST"}); } catch (e) { wsError(e.message); }
     wsPiAt = 0; refreshJobs();
   };
 }
+
+// A released private dataset's drishti.jsonl into the Train step. The data field carries data-private (the job is sent
+// without "node": the server keeps a training on private data on this PC anyway) and data-drishti-vision (the pairs
+// are picture + caption rows for the vision projector).
+// TODO(drishti merge): workshop/drishti adds the Train step's vision fields (the SigLIP folder, sent as "vision");
+// once merged, switch the step to vision training here, e.g. $("ws-t-vision") shown and focused.
+function wsUseForDrishti(path) {
+  const data = $("ws-t-data");
+  data.value = path;
+  data.dataset.private = "1";
+  data.dataset.drishtiVision = "1";
+  wsStep("train");
+  data.dispatchEvent(new Event("change"));
+  toast("info", "Train step filled", "the Drishti pairs are private: this training runs on this PC only, and what it makes is marked private");
+}
+$("ws-t-data").addEventListener("input", () => { delete $("ws-t-data").dataset.private; delete $("ws-t-data").dataset.drishtiVision; });
 
 // ------------------------------------------------------------------ Workshop: cleaning a dataset
 const wsLines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);

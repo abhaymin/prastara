@@ -97,7 +97,9 @@ impl Workshop {
 
     /// A private-import job: `"name"`, `"source"`, `"attestation"`? (a SOURCE.toml inside the Workshop's folders;
     /// needed for a URL or Hub source), `"confirm_bytes"` (a network source: the size the owner confirmed),
-    /// `"minor_share"`? (at most 0.01), `"resume"`? (an import id in quarantine) -> `<data>/private/datasets/<name>`.
+    /// `"minor_share"`? (at most 0.01), `"drishti"`? (true: also pair pictures with captions into `drishti.jsonl` for
+    /// Mula Drishti's vision training; default false), `"resume"`? (an import id in quarantine) ->
+    /// `<data>/private/datasets/<name>`. The job's result then carries `"drishti": {"path", "pairs", ...}`.
     pub(super) fn plan_import(&self, req: &Value) -> Result<(String, Vec<String>, PathBuf), String> {
         let name = req["name"].as_str().filter(|n| !n.is_empty()).ok_or("private-import needs \"name\": the dataset's name")?;
         if !plain(name, 64) {
@@ -110,6 +112,7 @@ impl Workshop {
             return Err(format!("{}: a private dataset of this name exists; pick another \"name\"", output.display()));
         }
         let mut args = vec!["private-import".to_string(), "--name".into(), name.into(), "--data-dir".into(), data_dir.display().to_string()];
+        args.extend(drishti_flag(req)?);
         // a resume: the import in quarantine keeps its own source and SOURCE.toml (and fetches only what a cut
         // download left, of the size confirmed then)
         if let Some(id) = req["resume"].as_str().filter(|i| !i.is_empty()) {
@@ -172,10 +175,42 @@ impl Workshop {
         }
     }
 
+    /// Why a training job must run on this machine only (None: its data is not private): its `"data"` or
+    /// `"eval_data"` is in the private folder (a released private dataset, its `drishti.jsonl` too) or is marked
+    /// private. Such a job is never sent to a cluster worker, named or `"any"`.
+    pub(crate) fn train_local_only(&self, req: &Value) -> Option<String> {
+        if req["kind"].as_str() != Some("train") {
+            return None;
+        }
+        let root = private_root(&self.data_dir());
+        let paths: Vec<PathBuf> = ["data", "eval_data"].iter().filter_map(|k| req[*k].as_str()).filter(|p| !p.is_empty())
+            .filter_map(|p| self.allowed(p, true).ok()).collect();
+        private_paths_reason(&paths, &root)
+    }
+
     /// Why a job over these paths must keep its chats on this machine (None: no private input).
     pub(super) fn private_input(paths: &[PathBuf]) -> Option<String> {
         paths.iter().find_map(|p| crate::cluster_workshop::private_reason(p))
     }
+}
+
+/// `"drishti"`: true or false (default false) -> `--drishti`.
+pub(super) fn drishti_flag(req: &Value) -> Result<Vec<String>, String> {
+    match &req["drishti"] {
+        Value::Null | Value::Bool(false) => Ok(vec![]),
+        Value::Bool(true) => Ok(vec!["--drishti".into()]),
+        _ => Err("\"drishti\" is true or false (pair pictures with their captions for Drishti)".into()),
+    }
+}
+
+/// Why these paths keep a job on this machine: inside the private folder `root`, or marked private.
+pub(super) fn private_paths_reason(paths: &[PathBuf], root: &Path) -> Option<String> {
+    paths.iter().find_map(|p| {
+        if crate::cluster_workshop::private_root_holds(root, p) {
+            return Some(format!("{} is in the private folder", p.display()));
+        }
+        crate::cluster_workshop::private_reason(p)
+    })
 }
 
 async fn run_command(args: Vec<String>) -> Result<Vec<Value>, String> {
@@ -227,6 +262,8 @@ pub async fn list_get(State(s): State<AppState>, headers: HeaderMap) -> Response
         .filter(|e| e.path().join("dataset.card.md").is_file())
         .map(|e| json!({"name": e.file_name().to_string_lossy(), "path": e.path().display().to_string(),
                         "manifest": e.path().join("manifest.jsonl").display().to_string(),
+                        // --drishti: the picture-caption pairs, for the Train step's "Use in Drishti training"
+                        "drishti": e.path().join("drishti.jsonl").is_file().then(|| e.path().join("drishti.jsonl").display().to_string()),
                         "text": e.path().join("text.jsonl").is_file().then(|| e.path().join("text.jsonl").display().to_string())}))
         .collect();
     datasets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -264,5 +301,71 @@ mod tests {
         assert!(in_quarantine(Path::new("/d/Strata-data/Private/Quarantine/x")));
         assert!(!in_quarantine(Path::new("/d/Strata-data/private/datasets/x/text.jsonl")));
         assert!(url_ok("https://example.com/a.zip") && url_ok("http://127.0.0.1:8/a") && !url_ok("http://example.com/a") && !url_ok("https://a b"));
+    }
+
+    /// A Workshop over a temporary data folder (synthetic files only).
+    fn workshop(tag: &str) -> (Workshop, PathBuf) {
+        let base = std::env::temp_dir().join(format!("ws-pi-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let data = base.join("Strata-data");
+        for d in ["workshop", "private/datasets", "models/tiny"] {
+            std::fs::create_dir_all(data.join(d)).unwrap();
+        }
+        std::fs::write(data.join("models/tiny/config.json"), "{}").unwrap();
+        let roots = [data.join("workshop"), data.join("private"), data.join("models")].iter().map(|r| r.canonicalize().unwrap()).collect();
+        let w = Workshop { roots, out_dir: data.join("workshop").canonicalize().unwrap(), models_dir: data.join("models"), packs_dir: data.join("packs"),
+                           aipacs_dir: data.join("aipacs"), jobs: Default::default(), next: std::sync::Mutex::new(1), gate: tokio::sync::Mutex::new(()),
+                           server: Default::default(), mgr: Default::default() };
+        (w, base)
+    }
+
+    #[test]
+    fn the_drishti_option_is_checked_and_off_by_default() {
+        let (w, base) = workshop("drishti");
+        let src = base.join("Strata-data/workshop/src");
+        std::fs::create_dir_all(&src).unwrap();
+        let req = |d: Value| json!({"kind": "private-import", "name": "pics", "source": {"folder": src.display().to_string()}, "drishti": d});
+        let (_, args, out) = w.plan_import(&req(Value::Null)).unwrap();
+        assert!(!args.contains(&"--drishti".to_string()), "off by default: {args:?}");
+        assert!(out.ends_with("private/datasets/pics"));
+        assert!(!w.plan_import(&req(json!(false))).unwrap().1.contains(&"--drishti".to_string()));
+        assert!(w.plan_import(&req(json!(true))).unwrap().1.contains(&"--drishti".to_string()));
+        for bad in [json!("yes"), json!(1), json!({})] {
+            assert!(w.plan_import(&req(bad)).unwrap_err().contains("\"drishti\" is true or false"));
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_released_private_dataset_trains_here_only() {
+        let (w, base) = workshop("train");
+        let set = base.join("Strata-data/private/datasets/pics");
+        std::fs::create_dir_all(set.join("files")).unwrap();
+        std::fs::write(set.join("dataset.card.md"), "<!-- prastara: private -->\n# Private dataset card: pics\n").unwrap();
+        let row = json!({"messages": [{"role": "user", "content": "<image>\nDescribe this image."}, {"role": "assistant", "content": "A blue square."}],
+                         "images": ["files/00.png"], "private": true});
+        std::fs::write(set.join("drishti.jsonl"), format!("{row}\n")).unwrap();
+        let data = set.join("drishti.jsonl").display().to_string();
+        let model = base.join("Strata-data/models/tiny").display().to_string();
+        // allowed as --data: the private folder is one of the Workshop's folders
+        let (kind, args, _) = w.plan(&json!({"kind": "train", "model": model, "data": data})).unwrap();
+        assert_eq!(kind, "train");
+        assert!(args.windows(2).any(|a| a[0] == "--data" && a[1].ends_with("private/datasets/pics/drishti.jsonl")), "{args:?}");
+        // and it stays on this machine: never a cluster worker, named or "any"
+        let why = w.train_local_only(&json!({"kind": "train", "model": model, "data": data, "node": "macm4"})).unwrap();
+        assert!(why.contains("private folder"), "{why}");
+        // a dataset elsewhere is private by its rows too
+        let other = base.join("Strata-data/workshop/rows.jsonl");
+        std::fs::write(&other, format!("{row}\n")).unwrap();
+        assert!(w.train_local_only(&json!({"kind": "train", "model": model, "data": other.display().to_string()})).is_some());
+        std::fs::write(&other, "{\"messages\": []}\n").unwrap();
+        assert!(w.train_local_only(&json!({"kind": "train", "model": model, "data": other.display().to_string()})).is_none());
+        assert!(w.train_local_only(&json!({"kind": "convert", "input": data})).is_none(), "only training is judged here");
+        // the quarantine stays refused
+        let q = base.join("Strata-data/private/quarantine/pics-1");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(q.join("rows.jsonl"), format!("{row}\n")).unwrap();
+        assert!(w.plan(&json!({"kind": "train", "model": model, "data": q.join("rows.jsonl").display().to_string()})).unwrap_err().contains("quarantine"));
+        std::fs::remove_dir_all(&base).ok();
     }
 }

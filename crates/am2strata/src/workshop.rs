@@ -2061,8 +2061,14 @@ pub async fn jobs_post(State(s): State<AppState>, headers: HeaderMap, Json(req):
     if crate::foreign_origin(&s, &headers) {
         return crate::not_own_page("Workshop jobs can be started");
     }
-    // "node": another machine of the cluster, or "any" (cluster_workshop.rs)
+    // "node": another machine of the cluster, or "any" (cluster_workshop.rs); training on private data (a released
+    // private dataset or its drishti.jsonl) never leaves this PC, not even for a named worker
     if crate::cluster_workshop::routed(&req) {
+        let (w2, r2) = (w.clone(), req.clone());
+        if let Some(why) = tokio::task::spawn_blocking(move || w2.train_local_only(&r2)).await.unwrap_or(None) {
+            return error(StatusCode::BAD_REQUEST, "private_data",
+                         format!("{why}: training on private data runs on this machine only; leave out \"node\""));
+        }
         return crate::cluster_workshop::submit(&s, &w, req).await;
     }
     let mut req = req;

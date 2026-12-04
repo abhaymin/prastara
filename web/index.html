@@ -712,12 +712,20 @@ origin = "my own photos, 2026"</pre>
                 <input class="st-input mono" id="ws-pi-pattern" autocomplete="off" placeholder="data/*.zip"></div>
               <div class="ws-field ws-field--wide"><label class="st-label" for="ws-pi-attest">SOURCE.toml <output>needed for a link or a Hub dataset</output></label>
                 <input class="st-input mono" id="ws-pi-attest" autocomplete="off" placeholder="default: the folder's own SOURCE.toml"></div>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-pi-drishti"> Pair pictures with captions for Drishti (vision)
+                <span class="muted">· <code>x.png</code> with <code>x.txt</code> or <code>x.caption</code>, a JSONL/CSV or Parquet with picture and caption
+                columns (a <code>[drishti]</code> table in SOURCE.toml names them); only pairs where both passed every check</span></label>
               <details class="ws-more ws-field--wide small"><summary>What its <code>SOURCE.toml</code> says</summary>
                 <pre class="mono small">owner_attests_adults_only = true
 owner_attests_consent = true
 origin = "where it came from"
 licence = "its licence"            # a link or a Hub dataset
-url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/..."</pre>
+url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/..."
+
+[drishti]                          # only with "Pair pictures with captions"; all optional
+image = "image"                    # the picture column (a file name, or Parquet bytes)
+caption = "text"                   # the caption column
+prompt = "Describe this image."    # the question each row asks</pre>
                 <p class="muted small">A SOURCE.toml outside the folder must name the source it is for. Without one, nothing is read.</p>
               </details>
               <p class="ws-field--wide muted small">Fixed checks you cannot turn off: an item flagged as involving a minor is deleted at
