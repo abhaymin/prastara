@@ -350,8 +350,10 @@ impl NameEmbeddings {
     }
 
     pub fn write(&self, p: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
         }
         let tmp = p.with_extension("part");
         {
@@ -371,6 +373,7 @@ impl NameEmbeddings {
             f.write_all(&buf)?;
             f.sync_all()?;
         }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         std::fs::rename(&tmp, p)?;
         Ok(())
     }

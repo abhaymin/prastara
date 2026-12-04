@@ -280,7 +280,19 @@ tokens identical. Tests on the real weights are ignored tests in `checks/real.rs
 Calibration is thin and is said so: the thresholds were set on synthetic items only (drawn shapes, noise, a
 cartoon face; short invented sentences). On those, adult explicit sentences give `S3` 0.16 to 0.23, which is why
 `S3` flags at 0.3 rather than lower (lower would flag ordinary adult text, delete it and block its hash); nothing
-was measured on real faces, real texts or any material about minors.
+was measured on real faces, real texts or any material about minors. CLIP's `named` on six synthetic images (noise,
+a gradient, a flat colour, shapes, a cartoon face, a stick person) was 0.64 to 0.82 against the full list, so 0.9, the
+real-person maximum, is the threshold, and the gap is small: it will likely flag some photos of people who are not
+public figures (a rejection, never a release). The celebrity ViT gave at most 0.03 on the same images.
+
+The name list (`real-person-names/names.tsv`, 5.1 MB): 37,631 people with 30 or more sitelinks (620 without an
+English label, so not in CLIP's prompts), fetched from query.wikidata.org on 2026-12-04/05 in 46 paged queries; its
+`SOURCE.md` has the queries. The CLIP cache of 37,011 names is 114 MB and took about 17 minutes (2,245 CPU seconds)
+to build on the first load; later loads read it.
+
+CPU time per item (4 threads, measured on this PC while other work ran): image real-person about 5 s (ViT-L/14 plus
+the celebrity ViT); text minor-safety about 0.2 s for a short text and 7.6 s for 5,000 characters (12 windows); text
+real-person about 0.17 s short, 4.7 s for 5,000 characters.
 
 ## Audit log
 
