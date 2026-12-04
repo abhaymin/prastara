@@ -20,7 +20,7 @@
 //! am2strata-workshop import <mapping.json>... --out-dir <dir>   (Parquet, JSON, JSONL, CSV, TSV, lines, CoNLL-U, OPUS Moses → chat JSONL)
 //! am2strata-workshop import-peek <file-or-glob[!zip-member-glob]>... [--n 3] [--format F] [--json-path P]
 //! am2strata-workshop private-data --name <name> --source <folder>... [--model <local-model>] [--data-dir ~/Development/Strata-data]
-//! am2strata-workshop private-import (--folder <dir> | --url <https-url> | --hf <owner/name> [--revision main] [--pattern "*.zip"]) --name <name> [--attestation SOURCE.toml] [--confirm-bytes N] [--id <import-id>]
+//! am2strata-workshop private-import (--folder <dir> | --url <https-url> | --hf <owner/name> [--revision main] [--pattern "*.zip"]) --name <name> [--attestation SOURCE.toml] [--confirm-bytes N] [--id <import-id>] [--drishti]
 //! am2strata-workshop private-import-probe (--folder <dir> | --url <https-url> | --hf <owner/name>)
 //! am2strata-workshop private-import-discard --id <import-id>
 //! am2strata-workshop grade-train --model <hf-folder> --data <prompts.jsonl> --samples N --grader code|judge --rounds R --suite <suite.json> --out <dir>
@@ -390,6 +390,11 @@ enum Cmd {
         /// one check of one item at most this many seconds
         #[arg(long, default_value_t = 120)]
         check_timeout_s: u64,
+        /// also pair pictures with their captions (sidecar x.txt / x.caption, a JSONL/CSV/TSV with image and caption
+        /// columns, Parquet rows; a [drishti] table in SOURCE.toml names the columns) into drishti.jsonl, for Mula
+        /// Drishti's vision training; only pairs whose picture and caption both passed every check
+        #[arg(long)]
+        drishti: bool,
         #[arg(long, default_value = "~/Development/Strata-data")]
         data_dir: String,
     },
@@ -1900,7 +1905,7 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             Ok((s.out_dir(), "private-dataset".into(), json!({"private": true, "vision_rows": r.vision_rows, "prompt_rows": r.prompt_rows,
                 "text_rows": r.text_rows, "dropped": r.dropped, "blocked": r.blocked.len()})))
         }
-        Cmd::PrivateImport { src, name, attestation, confirm_bytes, minor_share, id, check_timeout_s, data_dir } => {
+        Cmd::PrivateImport { src, name, attestation, confirm_bytes, minor_share, id, check_timeout_s, drishti, data_dir } => {
             use strata_workshop::private_import as pi;
             let root = strata_workshop::private_data::private_root(&home_path(data_dir)?);
             // a resume takes the source its import started with (kept in quarantine)
@@ -1915,6 +1920,7 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             s.confirm_bytes = *confirm_bytes;
             s.minor_share = *minor_share;
             s.timeout = std::time::Duration::from_secs((*check_timeout_s).clamp(1, 3600));
+            s.drishti = *drishti;
             // a folder never needs it (a bad HF_ENDPOINT then only stops a network source)
             let net = pi::Net::from_env().ok();
             out.event(json!({"event": "start", "what": if id.is_some() { format!("private import {} resumed", s.id) } else { format!("private import {} of {} into quarantine", s.id, spec.describe()) }}));
@@ -1928,7 +1934,16 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             match pi::run(&s, net.as_ref(), &mut loader, &mut progress, &stop).map_err(|e| format!("{e:#}"))? {
                 pi::Outcome::Released { dir, counts } => {
                     out.event(json!({"event": "progress", "done": counts.checked, "total": counts.items, "message": "released", "counts": counts, "import": s.id}));
-                    Ok((dir, "private-dataset".into(), json!({"private": true, "import": s.id, "status": "released", "counts": counts})))
+                    let pairs = dir.join(pi::DRISHTI);
+                    let mut result = json!({"private": true, "import": s.id, "status": "released", "counts": counts});
+                    if pairs.is_file() || *drishti {
+                        out.event(json!({"event": "log", "message": format!("{} picture-caption pairs for Drishti ({} left out, {} pictures without a caption){}",
+                            counts.drishti_pairs, counts.drishti_dropped, counts.drishti_unpaired,
+                            if pairs.is_file() { format!(": {}", pairs.display()) } else { String::new() })}));
+                        result["drishti"] = json!({"path": pairs.is_file().then(|| pairs.display().to_string()), "pairs": counts.drishti_pairs,
+                            "dropped": counts.drishti_dropped, "missing": counts.drishti_missing, "unpaired": counts.drishti_unpaired, "captions": counts.captions});
+                    }
+                    Ok((dir, "private-dataset".into(), result))
                 }
                 pi::Outcome::Rejected { reason, counts } | pi::Outcome::Stopped { reason, counts } => {
                     out.event(json!({"event": "progress", "done": counts.checked, "total": counts.items, "message": "nothing released", "counts": counts, "import": s.id}));

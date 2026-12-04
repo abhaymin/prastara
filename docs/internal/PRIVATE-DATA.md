@@ -197,6 +197,49 @@ quarantine deleted, and nothing is released. Real-person flags are rejected (not
 origin, licence, commit, counts, rejections by reason and the check models' rules; never content). Then the
 quarantine is deleted. Clean and train carry the private mark from these files as from any private dataset.
 
+## Drishti pairs (`--drishti`, `"drishti": true`; off by default)
+
+For Mula Drishti's vision-projector training, the release can also write `drishti.jsonl` beside `manifest.jsonl`
+(0600): one row per picture and caption that **both** passed every check,
+`{"messages": [{"role": "user", "content": "<image>\n<prompt>"}, {"role": "assistant", "content": "<caption>"}],
+"images": ["files/<sha256>.<ext>"], "private": true}` (the image path is relative to the dataset folder, where the
+JSONL is). Train it with `am2strata-workshop train --vision <siglip-dir> --data <data>/private/datasets/<name>/drishti.jsonl ...`.
+
+Pairings:
+- a sidecar caption of the same stem: `x.png` with `x.txt` or `x.caption`, or `x.png.txt`;
+- a JSONL, CSV or TSV of the source with a picture column (a file name relative to the table or to the source; a
+  `{"path"}` object too) and a caption column;
+- Parquet rows (the Hugging Face layout: an `image` column of bytes, `{bytes, path}` or a path, and a text column).
+  The Parquet file is taken apart in quarantine like an archive: its pictures become items (checked like any image),
+  and the file itself is not an item. Without `--drishti` a Parquet file stays `unsupported_type`, as before.
+
+Columns, first one present: picture `image, file_name, filename, file, image_path, path, img, jpg, jpeg, png, webp`;
+caption `caption, text, txt, description, answer, alt, prompt`. A `[drishti]` table in the `SOURCE.toml` overrides
+them: `image = "..."`, `caption = "..."` (comma-separated lists allowed), `question = "..."` (a per-row prompt column,
+checked like a caption) and `prompt = "..."` (the fixed prompt; default "Describe this image.").
+
+Rules:
+- **Names only in quarantine.** Each source name is kept in the quarantine's `import.json` as the SHA-256 of the
+  import id and the name, never the name itself, and goes with the quarantine. The released folder, its card and the
+  audit log hold sha names and counts only.
+- **Captions are checked.** A sidecar is a text item as before. A caption from a table or a Parquet row becomes a
+  caption item (`<sha256>.txt` in quarantine) that goes through the word rules, the text minor-safety check (a flag
+  deletes it at once and blocks its hash, and counts toward the minor share) and the real-person check. Caption items
+  are not released as files and are not counted in the share's denominator (`items`), so they never dilute the 1 %
+  rule; their minor flags still count in its numerator.
+- A pair is written only when its picture is an image that passed, its caption (and question) passed, and its table
+  was not deleted as involving a minor. A caption whose own check fails drops its pair; a picture without a caption
+  gets no row. When a picture is deleted as involving a minor, its paired captions are rejected too
+  (`paired_image_deleted`), so they do not reach `text.jsonl` either.
+- Counts (card, audit `quarantined` / `release`, the job's progress and result): `captions`, `drishti_pairs`,
+  `drishti_dropped`, `drishti_missing` (rows naming a picture the source does not hold), `drishti_unpaired`. The job's
+  result carries `"drishti": {"path", "pairs", "dropped", "missing", "unpaired", "captions"}`, and
+  `GET /v1/workshop/private-imports` lists each released dataset's `drishti` path.
+- Training on it (`"data"`: the private `drishti.jsonl`) is allowed (the private folder is a Workshop folder) and runs
+  on this machine only: a train job whose data is in the private folder or marked private is refused with any
+  `"node"`, named or `"any"`. The adapter it makes is marked private by the trainer (the rows carry `"private": true`
+  and the folder has the private card).
+
 ## The check models
 
 None is downloaded by Prastara. The owner installs each as a Hugging Face model folder in
@@ -252,19 +295,23 @@ reason), `delete` (SHA-256, reason: nothing else), `stopped` (why, counts), `imp
 am2strata-run workshop private-import /mnt/nas-download/set --name my-set --attestation ~/Development/Strata-data/mula/set.SOURCE.toml
 am2strata-run workshop private-import https://example.com/set.zip --name web-set --attestation ./SOURCE.toml
 am2strata-run workshop private-import hf:owner/name --revision main --pattern "data/*.zip" --name hub-set --attestation ./SOURCE.toml
+am2strata-run workshop private-import hf:owner/name --name hub-pics --attestation ./SOURCE.toml --drishti   # + drishti.jsonl
 am2strata-run workshop private-imports                    # the imports in quarantine (counts, why stopped) and the released sets
 am2strata-run workshop private-import --resume my-set-1795789257 --name my-set   # check again after installing a model
 am2strata-run workshop private-import-discard my-set-1795789257
 ```
 
 Server job: `{"kind": "private-import", "name", "source": {...}, "attestation"?, "confirm_bytes", "minor_share"?,
-"resume"?}`; `GET /v1/workshop/private-imports`; `POST /v1/workshop/private-imports/{id}/discard`. The job's progress
+"drishti"?, "resume"?}`; `GET /v1/workshop/private-imports`; `POST /v1/workshop/private-imports/{id}/discard`. The job's progress
 carries `counts` (`fetched`, `checked`, `rejected`, `deleted`, `released`, ...); a stopped or rejected import is a
 failed job whose error says why, and nothing is released.
 
 ## Known gaps (import)
 
-- Videos, Parquet files and nested archives are not checked, so they are rejected (`unsupported_type`), never
-  released. A Hub dataset that keeps its images inside Parquet gives nothing until a Parquet reader exists.
+- Videos and nested archives are not checked, so they are rejected (`unsupported_type`), never released. Parquet
+  files are read only with `--drishti` (their picture and caption rows; other columns are not kept).
+- Until an image real-person check model is installed (`check-models/image-real-person/`), every image import, and so
+  every Drishti pairing, stops in quarantine ("the image real-person check model is not installed; nothing is
+  released"). That is by design.
 - Image check models: ViT only; text: the BERT family only. An ONNX-only model needs converting to safetensors first.
 - There is no person detector: the age check runs on every image unless its own model says no person is shown.

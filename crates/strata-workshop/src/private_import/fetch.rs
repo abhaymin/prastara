@@ -44,6 +44,9 @@ pub struct Remote {
     pub url: String,
     /// the name it is saved under in the quarantine's downloads (a plain name, made from the path)
     pub name: String,
+    /// its path in the source (the Hub path, or the URL's last part): only for pairing pictures with captions in
+    /// quarantine (hashed there, never kept)
+    pub path: String,
     pub bytes: u64,
     /// the SHA-256 the source lists for it (the Hub's LFS files), checked after the download
     pub sha256: Option<String>,
@@ -168,7 +171,7 @@ impl Net {
                 }
                 let bytes = self.size_of(u)?;
                 let path = u.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
-                Ok(Probe { files: vec![Remote { url: u.clone(), name: plain_name(path), bytes, sha256: None }], bytes, commit: None })
+                Ok(Probe { files: vec![Remote { url: u.clone(), name: plain_name(path), path: path.to_string(), bytes, sha256: None }], bytes, commit: None })
             }
             Spec::Hf { id, revision, pattern } => {
                 if !hf_id_ok(id) || !revision_ok(revision) {
@@ -206,7 +209,7 @@ impl Net {
                         let bytes = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
                         let sha256 = f["lfs"]["oid"].as_str().filter(|s| s.len() == 64).map(str::to_lowercase);
                         let enc: String = path.split('/').map(|s| percent(s)).collect::<Vec<_>>().join("/");
-                        files.push(Remote { url: format!("{}/datasets/{id}/resolve/{commit}/{enc}", self.hf_endpoint), name: plain_name(path), bytes, sha256 });
+                        files.push(Remote { url: format!("{}/datasets/{id}/resolve/{commit}/{enc}", self.hf_endpoint), name: plain_name(path), path: path.to_string(), bytes, sha256 });
                     }
                     match next {
                         Some(n) => url = n,
