@@ -1162,10 +1162,12 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
           <button type="button" role="tab" data-vn-step="transcribe" aria-selected="false"><span>Transcribe</span></button>
           <button type="button" role="tab" data-vn-step="audiobook" aria-selected="false"><span>Audiobook</span></button>
           <button type="button" role="tab" data-vn-step="dictate" aria-selected="false"><span>Dictation</span></button>
+          <button type="button" role="tab" data-vn-step="batch" aria-selected="false"><span>Batch</span></button>
+          <button type="button" role="tab" data-vn-step="watch" aria-selected="false"><span>Watch folders</span></button>
           <button type="button" role="tab" data-vn-step="voices" aria-selected="false"><span>Voice library</span></button>
           <button type="button" role="tab" data-vn-step="engines" aria-selected="false"><span>Engines and licences</span></button>
         </div>
-        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook|dictate …</code></p>
+        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook|dictate|batch|watch …</code></p>
       </nav>
       <main class="ws-work vn-work" id="vn-work">
         <div class="msg-error" id="vn-error" hidden></div>
@@ -1282,6 +1284,34 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
             <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="vn-x-copy">Copy</button>
               <button type="button" class="st-btn st-btn--secondary" id="vn-x-chat">Send to the chat box</button></div>
           </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="batch" hidden>
+          <header class="ws-panel__head"><h3>Batch</h3><p class="muted">Many texts at once, in one voice: each becomes a job (a Markdown text with <code># headings</code> an audiobook) and they run one after another. Their progress is in the jobs column.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-files">Text or Markdown files</label><input class="st-input" type="file" id="vn-b-files" accept=".txt,.md,text/*" multiple></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-text">Or texts, separated by a line with three dashes (---)</label>
+                <textarea class="st-input" id="vn-b-text" rows="6"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="batch"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-b-go">Queue them</button></div>
+            <div id="vn-b-out" class="small"></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="watch" hidden>
+          <header class="ws-panel__head"><h3>Watch folders</h3><p class="muted">A folder on the server (inside the Workshop's folders) where every new or changed <code>.txt</code> or <code>.md</code> file becomes audio in the chosen voice, saved in its output folder.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-w-folder">Folder to watch</label><input class="st-input" id="vn-w-folder" placeholder="/home/…/Strata-data/scripts"></div>
+              <div class="ws-field"><label class="st-label" for="vn-w-out">Save the audio in (optional)</label><input class="st-input" id="vn-w-out" placeholder="default: vani-audio inside the folder"></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="watch"></div>
+            <p class="muted small" id="vn-w-allowed"></p>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-w-add">Watch it</button></div>
+          </div>
+          <div id="vn-w-list"></div>
         </section>
 
         <section class="ws-panel" data-vn-panel="voices" hidden>

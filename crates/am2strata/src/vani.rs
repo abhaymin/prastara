@@ -958,6 +958,259 @@ async fn run_audiobook(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec
     Ok((mime, wav, meta))
 }
 
+// ------------------------------------------------------------------------------------------- batches and watch folders
+
+/// POST /api/vani/batch `{"items": [{"kind", …}, …]}` (or `{"texts": ["…"], "voice", "engine", …}`): each item checked
+/// and queued in order (they run one at a time). Returns each item's job, or why it was not queued.
+pub async fn batch(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    if !crate::api_authorized(&s, &headers) {
+        return unauthorized();
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("Vani jobs can be queued");
+    }
+    let items = batch_items(&req);
+    if items.is_empty() || items.len() > 200 {
+        return bad("items: 1 to 200 jobs (or \"texts\": a list of texts to speak)");
+    }
+    let mut out = Vec::new();
+    for it in items {
+        out.push(match queue(&s, it).await {
+            Ok(j) => json!({"ok": true, "job": j}),
+            Err(e) => json!({"ok": false, "error": e}),
+        });
+    }
+    let queued = out.iter().filter(|x| x["ok"] == true).count();
+    Json(json!({"queued": queued, "items": out})).into_response()
+}
+
+/// A batch's items: given as they are, or texts to speak with the shared settings.
+pub fn batch_items(req: &Value) -> Vec<Value> {
+    if let Some(a) = req["items"].as_array() {
+        return a.clone();
+    }
+    let shared: serde_json::Map<String, Value> = req.as_object().map(|o| o.iter().filter(|(k, _)| *k != "texts")
+        .map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    req["texts"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| {
+        let mut v = Value::Object(shared.clone());
+        v["kind"] = json!(if t.chars().count() > 4000 || t.lines().any(|l| l.starts_with("# ")) { "audiobook" } else { "speak" });
+        v["text"] = json!(t);
+        v
+    }).collect()).unwrap_or_default()
+}
+
+fn watch_file(data: &std::path::Path) -> PathBuf {
+    data.join("vani").join("watch.json")
+}
+
+/// The watch folders and what each has made: `{"watches": [...], "seen": {path: {mtime, size, job, out, state}}}`.
+pub fn watch_load(data: &std::path::Path) -> Value {
+    std::fs::read(watch_file(data)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({"watches": [], "seen": {}}))
+}
+
+fn watch_save(data: &std::path::Path, v: &Value) {
+    let f = watch_file(data);
+    if let Some(p) = f.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let _ = std::fs::write(f, serde_json::to_vec_pretty(v).unwrap_or_default());
+}
+
+static WATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A watch's folders checked: both inside the server's Workshop folders.
+fn watch_paths(folder: &str, out: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let ws = crate::workshop::get().ok_or("watch folders need the Workshop's folders (the server has none)")?;
+    let dir = ws.allowed(folder, true)?;
+    if !dir.is_dir() {
+        return Err(format!("{folder} is not a folder"));
+    }
+    let out = match out.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(o) => ws.allowed(o, false)?,
+        None => ws.allowed(&dir.join("vani-audio").display().to_string(), false)?,
+    };
+    Ok((dir, out))
+}
+
+/// GET /api/vani/watch
+pub async fn watch_get(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !crate::authorized(&s, &headers) {
+        return unauthorized();
+    }
+    let v = watch_load(&s.data_dir);
+    let roots: Vec<String> = crate::workshop::get().map(|w| w.roots().iter().map(|r| r.display().to_string()).collect()).unwrap_or_default();
+    Json(json!({"watches": v["watches"], "files": v["seen"], "allowed": roots})).into_response()
+}
+
+/// POST /api/vani/watch `{"folder", "out"?, "voice"?, "engine"?, "language"?, "monetised"?}`: text (.txt) and
+/// Markdown (.md) files put in the folder become audio in `out` (default <folder>/vani-audio), in the chosen voice.
+pub async fn watch_post(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    if !crate::authorized(&s, &headers) {
+        return unauthorized();
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("watch folders can be set");
+    }
+    let Some(folder) = text_of(&req, "folder") else { return bad("folder: a folder inside the Workshop's folders") };
+    let (dir, out) = match watch_paths(folder, text_of(&req, "out")) {
+        Ok(x) => x,
+        Err(e) => return bad(e),
+    };
+    // the voice and engine are checked now, as a job would be
+    let engines = engines(&s).await;
+    let vdir = voices_dir(&s.data_dir);
+    let voice = match text_of(&req, "voice") {
+        Some(v) => match resolve_voice(&vdir, v) { Some(x) => Some(x), None => return bad(format!("no voice {v:?} in the library")) },
+        None => None,
+    };
+    let engine = match pick_engine(&engines, "speak", text_of(&req, "engine"), voice.as_ref(), text_of(&req, "language"), &s.media.tts_model()) {
+        Ok(e) => e,
+        Err(e) => return bad(e),
+    };
+    if let Some(e) = find(&engines, &engine) {
+        if let Err(why) = check_monetised(req["monetised"] == true, &engine, &e["licence"], voice.as_ref()) {
+            return bad(why);
+        }
+    }
+    let _g = WATCH_LOCK.lock().await;
+    let mut v = watch_load(&s.data_dir);
+    let id = format!("w{}", crate::now());
+    let w = json!({"id": id, "folder": dir, "out": out, "voice": req["voice"], "engine": req["engine"], "language": req["language"],
+                   "monetised": req["monetised"] == true, "created": crate::now()});
+    if let Some(a) = v["watches"].as_array_mut() {
+        if a.iter().any(|x| x["folder"] == json!(dir)) {
+            return bad(format!("{} is already watched", dir.display()));
+        }
+        a.push(w.clone());
+    }
+    watch_save(&s.data_dir, &v);
+    Json(w).into_response()
+}
+
+/// DELETE /api/vani/watch/{id}
+pub async fn watch_delete(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !crate::authorized(&s, &headers) {
+        return unauthorized();
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("watch folders can be removed");
+    }
+    let _g = WATCH_LOCK.lock().await;
+    let mut v = watch_load(&s.data_dir);
+    let before = v["watches"].as_array().map(Vec::len).unwrap_or(0);
+    if let Some(a) = v["watches"].as_array_mut() {
+        a.retain(|w| w["id"] != id.as_str());
+    }
+    if v["watches"].as_array().map(Vec::len).unwrap_or(0) == before {
+        return error(StatusCode::NOT_FOUND, "not_found", format!("no watch {id}"));
+    }
+    watch_save(&s.data_dir, &v);
+    Json(json!({"deleted": id})).into_response()
+}
+
+/// The text and Markdown files of a folder (not in sub-folders), with their modification time and size.
+pub fn watch_candidates(dir: &std::path::Path) -> Vec<(PathBuf, u64, u64)> {
+    let mut v: Vec<(PathBuf, u64, u64)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "txt" | "md")))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some((e.path(), t, m.len()))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// One pass over the watch folders: new or changed files queued; finished jobs' audio written to their out folder.
+pub async fn watch_tick(s: &AppState) {
+    let _g = WATCH_LOCK.lock().await;
+    let mut v = watch_load(&s.data_dir);
+    let watches = v["watches"].as_array().cloned().unwrap_or_default();
+    let now = crate::now();
+    let mut changed = false;
+    for w in &watches {
+        let (Some(folder), Some(out)) = (w["folder"].as_str(), w["out"].as_str()) else { continue };
+        // checked again each time: the Workshop's folders may have changed since the watch was made
+        let Ok((dir, out)) = watch_paths(folder, Some(out)) else { continue };
+        for (path, mtime, size) in watch_candidates(&dir) {
+            let key = path.display().to_string();
+            let seen = &v["seen"][&key];
+            if seen["mtime"] == mtime && seen["size"] == size {
+                continue;
+            }
+            // still being written: the next pass takes it
+            if now.saturating_sub(mtime) < 2 || size > 2 << 20 {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let stem = path.file_stem().and_then(|x| x.to_str()).unwrap_or("text").to_string();
+            let mut req = json!({"text": text, "title": stem, "watch": w["id"]});
+            for k in ["voice", "engine", "language", "monetised"] {
+                if !w[k].is_null() {
+                    req[k] = w[k].clone();
+                }
+            }
+            let md = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("md"));
+            req["kind"] = json!(if md || text.chars().count() > 4000 { "audiobook" } else { "speak" });
+            let target = out.join(format!("{stem}.wav"));
+            let entry = match queue(s, req).await {
+                Ok(j) => json!({"mtime": mtime, "size": size, "job": j["id"], "out": target, "state": "queued"}),
+                Err(e) => json!({"mtime": mtime, "size": size, "state": "error", "error": e}),
+            };
+            v["seen"][&key] = entry;
+            changed = true;
+        }
+    }
+    // finished jobs: their audio written beside the others
+    let keys: Vec<String> = v["seen"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    for k in keys {
+        let e = v["seen"][&k].clone();
+        if e["state"] != "queued" {
+            continue;
+        }
+        let Some(id) = e["job"].as_str() else { continue };
+        match s.media_jobs.status(id).map(|j| j["state"].as_str().unwrap_or("").to_string()).as_deref() {
+            Some("done") => {
+                let out = e["out"].as_str().unwrap_or("");
+                let written = crate::workshop::get().ok_or("no Workshop folders".to_string())
+                    .and_then(|ws| ws.allowed(out, false))
+                    .and_then(|p| s.media_jobs.bytes(id).ok_or("the job's file is gone".to_string()).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())));
+                v["seen"][&k]["state"] = json!(if written.is_ok() { "done" } else { "error" });
+                if let Err(why) = written {
+                    v["seen"][&k]["error"] = json!(why);
+                }
+                changed = true;
+            }
+            Some("error") | None => {
+                v["seen"][&k]["state"] = json!("error");
+                v["seen"][&k]["error"] = json!(s.media_jobs.status(id).and_then(|j| j["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "the job is gone".into()));
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        watch_save(&s.data_dir, &v);
+    }
+}
+
+/// The watch folders' loop (every 10 s; AM2_VANI_WATCH_SECS for the tests).
+pub fn start_watch(s: AppState) {
+    let every = std::env::var("AM2_VANI_WATCH_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(10).max(1);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+            if watch_load(&s.data_dir)["watches"].as_array().is_some_and(|a| !a.is_empty()) {
+                watch_tick(&s).await;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,6 +1361,28 @@ mod tests {
         assert!(speaker_transcript(&segs, "vtt", &json!({})).contains("00:00:03.000 --> 00:00:04.200\n[S2] Fine."));
         let j: Value = serde_json::from_str(&speaker_transcript(&segs, "json", &json!({"text": "x"}))).unwrap();
         assert_eq!(j["segments"][2]["speaker"], "S2");
+    }
+
+    #[test]
+    fn batches_take_items_or_texts() {
+        let b = batch_items(&json!({"texts": ["one", "# Title\nbody"], "voice": "laura"}));
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0]["kind"].as_str(), b[0]["voice"].as_str()), (Some("speak"), Some("laura")));
+        assert_eq!(b[1]["kind"], "audiobook");
+        assert_eq!(batch_items(&json!({"items": [{"kind": "speak", "text": "x"}]})).len(), 1);
+        assert!(batch_items(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn watch_folders_list_text_and_markdown_only() {
+        let dir = std::env::temp_dir().join(format!("vani-watch-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["a.txt", "b.MD", "c.wav", "sub/d.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let names: Vec<String> = watch_candidates(&dir).iter().map(|c| c.0.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["a.txt", "b.MD"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //!   transcribe <audio> [--format text|srt|vtt|json] [--language xx] [--out file]
 //!   audiobook <book.md> [--title T] [--voice V] --out book.wav   (each # heading a chapter; chapter marks in the meta)
 //!   dictate <recording> [--language xx]       the recording as text, quickly
+//!   batch <file,file|folder> [--voice V]      each text or Markdown file a job (they run in order)
+//!   watch | watch-add <folder> [--out dir] [--voice V] | watch-rm <id>   watch folders (inside the Workshop's folders)
 //!   jobs                                      the Vani jobs (the batch queue)
 //!   job <id> [--out file]
 
@@ -264,6 +266,70 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             let j: Value = send(client.post(format!("{url}/v1/audio/transcriptions")).json(&body))?.json().map_err(|e| e.to_string())?;
             println!("{}", j["text"].as_str().unwrap_or("").trim());
         }
+        "batch" => {
+            // each file (or each file in a folder) a job in the one voice
+            let p = first.ok_or("batch needs files or a folder")?;
+            let mut files: Vec<PathBuf> = Vec::new();
+            for part in p.split(',') {
+                let path = expand_path(Path::new(part.trim()));
+                if path.is_dir() {
+                    let mut v: Vec<PathBuf> = std::fs::read_dir(&path).map_err(|e| e.to_string())?.flatten().map(|e| e.path())
+                        .filter(|f| f.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "txt" | "md"))).collect();
+                    v.sort();
+                    files.extend(v);
+                } else {
+                    files.push(path);
+                }
+            }
+            let texts: Vec<String> = files.iter().map(|f| std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())))
+                .collect::<Result<_, _>>()?;
+            let mut body = json!({"texts": texts});
+            for (k, v) in [("voice", &o.voice), ("engine", &o.engine), ("language", &o.language)] {
+                if let Some(v) = v { body[k] = json!(v); }
+            }
+            if o.monetised { body["monetised"] = json!(true); }
+            let j: Value = send(client.post(format!("{url}/api/vani/batch")).json(&body))?.json().map_err(|e| e.to_string())?;
+            for (f, it) in files.iter().zip(j["items"].as_array().into_iter().flatten()) {
+                match it["job"]["id"].as_str() {
+                    Some(id) => println!("{id}  {}", f.display()),
+                    None => println!("not queued  {}: {}", f.display(), it["error"].as_str().unwrap_or("")),
+                }
+            }
+            println!("{} of {} queued (am2strata-run vani jobs shows them)", j["queued"], files.len());
+        }
+        "watch" | "watch-add" | "watch-rm" => {
+            // watch (the list) | watch-add <folder> [--out folder] [--voice V] | watch-rm <id>
+            let arg = first;
+            match action {
+                "watch" => {
+                    let v = get("/api/vani/watch")?;
+                    if o.json { println!("{}", serde_json::to_string_pretty(&v).unwrap()); return Ok(()); }
+                    for w in v["watches"].as_array().into_iter().flatten() {
+                        println!("{}  {} -> {}  ({})", w["id"].as_str().unwrap_or(""), w["folder"].as_str().unwrap_or(""),
+                                 w["out"].as_str().unwrap_or(""), w["voice"].as_str().unwrap_or("default voice"));
+                    }
+                    for (p, f) in v["files"].as_object().into_iter().flatten() {
+                        println!("  {p}: {}{}", f["state"].as_str().unwrap_or(""), f["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default());
+                    }
+                }
+                "watch-add" => {
+                    let folder = arg.ok_or("watch-add needs the folder to watch")?;
+                    let mut body = json!({"folder": expand_path(Path::new(folder))});
+                    if let Some(out) = &o.out { body["out"] = json!(expand_path(Path::new(out))); }
+                    for (k, v) in [("voice", &o.voice), ("engine", &o.engine), ("language", &o.language)] {
+                        if let Some(v) = v { body[k] = json!(v); }
+                    }
+                    if o.monetised { body["monetised"] = json!(true); }
+                    let w: Value = send(client.post(format!("{url}/api/vani/watch")).json(&body))?.json().map_err(|e| e.to_string())?;
+                    println!("watching {} ({}): audio to {}", w["folder"].as_str().unwrap_or(""), w["id"].as_str().unwrap_or(""), w["out"].as_str().unwrap_or(""));
+                }
+                _ => {
+                    let id = arg.ok_or("watch-rm needs the watch's id")?;
+                    send(client.delete(format!("{url}/api/vani/watch/{id}")))?;
+                    println!("stopped watching {id}");
+                }
+            }
+        }
         "speak" | "clone" | "design" | "dub" | "transcribe" | "audiobook" => {
             if action == "clone" {
                 eprintln!("Only clone voices you have permission to use.");
@@ -278,7 +344,7 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             if o.no_wait { return Ok(()); }
             follow(client, send, url, &id, o)?;
         }
-        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, dictate, jobs, job")),
+        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, dictate, batch, watch, watch-add, watch-rm, jobs, job")),
     }
     Ok(())
 }

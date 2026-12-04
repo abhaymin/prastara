@@ -224,10 +224,10 @@
       const v = await api("/api/vani");
       state = v;
       el("vn-consent-text").textContent = v.consent || "Only clone voices you have permission to use.";
-      for (const k of ["speak", "clone", "design", "dub", "audiobook"]) common(k);
+      for (const k of ["speak", "clone", "design", "dub", "audiobook", "batch", "watch"]) common(k);
       const stt = state.engines.filter((e) => e.task === "stt" && e.downloaded);
       el("vn-x-model").innerHTML = stt.map((e) => `<option value="${esc(e.name)}"${e.name === "whisper-base" ? " selected" : ""}>${esc(e.display_name || e.name)}</option>`).join("");
-
+      loadWatch();
       renderVoices();
       renderEngines();
       fail(v.available === false ? new Error("The media engine is not built on this server: Vani needs it") : null);
@@ -357,6 +357,54 @@
     b.hidden = !on;
   }
 
+  // ------------------------------------------------------------------ batch and watch folders
+  async function goBatch(btn) {
+    fail(null);
+    btn.disabled = true;
+    try {
+      const texts = [];
+      for (const f of el("vn-b-files").files) texts.push(await fileText(f));
+      for (const t of el("vn-b-text").value.split(/\n-{3,}\n/)) if (t.trim()) texts.push(t.trim());
+      if (!texts.length) throw new Error("Pick files or type the texts");
+      const j = await api("/api/vani/batch", {method: "POST", body: JSON.stringify({texts, ...commonValues("batch")})});
+      el("vn-b-out").innerHTML = j.items.map((x, i) => x.ok ? `${i + 1}. queued <code>${esc(x.job.id)}</code>` : `${i + 1}. <span class="vn-warn">${esc(x.error)}</span>`).join("<br>");
+      toast("success", `${j.queued} of ${j.items.length} queued`, "They run one after another.");
+      refreshJobs();
+    } catch (e) { fail(e); }
+    finally { btn.disabled = false; }
+  }
+  async function loadWatch() {
+    try {
+      const w = await api("/api/vani/watch");
+      el("vn-w-allowed").textContent = w.allowed && w.allowed.length ? `Allowed folders: ${w.allowed.join(", ")}` : "This server has no Workshop folders: watch folders need one.";
+      const files = w.files || {};
+      el("vn-w-list").innerHTML = (w.watches || []).map((x) => {
+        const mine = Object.entries(files).filter(([p]) => p.startsWith(x.folder + "/"));
+        return `<div class="st-card vn-voice"><div class="vn-voice__top"><b>${esc(x.folder)}</b><span class="ws-tag">${esc(x.voice || "default voice")}</span>
+          ${x.engine ? `<span class="ws-tag">${esc(x.engine)}</span>` : ""}</div>
+          <div class="muted small">audio to ${esc(x.out)}</div>
+          ${mine.length ? `<details><summary class="small">${mine.length} file(s)</summary><div class="small">${mine.map(([p, f]) =>
+            `${esc(p.split("/").pop())}: ${esc(f.state)}${f.error ? ` (${esc(f.error)})` : ""}`).join("<br>")}</div></details>` : `<div class="muted small">No files yet.</div>`}
+          <div class="ws-art__actions"><button type="button" class="st-btn st-btn--secondary" data-vn-unwatch="${esc(x.id)}">Stop watching</button></div></div>`;
+      }).join("");
+      for (const b of el("vn-w-list").querySelectorAll("[data-vn-unwatch]")) b.onclick = async () => {
+        try { await api(`/api/vani/watch/${b.dataset.vnUnwatch}`, {method: "DELETE"}); loadWatch(); } catch (e) { fail(e); }
+      };
+    } catch (e) { el("vn-w-allowed").textContent = String(e.message || e); }
+  }
+  async function addWatch(btn) {
+    fail(null);
+    btn.disabled = true;
+    try {
+      const body = {folder: el("vn-w-folder").value.trim(), ...commonValues("watch")};
+      if (el("vn-w-out").value.trim()) body.out = el("vn-w-out").value.trim();
+      await api("/api/vani/watch", {method: "POST", body: JSON.stringify(body)});
+      toast("success", "Watching", body.folder);
+      loadWatch();
+    } catch (e) { fail(e); }
+    finally { btn.disabled = false; }
+  }
+
   function step(name) {
     for (const b of el("vn-steps").querySelectorAll("[data-vn-step]")) b.setAttribute("aria-selected", String(b.dataset.vnStep === name));
     for (const p of document.querySelectorAll("[data-vn-panel]")) p.hidden = p.dataset.vnPanel !== name;
@@ -376,6 +424,8 @@
     x.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") pttStop(); });
     el("vn-x-copy").onclick = () => deliver("copy");
     el("vn-x-chat").onclick = () => deliver("chat");
+    el("vn-b-go").onclick = () => goBatch(el("vn-b-go"));
+    el("vn-w-add").onclick = () => addWatch(el("vn-w-add"));
     el("vn-c-file").onchange = () => { recorded = null; const f = el("vn-c-file").files[0]; if (f) { const p = el("vn-c-play"); p.src = URL.createObjectURL(f); p.hidden = false; } };
     if (!el("vn-langs")) {
       const dl = document.createElement("datalist");

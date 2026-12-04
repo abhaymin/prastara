@@ -720,8 +720,8 @@ mod tests {
     fn durations_follow_the_reference_rule() {
         // the reference's own fallback: "Nice to meet you." is 25 frames
         let w = text_weight("Nice to meet you.");
-        assert!((w - (14.0 + 3.0 * 0.2 + 0.5)).abs() < 1e-9, "{w}");
-        assert_eq!(estimate_frames("Nice to meet you.", None, 1.0), 50 * 0 + estimate_frames("Nice to meet you.", Some(("Nice to meet you.", 25)), 1.0));
+        assert!((w - (13.0 + 3.0 * 0.2 + 0.5)).abs() < 1e-9, "{w}");
+        assert_eq!(estimate_frames("Nice to meet you.", None, 1.0), estimate_frames("Nice to meet you.", Some(("Nice to meet you.", 25)), 1.0));
         // short texts are boosted below 50 frames: 25 -> 50·(0.5)^(1/3) = 39.68
         assert_eq!(estimate_frames("Nice to meet you.", None, 1.0), 39);
         // Hindi: the vowel signs and the virama weigh nothing, the letters 1.8

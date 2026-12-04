@@ -235,10 +235,57 @@ fn vani_speakers_dubs_and_isolation() {
 }
 
 #[test]
-fn vani_cli_dictates_and_names_speakers() {
+fn vani_batches_and_watch_folders() {
+    let s = Server::start(&[Model::default()], &[], json!({"env": {"AM2_VANI_WATCH_SECS": "1"}}));
+    // a batch: each text a job, in order; a bad item says why and the rest are queued
+    let (c, b) = s.post("/api/vani/batch", &json!({"texts": ["one", "two", "# Book\nThree."], "voice": "laura"}));
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["queued"], 3);
+    let (_, b2) = s.post("/api/vani/batch", &json!({"items": [{"kind": "speak", "text": "ok"}, {"kind": "speak"}]}));
+    assert_eq!((b2["queued"].as_u64(), b2["items"][1]["ok"].as_bool()), (Some(1), Some(false)));
+    for it in b["items"].as_array().unwrap() {
+        assert_eq!(wait(&s, it["job"]["id"].as_str().unwrap())["state"], "done");
+    }
+
+    // a watch folder: only inside the Workshop's folders
+    let (c, r) = s.post("/api/vani/watch", &json!({"folder": "/etc"}));
+    assert_eq!(c, 400, "{r}");
+    let inbox = s.dir.join("scripts");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let (c, w) = s.post("/api/vani/watch", &json!({"folder": inbox, "voice": "jon"}));
+    assert_eq!(c, 200, "{w}");
+    let (c, _) = s.post("/api/vani/watch", &json!({"folder": inbox}));
+    assert_eq!(c, 400, "the same folder twice");
+    std::fs::write(inbox.join("hello.txt"), "Hello from a watched folder.").unwrap();
+    std::fs::write(inbox.join("ignored.wav"), "x").unwrap();
+    let out = inbox.join("vani-audio").join("hello.wav");
+    let t0 = Instant::now();
+    while !out.is_file() {
+        assert!(t0.elapsed() < Duration::from_secs(40), "the watched file became no audio: {}", s.get("/api/vani/watch", true).1);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(&std::fs::read(&out).unwrap()[0..4], b"RIFF");
+    let (_, l) = s.get("/api/vani/watch", true);
+    assert_eq!(l["watches"].as_array().unwrap().len(), 1);
+    assert!(l["files"].as_object().unwrap().keys().all(|k| k.ends_with("hello.txt")), "{l}");
+    assert!(speaks_with(&s, "jon"));
+    assert_eq!(s.delete(&format!("/api/vani/watch/{}", w["id"].as_str().unwrap())).0, 200);
+    assert_eq!(s.delete("/api/vani/watch/w0").0, 404);
+}
+
+#[test]
+fn vani_cli_batches_watches_and_dictates() {
     let s = Server::start(&[Model::default()], &[], json!({}));
     let dir = s.dir.join("cli-texts");
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "First text.").unwrap();
+    std::fs::write(dir.join("b.md"), "# B\nSecond.").unwrap();
+    let (ok, out, err) = cli(&s, &["batch", "--voice", "lea", "--", dir.to_str().unwrap()]);
+    assert!(ok && out.contains("2 of 2 queued"), "{out} {err}");
+    let (ok, out, err) = cli(&s, &["watch-add", "--voice", "lea", "--", dir.to_str().unwrap()]);
+    assert!(ok && out.contains("watching"), "{out} {err}");
+    let (ok, out, _) = cli(&s, &["watch"]);
+    assert!(ok && out.contains("cli-texts"), "{out}");
     let clip = dir.join("me.wav");
     use base64::Engine as _;
     std::fs::write(&clip, base64::engine::general_purpose::STANDARD.decode(wav().split_once(',').unwrap().1).unwrap()).unwrap();

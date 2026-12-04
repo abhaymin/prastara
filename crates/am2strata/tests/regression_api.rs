@@ -228,6 +228,11 @@ const ROUTES: &[Row] = &[
     row("GET", "/api/vani/jobs", Client),
     row("POST", "/api/vani/jobs", Client).json(r#"{"kind": "nope"}"#).ok(400).note("an unknown kind: nothing is queued")
         .foreign(Foreign::Status(403, "another site's page must not clone voices or queue speech with the owner's key")),
+    row("POST", "/api/vani/batch", Client).json(r#"{}"#).ok(400).note("no items: nothing is queued")
+        .foreign(Foreign::Status(403, "another site's page must not queue speech with the owner's key")),
+    row("GET", "/api/vani/watch", Owner),
+    row("POST", "/api/vani/watch", Owner).json(r#"{"folder": "/etc"}"#).ok(400).note("outside the Workshop's folders"),
+    row("DELETE", "/api/vani/watch/{id}", Owner).at("/api/vani/watch/w0").ok(404),
     row("DELETE", "/api/vani/voices/{id}", Client).at("/api/vani/voices/v-000000").ok(404)
         .foreign(Foreign::Status(403, "another site's page must not delete voices")),
     row("GET", "/api/vani/voices/{id}/audio", Client).at("/api/vani/voices/v-000000/audio").ok(404),
