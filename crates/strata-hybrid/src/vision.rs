@@ -69,6 +69,28 @@ fn round16(v: &mut [f32]) {
 }
 
 impl Linear {
+    /// A matrix `[n_out][n_in]` (row-major) and its bias.
+    pub fn new(w: Vec<f32>, b: Option<Vec<f32>>, n_in: usize, n_out: usize, f16: bool) -> Linear {
+        assert_eq!(w.len(), n_in * n_out, "a {n_out} x {n_in} matrix");
+        Linear { w, b, n_in, n_out, f16 }
+    }
+
+    pub fn n_in(&self) -> usize {
+        self.n_in
+    }
+
+    pub fn n_out(&self) -> usize {
+        self.n_out
+    }
+
+    pub fn weights(&self) -> &[f32] {
+        &self.w
+    }
+
+    pub fn bias(&self) -> Option<&[f32]> {
+        self.b.as_deref()
+    }
+
     /// y = W x + b for `n` inputs ([n][n_in] -> [n][n_out]).
     pub fn forward(&self, x: &[f32], n: usize, f32_act: bool) -> Vec<f32> {
         debug_assert_eq!(x.len(), n * self.n_in);
@@ -102,7 +124,7 @@ impl Linear {
 }
 
 /// ggml_norm then weight and bias, row by row (the sums in f64, as ggml's ggml_float).
-fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+pub fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
     out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| {
         let mean = (r.iter().map(|v| *v as f64).sum::<f64>() / d as f64) as f32;
@@ -115,7 +137,7 @@ fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     out
 }
 
-fn gelu_erf(v: &mut [f32]) {
+pub fn gelu_erf(v: &mut [f32]) {
     const SQRT_2_INV: f32 = 0.707_106_77;
     v.par_iter_mut().for_each(|x| *x = 0.5 * *x * (1.0 + libm::erff(*x * SQRT_2_INV)));
 }
@@ -389,7 +411,7 @@ impl Encoder {
 }
 
 /// Full (non-causal) multi-head attention: q, k, v are [n][n_head * hd]; the result is the same shape.
-fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize) -> Vec<f32> {
+pub fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize) -> Vec<f32> {
     let d = n_head * hd;
     let split = |m: &[f32]| -> Vec<f32> {
         let mut o = vec![0f32; n * d];
