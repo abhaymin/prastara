@@ -1,0 +1,202 @@
+//! Vani, the voice studio (vani.rs, bin_vani.rs): its API and `am2strata-run vani …` against a running server and
+//! strata-mock-media. Engines carry licence flags; a monetised job refuses a non-commercial engine or voice; a clone
+//! needs consent; speak, design, clone, transcribe and audiobook jobs run through the media job queue and their files
+//! come back; the CLI does the same from a terminal.
+
+mod common;
+
+use common::*;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+fn wait(s: &Server, id: &str) -> Value {
+    let t0 = Instant::now();
+    loop {
+        let (_, j) = s.get(&format!("/api/jobs/{id}"), true);
+        if j["state"] == "done" || j["state"] == "error" {
+            return j;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60), "job {id} did not finish: {j}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn content(s: &Server, id: &str) -> Vec<u8> {
+    reqwest::blocking::Client::new().get(format!("{}/v1/media/jobs/{id}/content", s.base)).bearer_auth(KEY).send().unwrap()
+        .bytes().unwrap().to_vec()
+}
+
+fn wav() -> String {
+    // a short 16-bit mono WAV, as a data URL
+    let mut d = Vec::new();
+    for i in 0..1600 { d.extend_from_slice(&(((i as f32 * 0.1).sin() * 8000.0) as i16).to_le_bytes()); }
+    let mut w = b"RIFF".to_vec();
+    w.extend_from_slice(&((36 + d.len()) as u32).to_le_bytes());
+    w.extend(b"WAVEfmt ");
+    for x in [16u32] { w.extend_from_slice(&x.to_le_bytes()); }
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&16000u32.to_le_bytes());
+    w.extend_from_slice(&32000u32.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend(b"data");
+    w.extend_from_slice(&(d.len() as u32).to_le_bytes());
+    w.extend(d);
+    use base64::Engine as _;
+    format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(w))
+}
+
+#[test]
+fn vani_engines_voices_licences_and_jobs() {
+    let s = Server::start(&[Model::default()], &[], json!({}));
+
+    // the engines, each with its licence flag; OmniVoice is non-commercial whatever its catalog says
+    let (c, v) = s.get("/api/vani", true);
+    assert_eq!(c, 200, "{v}");
+    let e = |n: &str| v["engines"].as_array().unwrap().iter().find(|e| e["name"] == n).cloned().unwrap_or_else(|| panic!("{n} in {v}"));
+    assert_eq!(e("parler-tts-mini-v1")["licence"]["commercial"], true);
+    assert_eq!(e("chatterbox-turbo")["licence"]["commercial"], true);
+    assert_eq!(e("chatterbox-turbo")["clones"], true);
+    assert_eq!(e("omnivoice")["licence"]["commercial"], false);
+    assert_eq!(e("omnivoice")["private"], true);
+    assert!(v["consent"].as_str().unwrap().contains("permission"));
+    assert_eq!(s.get("/api/vani", false).0, 401);
+
+    // speak with a preset voice: a WAV
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "hello there", "voice": "laura"}));
+    assert_eq!(c, 200, "{j}");
+    assert_eq!(j["licence"]["commercial"], true);
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["meta"]["vani"], "speak");
+    assert_eq!(&content(&s, j["id"].as_str().unwrap())[0..4], b"RIFF");
+
+    // monetised: OmniVoice is refused, Parler is not
+    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "नमस्ते", "engine": "omnivoice", "language": "hi", "monetised": true}));
+    assert_eq!(c, 400);
+    assert!(r["error"]["message"].as_str().unwrap().contains("not commercially usable"), "{r}");
+    let (c, _) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "नमस्ते", "engine": "omnivoice", "language": "hi"}));
+    assert_eq!(c, 200, "non-commercial use is fine");
+
+    // a clone needs consent
+    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "clone", "name": "Asha", "audio": wav()}));
+    assert_eq!(c, 400);
+    assert!(r["error"]["message"].as_str().unwrap().contains("permission"), "{r}");
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "clone", "name": "Asha", "audio": wav(), "consent": true}));
+    assert_eq!(c, 200, "{j}");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    let id = done["meta"]["voice"]["id"].as_str().unwrap().to_string();
+    assert_eq!(done["meta"]["transcript"], "Hello world.", "Whisper heard the clip");
+    let (_, lib) = s.get("/api/vani/voices", true);
+    let asha = lib["voices"].as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(asha["kind"], "clone");
+    assert_eq!(asha["licence"]["commercial"], false, "personal use unless the speaker agreed to commercial use");
+
+    // the clone speaks through a cloning engine; Parler cannot; a monetised job refuses the personal-use voice
+    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "hi", "voice": "Asha", "engine": "parler-tts-mini-v1"}));
+    assert_eq!(c, 400, "{r}");
+    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "hi", "voice": id, "monetised": true}));
+    assert_eq!(c, 400);
+    assert!(r["error"]["message"].as_str().unwrap().contains("Asha"), "{r}");
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": "hi", "voice": id}));
+    assert_eq!(c, 200, "{j}");
+    assert_eq!(j["model"], "chatterbox-turbo");
+    assert_eq!(wait(&s, j["id"].as_str().unwrap())["state"], "done");
+    let speaks: Vec<Value> = media_cmds(&s).iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|c| c["op"] == "speak").collect();
+    assert!(speaks.iter().any(|c| c["model"] == "chatterbox-turbo" && c["voice_audio"].as_str().is_some_and(|a| a.len() > 100)),
+            "the clip went to the engine");
+    assert!(speaks.iter().any(|c| c["model"] == "omnivoice" && c["language"] == "hi"));
+
+    // design: a voice from a description, saved in the library
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "design", "description": "A calm, low female voice, close up.", "name": "Calm"}));
+    assert_eq!(c, 200, "{j}");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(speaks_with(&s, "A calm, low female voice, close up."), "Parler got the description as the voice");
+    let (_, lib) = s.get("/api/vani/voices", true);
+    assert!(lib["voices"].as_array().unwrap().iter().any(|x| x["name"] == "Calm" && x["kind"] == "design"));
+
+    // transcribe: text
+    let (_, j) = s.post("/api/vani/jobs", &json!({"kind": "transcribe", "audio": wav()}));
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["mime"], "text/plain", "{done}");
+    assert_eq!(String::from_utf8(content(&s, j["id"].as_str().unwrap())).unwrap().trim(), "Hello world.");
+
+    // audiobook: chapters from Markdown headings, joined with chapter marks
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "audiobook", "title": "Tales", "voice": "jon",
+                                                  "text": "# The River\nIt flowed.\n\n# The Hill\nIt stood."}));
+    assert_eq!(c, 200, "{j}");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    let ch: Vec<&str> = done["meta"]["chapters"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(ch, vec!["1. The River", "2. The Hill"]);
+
+    // the batch view lists them, and the voice can be deleted
+    let (_, list) = s.get("/api/vani/jobs", true);
+    assert!(list["jobs"].as_array().unwrap().len() >= 6);
+    assert_eq!(s.delete(&format!("/api/vani/voices/{id}")).0, 200);
+    assert_eq!(s.delete("/api/vani/voices/v-..%2F..%2Fx").0, 404);
+}
+
+fn media_cmds(s: &Server) -> Vec<String> {
+    std::fs::read_to_string(s.dir.join("media-record.txt")).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+fn speaks_with(s: &Server, voice: &str) -> bool {
+    media_cmds(s).iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|c| c["op"] == "speak" && c["voice"] == voice)
+}
+
+fn cli(s: &Server, args: &[&str]) -> (bool, String, String) {
+    let mut full: Vec<String> = vec!["vani".into(), "--models-dir".into(), s.dir.to_string_lossy().into_owned(),
+                                     "--url".into(), s.base.clone(), "--api-key".into(), KEY.into()];
+    full.extend(args.iter().map(|a| a.to_string()));
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_am2strata-run")).args(&full).output().expect("am2strata-run vani");
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[test]
+fn vani_cli_speaks_clones_and_lists() {
+    let s = Server::start(&[Model::default()], &[], json!({}));
+    let dir = std::env::temp_dir().join(format!("vani-cli-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (ok, out, err) = cli(&s, &["engines"]);
+    assert!(ok, "{err}");
+    assert!(out.lines().any(|l| l.starts_with("omnivoice") && l.contains("non-commercial")), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("parler-tts-mini-v1") && l.contains(" commercial (Apache-2.0)")), "{out}");
+
+    let a = dir.join("a.wav");
+    let (ok, out, err) = cli(&s, &["speak", "--voice", "gary", "--out", a.to_str().unwrap(), "--", "good morning"]);
+    assert!(ok, "{out} {err}");
+    assert_eq!(&std::fs::read(&a).unwrap()[0..4], b"RIFF");
+
+    let (ok, _, err) = cli(&s, &["speak", "--engine", "omnivoice", "--monetised", "--out", a.to_str().unwrap(), "--", "x"]);
+    assert!(!ok && err.contains("not commercially usable"), "{err}");
+
+    let clip = dir.join("me.wav");
+    use base64::Engine as _;
+    std::fs::write(&clip, base64::engine::general_purpose::STANDARD.decode(wav().split_once(",").unwrap().1).unwrap()).unwrap();
+    let (ok, _, err) = cli(&s, &["clone", "--name", "Me", "--", clip.to_str().unwrap()]);
+    assert!(!ok && err.contains("permission"), "{err}");
+    let (ok, out, err) = cli(&s, &["clone", "--name", "Me", "--consent", "--", clip.to_str().unwrap()]);
+    assert!(ok && out.contains("voice saved: v-"), "{out} {err}");
+    assert!(err.contains("Only clone voices you have permission to use."));
+
+    let (ok, out, _) = cli(&s, &["voices"]);
+    assert!(ok && out.lines().any(|l| l.contains("Me") && l.contains("clone") && l.contains("non-commercial")), "{out}");
+
+    let (ok, out, err) = cli(&s, &["transcribe", "--", clip.to_str().unwrap()]);
+    assert!(ok && out.contains("Hello world."), "{out} {err}");
+
+    let book = dir.join("tales.md");
+    std::fs::write(&book, "# One\nFirst.\n# Two\nSecond.\n").unwrap();
+    let b = dir.join("book.wav");
+    let (ok, out, err) = cli(&s, &["audiobook", "--voice", "lea", "--out", b.to_str().unwrap(), "--", book.to_str().unwrap()]);
+    assert!(ok && out.contains("1. One") && out.contains("2. Two"), "{out} {err}");
+
+    let (ok, out, _) = cli(&s, &["jobs"]);
+    assert!(ok && out.contains("audiobook: tales"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

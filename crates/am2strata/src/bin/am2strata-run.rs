@@ -34,6 +34,8 @@ mod eval_run;
 mod bin_media;
 #[path = "../bin_ops.rs"]
 mod bin_ops;
+#[path = "../bin_vani.rs"]
+mod bin_vani;
 
 use clap::{Args, Parser, Subcommand};
 use std::io::{Read, Write};
@@ -468,6 +470,23 @@ enum Cmd {
         #[arg(long)]
         url: Option<String>,
         /// its own API key (default: from the run configs; or AM2STRATA_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// Vani, the voice studio (the web app's Vani tab): engines | voices | rm-voice <id> | speak "text" --out a.wav |
+    /// clone <clip> --name N --consent | design "description" | dub <audio> --language xx --out d.wav |
+    /// transcribe <audio> [--format srt] | audiobook <book.md> --out b.wav | jobs | job <id>. Every engine and voice shows
+    /// its licence; --monetised refuses non-commercial ones. A file argument goes after --
+    Vani {
+        action: String,
+        /// the text, description, file or id the action works on
+        first: Option<String>,
+        #[command(flatten)]
+        o: bin_vani::VaniOpts,
+        #[arg(long)]
+        url: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
         #[arg(long, default_value = "~/Development/PolyStrata")]
@@ -1099,6 +1118,8 @@ fn main() -> ExitCode {
         Cmd::Live { topics, cert, url, api_key, models_dir } => live_cmd(&topics, cert, url, api_key, &models_dir),
         Cmd::Media { action, first, m, url, api_key, models_dir } =>
             bin_media::media_cmd(&action, first, &m, url, api_key, &models_dir),
+        Cmd::Vani { action, first, o, url, api_key, models_dir } =>
+            bin_vani::vani_cmd(&action, first, &o, url, api_key, &models_dir),
         Cmd::Cluster { action, values, json, url, api_key, models_dir } =>
             bin_ops::cluster_cmd(bin_ops::ClusterOpts { action, values, json }, url, api_key, &models_dir),
         Cmd::Tune { model, objective, json, url, api_key, models_dir } =>

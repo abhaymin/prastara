@@ -1,0 +1,293 @@
+//! `am2strata-run vani <action> …`: Vani, the voice studio, from a terminal — the same API as the web app's Vani tab
+//! (vani.rs): every job is queued on the server, followed until it is done, and its file written to --out.
+//!
+//!   engines                                   the speech engines and their licences (commercial or not)
+//!   voices | rm-voice <id>                    the voice library
+//!   speak "<text>" | --file book.txt [--voice V] [--engine E] [--language xx] [--monetised] --out a.wav
+//!   clone <clip> --name N --consent [--transcript "…"] [--rights commercial] [--preview "text"] [--out a.wav]
+//!   design "<description>" [--name N] [--text "sample"] [--language xx] [--out a.wav]
+//!   dub <audio> --language xx [--voice V] [--lines lines.json] [--background bed.wav] --out dub.wav
+//!   transcribe <audio> [--format text|srt|vtt|json] [--language xx] [--out file]
+//!   audiobook <book.md> [--title T] [--voice V] --out book.wav   (each # heading a chapter; chapter marks in the meta)
+//!   jobs                                      the Vani jobs (the batch queue)
+//!   job <id> [--out file]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use base64::Engine as _;
+use clap::Args;
+use serde_json::{json, Value};
+
+use crate::{expand_path, local_server};
+
+#[derive(Args, Debug, Default)]
+pub struct VaniOpts {
+    /// where the job's file goes
+    #[arg(long)]
+    pub out: Option<String>,
+    /// a voice: its id (v-…), its name in the library, or a preset (laura, jon, lea, gary, gautham, female, male)
+    #[arg(long)]
+    pub voice: Option<String>,
+    /// the speech engine (default: the voice's own, or the server's choice for the job)
+    #[arg(long)]
+    pub engine: Option<String>,
+    /// the language as an ISO 639-1 code (hi, ml, ta, en …); for dub, the language to dub into
+    #[arg(long)]
+    pub language: Option<String>,
+    /// the job is for monetised use: non-commercial engines and voices are refused
+    #[arg(long)]
+    pub monetised: bool,
+    /// a new voice's name (clone, design)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// clone: you have the speaker's permission to clone this voice
+    #[arg(long)]
+    pub consent: bool,
+    /// clone: "commercial" when the speaker agreed to commercial use (default: personal use only)
+    #[arg(long)]
+    pub rights: Option<String>,
+    /// clone: what the clip says (default: Whisper hears it)
+    #[arg(long)]
+    pub transcript: Option<String>,
+    /// clone: a line to speak in the new voice as the job's file
+    #[arg(long)]
+    pub preview: Option<String>,
+    /// design: the line the new voice says; speak: the text
+    #[arg(long)]
+    pub text: Option<String>,
+    /// speak, audiobook: read the text from this file
+    #[arg(long)]
+    pub file: Option<String>,
+    /// audiobook: its title
+    #[arg(long)]
+    pub title: Option<String>,
+    /// dub: the translated lines (a JSON list of strings, one per heard line)
+    #[arg(long)]
+    pub lines: Option<String>,
+    /// dub: music or background to mix under the new voice
+    #[arg(long)]
+    pub background: Option<String>,
+    /// transcribe: text, srt, vtt, json or verbose_json
+    #[arg(long)]
+    pub format: Option<String>,
+    #[arg(long)]
+    pub seed: Option<u64>,
+    /// queue it and print the job id, without waiting
+    #[arg(long)]
+    pub no_wait: bool,
+    /// print the server's JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+type Send<'a> = dyn Fn(reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, String> + 'a;
+
+/// A local file as a data: URL; anything else (an mj-… job id, an mf_… library id, a URL, a data: URL) as it is.
+pub fn audio_arg(a: &str) -> Result<String, String> {
+    let p = expand_path(Path::new(a));
+    if !p.is_file() {
+        if a.starts_with("mj-") || a.starts_with("mf_") || a.starts_with("data:") || a.starts_with("http") {
+            return Ok(a.to_string());
+        }
+        return Err(format!("{a}: no such file"));
+    }
+    let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(b)))
+}
+
+/// The request a Vani action sends to POST /api/vani/jobs (pure, for the tests).
+pub fn request(action: &str, first: Option<&str>, o: &VaniOpts) -> Result<Value, String> {
+    let read = |f: &str| std::fs::read_to_string(expand_path(Path::new(f))).map_err(|e| format!("{f}: {e}"));
+    let mut r = json!({"kind": action});
+    match action {
+        "speak" => {
+            let text = match (&o.file, first.or(o.text.as_deref())) {
+                (Some(f), _) => read(f)?,
+                (None, Some(t)) => t.to_string(),
+                _ => return Err("speak needs the text (or --file)".into()),
+            };
+            r["text"] = json!(text);
+        }
+        "clone" => {
+            if !o.consent {
+                return Err("only clone voices you have permission to use: add --consent to confirm you have it".into());
+            }
+            r["audio"] = json!(audio_arg(first.ok_or("clone needs the clip of the voice")?)?);
+            r["name"] = json!(o.name.clone().ok_or("clone needs --name for the voice")?);
+            r["consent"] = json!(true);
+            if let Some(x) = &o.rights { r["rights"] = json!(x); }
+            if let Some(x) = &o.transcript { r["transcript"] = json!(x); }
+            if let Some(x) = &o.preview { r["preview_text"] = json!(x); }
+        }
+        "design" => {
+            r["description"] = json!(first.ok_or("design needs the voice in words, e.g. \"a calm, low female voice, close up\"")?);
+            if let Some(x) = &o.name { r["name"] = json!(x); }
+            if let Some(x) = &o.text { r["text"] = json!(x); }
+        }
+        "dub" => {
+            r["audio"] = json!(audio_arg(first.ok_or("dub needs the audio to dub")?)?);
+            if let Some(l) = &o.lines {
+                let v: Value = serde_json::from_str(&read(l)?).map_err(|e| format!("{l}: {e}"))?;
+                r["lines"] = v;
+            }
+            if let Some(b) = &o.background { r["background"] = json!(audio_arg(b)?); }
+        }
+        "transcribe" => {
+            r["audio"] = json!(audio_arg(first.ok_or("transcribe needs the audio")?)?);
+            r["format"] = json!(o.format.clone().unwrap_or_else(|| "text".into()));
+        }
+        "audiobook" => {
+            let f = o.file.as_deref().or(first).ok_or("audiobook needs the book (a Markdown or text file)")?;
+            r["text"] = json!(read(f)?);
+            let stem = Path::new(f).file_stem().and_then(|s| s.to_str()).unwrap_or("audiobook").to_string();
+            r["title"] = json!(o.title.clone().unwrap_or(stem));
+        }
+        a => return Err(format!("unknown action {a:?}")),
+    }
+    for (k, v) in [("voice", &o.voice), ("engine", &o.engine), ("language", &o.language)] {
+        if let Some(v) = v { r[k] = json!(v); }
+    }
+    if o.monetised { r["monetised"] = json!(true); }
+    if let Some(s) = o.seed { r["seed"] = json!(s); }
+    Ok(r)
+}
+
+fn lic(l: &Value) -> String {
+    format!("{} ({})", if l["commercial"] == true { "commercial" } else { "non-commercial" }, l["name"].as_str().unwrap_or("?"))
+}
+
+pub fn vani_cmd(action: &str, first: Option<String>, o: &VaniOpts, url: Option<String>, api_key: Option<String>, models_dir: &str) -> ExitCode {
+    let (local_url, local_key) = local_server(models_dir);
+    let url = url.or_else(|| std::env::var("AM2STRATA_URL").ok()).unwrap_or(local_url).trim_end_matches('/').to_string();
+    let key = api_key.or_else(|| std::env::var("AM2STRATA_API_KEY").ok()).or(local_key);
+    eprintln!("[am2strata] vani {action}: {url}");
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).build().unwrap();
+    let send = |rb: reqwest::blocking::RequestBuilder| -> Result<reqwest::blocking::Response, String> {
+        let rb = match &key { Some(k) => rb.bearer_auth(k), None => rb };
+        let r = rb.send().map_err(|e| format!("{url} does not answer ({e}); is the server running?"))?;
+        if r.status().is_success() { return Ok(r); }
+        let j: Value = r.json().unwrap_or_default();
+        Err(j["error"]["message"].as_str().unwrap_or("failed").to_string())
+    };
+    let r = run(action, first.as_deref(), o, &client, &send, &url);
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("{e}"); ExitCode::from(1) }
+    }
+}
+
+fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocking::Client, send: &Send, url: &str) -> Result<(), String> {
+    let get = |p: &str| -> Result<Value, String> { send(client.get(format!("{url}{p}")))?.json().map_err(|e| e.to_string()) };
+    match action {
+        "engines" => {
+            let v = get("/api/vani")?;
+            if o.json { println!("{}", serde_json::to_string_pretty(&v["engines"]).unwrap()); return Ok(()); }
+            for e in v["engines"].as_array().into_iter().flatten() {
+                println!("{:30} {:4} {:10} {}{}{}", e["name"].as_str().unwrap_or(""), e["task"].as_str().unwrap_or(""),
+                         if e["downloaded"] == true { "downloaded" } else { "-" }, lic(&e["licence"]),
+                         if e["clones"] == true { ", clones" } else { "" }, if e["designs"] == true { ", designs" } else { "" });
+            }
+        }
+        "voices" => {
+            let v = get("/api/vani/voices")?;
+            if o.json { println!("{}", serde_json::to_string_pretty(&v).unwrap()); return Ok(()); }
+            for x in v["voices"].as_array().into_iter().flatten().chain(v["presets"].as_array().into_iter().flatten()) {
+                println!("{:16} {:20} {:7} {:24} {}", x["id"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or(""),
+                         x["kind"].as_str().unwrap_or(""), x["engine"].as_str().unwrap_or("any engine"), lic(&x["licence"]));
+            }
+        }
+        "rm-voice" => {
+            let id = first.ok_or("rm-voice needs the voice's id")?;
+            send(client.delete(format!("{url}/api/vani/voices/{id}")))?;
+            println!("deleted {id}");
+        }
+        "jobs" => {
+            let v = get("/api/vani/jobs")?;
+            if o.json { println!("{}", serde_json::to_string_pretty(&v).unwrap()); return Ok(()); }
+            for j in v["jobs"].as_array().into_iter().flatten() {
+                println!("{:10} {:8} {:26} {}", j["id"].as_str().unwrap_or(""), j["state"].as_str().unwrap_or(""),
+                         j["model"].as_str().unwrap_or(""), j["prompt"].as_str().unwrap_or(""));
+            }
+        }
+        "job" => {
+            let id = first.ok_or("job needs an id")?;
+            follow(client, send, url, id, o)?;
+        }
+        "speak" | "clone" | "design" | "dub" | "transcribe" | "audiobook" => {
+            if action == "clone" {
+                eprintln!("Only clone voices you have permission to use.");
+            }
+            if !o.no_wait && o.out.is_none() && !matches!(action, "clone" | "design" | "transcribe") {
+                return Err(format!("{action} needs --out (the file to write), or --no-wait"));
+            }
+            let body = request(action, first, o)?;
+            let j: Value = send(client.post(format!("{url}/api/vani/jobs")).json(&body))?.json().map_err(|e| e.to_string())?;
+            let id = j["id"].as_str().ok_or("no job id in the answer")?.to_string();
+            println!("queued {id} ({}, {})", j["model"].as_str().unwrap_or(""), lic(&j["licence"]));
+            if o.no_wait { return Ok(()); }
+            follow(client, send, url, &id, o)?;
+        }
+        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, jobs, job")),
+    }
+    Ok(())
+}
+
+/// Follow a job to its end; print what it made; write its file to --out (a transcript to stdout without --out).
+fn follow(client: &reqwest::blocking::Client, send: &Send, url: &str, id: &str, o: &VaniOpts) -> Result<(), String> {
+    let mut last = String::new();
+    let j = loop {
+        let j: Value = send(client.get(format!("{url}/api/jobs/{id}")))?.json().map_err(|e| e.to_string())?;
+        match j["state"].as_str() {
+            Some("done") => break j,
+            Some("error") => return Err(format!("{id} failed: {}", j["error"].as_str().unwrap_or("no reason given"))),
+            _ => {}
+        }
+        let now = match (j["meta"]["now"].as_str(), j["meta"]["part"].as_u64(), j["meta"]["parts"].as_u64()) {
+            (Some(w), Some(p), Some(t)) => format!("{w} {p} of {t}"),
+            (_, Some(p), Some(t)) => format!("part {p} of {t}"),
+            (Some(w), ..) => w.to_string(),
+            _ => String::new(),
+        };
+        if !now.is_empty() && now != last { eprintln!("{id}: {now}"); last = now; }
+        std::thread::sleep(Duration::from_millis(1500));
+    };
+    if o.json { println!("{}", serde_json::to_string_pretty(&j).unwrap()); }
+    let m = &j["meta"];
+    if let Some(v) = m["voice"].as_object() {
+        println!("voice saved: {} ({})", v.get("id").and_then(|x| x.as_str()).unwrap_or(""), v.get("name").and_then(|x| x.as_str()).unwrap_or(""));
+    }
+    for c in m["chapters"].as_array().into_iter().flatten() {
+        println!("  {:>8.1} s  {}", c["start_s"].as_f64().unwrap_or(0.0), c["title"].as_str().unwrap_or(""));
+    }
+    let bytes = send(client.get(format!("{url}/v1/media/jobs/{id}/content")))?.bytes().map_err(|e| e.to_string())?;
+    match &o.out {
+        Some(p) => {
+            let p: PathBuf = expand_path(Path::new(p));
+            std::fs::write(&p, &bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+            println!("saved {} ({} KB)", p.display(), bytes.len() / 1024);
+        }
+        None if j["mime"].as_str().is_some_and(|m| !m.starts_with("audio/")) => print!("{}", String::from_utf8_lossy(&bytes)),
+        None => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_built_from_the_flags() {
+        let o = VaniOpts { voice: Some("laura".into()), language: Some("hi".into()), monetised: true, ..Default::default() };
+        let r = request("speak", Some("नमस्ते"), &o).unwrap();
+        assert_eq!(r, json!({"kind": "speak", "text": "नमस्ते", "voice": "laura", "language": "hi", "monetised": true}));
+        let e = request("clone", Some("x.wav"), &VaniOpts { name: Some("A".into()), ..Default::default() }).unwrap_err();
+        assert!(e.contains("permission"), "{e}");
+        let r = request("design", Some("a calm voice"), &VaniOpts { name: Some("Calm".into()), ..Default::default() }).unwrap();
+        assert_eq!(r["description"], "a calm voice");
+        assert!(request("dub", Some("/no/such/file.wav"), &VaniOpts::default()).is_err());
+        assert_eq!(request("transcribe", Some("mj-12"), &VaniOpts::default()).unwrap()["audio"], "mj-12");
+    }
+}

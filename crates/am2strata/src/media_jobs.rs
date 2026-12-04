@@ -63,12 +63,13 @@ impl Job {
 
 fn kind_of(k: &str) -> &'static str {
     match k { "image" => "image", "compose" | "video" => "video", "song" => "song", "music" => "music", "thumbnail" => "image",
-              "production" => "production", _ => "tts" }
+              "production" => "production", "vani" => "vani", _ => "tts" }
 }
 
 fn ext_of(mime: &str) -> &'static str {
     match mime { "image/png" | "image/apng" => "png", "image/jpeg" | "image/jpg" => "jpeg", "video/mp4" => "mp4",
-                 "image/gif" => "gif", "image/webp" => "webp", m if m.starts_with("audio/") => "wav", _ => "bin" }
+                 "image/gif" => "gif", "image/webp" => "webp", "text/plain" => "txt", "application/json" => "json",
+                 "application/x-subrip" => "srt", "text/vtt" => "vtt", m if m.starts_with("audio/") => "wav", _ => "bin" }
 }
 
 pub struct Jobs {
@@ -741,6 +742,53 @@ impl Jobs {
         Ok(json!({"id": id, "kind": "image", "model": "thumbnail", "url": format!("/api/jobs/{id}")}))
     }
 
+    /// A Vani job (vani.rs): speech, a voice cloned or designed, a dub, a transcript or an audiobook. Queued like a
+    /// production; `prompt` is "<kind>: <what>", `model` the engine it uses. Returns its id.
+    pub fn submit_vani(&self, model: &str, prompt: &str, req: &Value) -> Result<Value, String> {
+        if let Some(e) = self.enforce_hourly() {
+            return Err(e);
+        }
+        let n = {
+            let mut g = self.next.lock().unwrap();
+            *g += 1;
+            if let Some(dir) = self.dir.get() {
+                let _ = std::fs::write(dir.join("next"), g.to_string());
+            }
+            *g - 1
+        };
+        let id = format!("mj-{n}");
+        let job = Job { id: id.clone(), kind: "vani", model: model.to_string(), prompt: prompt.chars().take(300).collect(), created: crate::now(),
+                        state: "queued", error: None, mime: None, data: None, meta: json!({"now": "queued"}), seconds: None,
+                        req: req.clone(), file: None };
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            self.save(&job);
+            jobs.insert(n, job);
+            while jobs.len() > KEEP {
+                let Some(old) = jobs.iter().find(|(_, j)| j.state != "queued").map(|(k, _)| *k) else { break };
+                if let Some(j) = jobs.remove(&old) {
+                    self.forget(&j);
+                }
+            }
+        }
+        let s = self.app().clone();
+        let req = req.clone();
+        tokio::spawn(crate::queue::PRIORITY.scope(crate::queue::Priority::Low,
+                     crate::queue::CLIENT.scope("media".to_string(), async move { run(s, n, "vani", req).await })));
+        Ok(json!({"id": id, "kind": "vani", "model": model, "url": format!("/api/jobs/{id}")}))
+    }
+
+    /// Where finished jobs and their parts are kept (none in a test without a data folder).
+    pub fn dir(&self) -> Option<std::path::PathBuf> {
+        self.dir.get().cloned()
+    }
+
+    /// Jobs of one kind, newest first, as `status` shows each.
+    pub fn newest_of(&self, kind: &str, max: usize) -> Vec<Value> {
+        let ids: Vec<String> = self.jobs.lock().unwrap().values().rev().filter(|j| j.kind == kind).take(max).map(|j| j.id.clone()).collect();
+        ids.iter().filter_map(|id| self.status(id)).collect()
+    }
+
     /// Update a job's meta (a compose's progress, or a production's current part).
     /// A job a cluster worker makes (cluster.rs follows it there): queued here under this server's own id, so the
     /// caller polls this server as for any job. Its request is not kept (the worker has it); a restart ends it.
@@ -872,6 +920,11 @@ async fn run(s: AppState, n: u64, kind: &'static str, req: Value) {
         s.media_jobs.finish(n, out);
         return;
     }
+    if kind == "vani" {
+        let out = crate::vani::run_job(&s, n, &req).await;
+        s.media_jobs.finish(n, out);
+        return;
+    }
     if kind == "thumbnail" {
         let out = crate::compose::make_thumbnail(&s, &req).await;
         s.media_jobs.finish(n, out);
@@ -920,7 +973,7 @@ async fn run(s: AppState, n: u64, kind: &'static str, req: Value) {
     s.media_jobs.finish(n, out);
 }
 
-fn own_key(s: &AppState) -> HeaderMap {
+pub(crate) fn own_key(s: &AppState) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Some(k) = &s.api_key {
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer {k}")) {
@@ -932,7 +985,7 @@ fn own_key(s: &AppState) -> HeaderMap {
 
 /// A production's parts, made in order by their kinds' endpoints (each kept on disk as it is finished, so a restart
 /// goes on from the last one), then joined into one WAV with a chapter per part.
-async fn run_production(s: &AppState, n: u64, plan: &Value) -> Result<(String, Vec<u8>, Value), String> {
+pub(crate) async fn run_production(s: &AppState, n: u64, plan: &Value) -> Result<(String, Vec<u8>, Value), String> {
     let parts = crate::production::parts_of(plan)?;
     let total = parts.len();
     let dir = s.media_jobs.dir.get().cloned();
