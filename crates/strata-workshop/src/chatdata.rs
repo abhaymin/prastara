@@ -23,6 +23,8 @@ use crate::dataset::Record;
 pub struct Example {
     pub tokens: Vec<u32>,
     pub supervised: Vec<bool>,
+    /// Drishti: the pictures whose rows take the image-pad tokens, in order (empty for a text conversation)
+    pub images: Vec<std::path::PathBuf>,
 }
 
 impl Example {
@@ -229,7 +231,7 @@ impl ChatTokenizer {
             tokens.truncate(max_len);
             supervised.truncate(max_len);
         }
-        let ex = Example { tokens, supervised };
+        let ex = Example { tokens, supervised, images: Vec::new() };
         if ex.tokens.len() < 2 || ex.supervised_count() == 0 {
             bail!("no assistant token is left within {max_len} tokens (the prompt alone is longer)");
         }
@@ -300,6 +302,110 @@ impl ChatTokenizer {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tok.decode(ids, false).map_err(|e| anyhow!("tokenizer: {e}"))
     }
+
+    /// A token's id, special tokens included.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.tok.token_to_id(token)
+    }
+
+    /// Drishti: one conversation with pictures. Each [`crate::drishti::IMAGE_MARKER`] in a user (or system) message
+    /// is the place of the next picture of `images`; a conversation with pictures and no marker has them all at the
+    /// start of its first user message, one marker and a new line each. In the tokens a picture is
+    /// `<|vision_start|>`, `rows` image-pad tokens (the projector's rows go there) and `<|vision_end|>` (what the
+    /// server writes: the template's `<|vision_start|><|image_pad|>`, the pad repeated once per row), none of them
+    /// scored. Cut at `max_len` as [`encode`](Self::encode) does; a picture the cut reaches is left out whole, the
+    /// tokens cut back to where it starts.
+    pub fn encode_with_images(&self, record: &Record, images: &[std::path::PathBuf], it: &crate::drishti::ImageTokens, rows: usize,
+                              max_len: usize, score_everything: bool) -> Result<Example> {
+        use crate::drishti::IMAGE_MARKER;
+        let mut rec = record.clone();
+        let markers: usize = rec.messages.iter().map(|(_, c)| c.matches(IMAGE_MARKER).count()).sum();
+        if rec.messages.iter().any(|(r, c)| r == "assistant" && c.contains(IMAGE_MARKER)) {
+            bail!("an assistant message holds {IMAGE_MARKER}: pictures go in user messages");
+        }
+        if markers == 0 && !images.is_empty() {
+            let first = rec.messages.iter_mut().find(|(r, _)| r == "user").ok_or_else(|| anyhow!("pictures but no user message to put them in"))?;
+            first.1 = format!("{}{}", format!("{IMAGE_MARKER}\n").repeat(images.len()), first.1);
+        } else if markers != images.len() {
+            bail!("{markers} {IMAGE_MARKER} markers for {} pictures", images.len());
+        }
+        let (text, spans) = self.render_with_spans(&rec)?;
+        let (mut tokens, mut supervised, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut at = 0usize;
+        let pieces: Vec<&str> = text.split(IMAGE_MARKER).collect();
+        if pieces.len() != images.len() + 1 {
+            bail!("the chat template wrote {} {IMAGE_MARKER} markers for {} pictures", pieces.len() - 1, images.len());
+        }
+        for (i, piece) in pieces.iter().enumerate() {
+            let enc = self.tok.encode(*piece, false).map_err(|e| anyhow!("tokenizer: {e}"))?;
+            for (id, (s0, e0)) in enc.get_ids().iter().zip(enc.get_offsets()) {
+                if *id == it.pad || Some(*id) == it.start || Some(*id) == it.end {
+                    bail!("the text holds a picture token itself (id {id}); write {IMAGE_MARKER} instead");
+                }
+                let (s, e) = (s0 + at, e0 + at);
+                tokens.push(*id);
+                supervised.push(score_everything || spans.iter().any(|(a, b)| s >= *a && s < *b && e > s));
+            }
+            at += piece.len() + IMAGE_MARKER.len();
+            if i < images.len() {
+                blocks.push(tokens.len());
+                let block: Vec<u32> = it.start.into_iter().chain(std::iter::repeat(it.pad).take(rows)).chain(it.end).collect();
+                supervised.extend(std::iter::repeat(false).take(block.len()));
+                tokens.extend(block);
+            }
+        }
+        let mut kept = images.len();
+        if tokens.len() > max_len {
+            // a picture whose block does not end within the cap goes, and everything from its start
+            let block_len = rows + it.start.is_some() as usize + it.end.is_some() as usize;
+            kept = blocks.iter().take_while(|b| **b + block_len <= max_len).count();
+            let cut = if kept < blocks.len() { blocks[kept] } else { max_len };
+            tokens.truncate(cut);
+            supervised.truncate(cut);
+        }
+        if score_everything {
+            // a picture's tokens are never targets, even when everything else is
+            for &b in &blocks[..kept] {
+                let block_len = rows + it.start.is_some() as usize + it.end.is_some() as usize;
+                supervised[b..b + block_len].iter_mut().for_each(|s| *s = false);
+            }
+        }
+        let ex = Example { tokens, supervised, images: images[..kept].to_vec() };
+        if ex.tokens.len() < 2 || ex.supervised_count() == 0 {
+            bail!("no assistant token is left within {max_len} tokens (the prompt and its pictures alone are longer)");
+        }
+        Ok(ex)
+    }
+}
+
+/// Drishti: a row's pictures (`"images": [path, ...]`, relative to the data file's folder), none when it has no key.
+pub fn images_of(row: &Value, base: &Path) -> Result<Vec<std::path::PathBuf>> {
+    match &row["images"] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a.iter().enumerate().map(|(i, v)| {
+            let p = Path::new(v.as_str().ok_or_else(|| anyhow!("images[{i}] is not a path"))?);
+            Ok(if p.is_absolute() { p.to_path_buf() } else { base.join(p) })
+        }).collect(),
+        _ => bail!("images is not a list of paths"),
+    }
+}
+
+/// [`read_jsonl`] with each row's pictures ([`images_of`]).
+pub fn read_jsonl_images(path: &Path, format: DataFormat) -> Result<(Vec<(Record, Vec<std::path::PathBuf>)>, Vec<(usize, String)>)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let (mut rows, mut bad) = (Vec::new(), Vec::new());
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line).map_err(|e| anyhow!("invalid JSON: {e}"))
+            .and_then(|v| Ok((record_of(&v, format)?, images_of(&v, base)?))) {
+            Ok(r) => rows.push(r),
+            Err(e) => bad.push((i + 1, e.to_string())),
+        }
+    }
+    Ok((rows, bad))
 }
 
 /// A conversation's length in tokens (see [`ChatTokenizer::measure`]).

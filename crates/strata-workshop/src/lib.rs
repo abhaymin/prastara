@@ -18,6 +18,8 @@ pub mod clean;
 pub mod checkpoint;
 pub mod convert;
 pub mod dataset;
+pub mod drishti;
+pub mod export_mmproj;
 pub mod export_moe;
 pub mod finetune;
 pub mod import;

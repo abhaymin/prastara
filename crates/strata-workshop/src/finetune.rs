@@ -126,6 +126,8 @@ pub struct TrainSettings {
     /// TF32 tensor cores for the f32 products on CUDA (about 15 % faster per block measured; not bit-exact: inputs
     /// rounded to 10 bits of mantissa, as PyTorch's `allow_tf32`)
     pub tf32: bool,
+    /// Drishti: train an image projector on conversations with pictures ([`crate::drishti`])
+    pub vision: Option<crate::drishti::VisionSettings>,
 }
 
 /// LISA (Layerwise Importance Sampled AdamW, after Soup's `lisa`): every `interval` optimizer steps, `layers` of the
@@ -183,7 +185,7 @@ impl TrainSettings {
             warmup_ratio: 0.03, weight_decay: 0.01, max_grad_norm: 1.0, seed: 42, cache_dir: None, save_steps: 100, eval_steps: 0,
             logging_steps: 10, resume: None, chat_template: None, score_everything: false, devices: Vec::new(), gradient_checkpointing: false,
             stream_layers: None, stream_buffers: crate::layer_stream::DEFAULT_BUFFERS, stream_cache: None, lisa: None, freeze_bottom: None,
-            pack: false, seqs_per_pass: 1, offload_checkpoints: None, tf32: false,
+            pack: false, seqs_per_pass: 1, offload_checkpoints: None, tf32: false, vision: None,
         }
     }
 
@@ -226,6 +228,20 @@ impl TrainSettings {
                 bail!("LISA needs --lisa-layers and --lisa-interval of 1 or more");
             }
         }
+        if let Some(v) = &self.vision {
+            if !(1..=8).contains(&v.pool) {
+                bail!("--pool {}: 1 to 8", v.pool);
+            }
+            if self.cache_dir.is_some() {
+                bail!("--vision: the activation cache is off (the gradient reaches the projector through every block)");
+            }
+            if self.lisa.is_some() {
+                bail!("--vision with LISA is not supported: the projector trains through every block");
+            }
+            if v.adapter.is_some() && v.train_lora && self.lora.train_layers.is_some() {
+                bail!("--vision --adapter --train-lora: the adapter's blocks train; --train-layers does not apply");
+            }
+        }
         Ok(())
     }
 
@@ -251,6 +267,11 @@ impl TrainSettings {
         if self.pack {
             v["pack"] = json!(true);
             v["packed_sequences"] = json!(units);
+        }
+        if let Some(vs) = &self.vision {
+            v["vision"] = json!({"encoder": vs.encoder.display().to_string(), "pool": vs.pool, "mid": vs.mid, "train_lora": vs.train_lora,
+                                 "adapter": vs.adapter.as_ref().map(|a| a.display().to_string()),
+                                 "projector": match &vs.projector { crate::drishti::ProjectorInit::New => "new".to_string(), crate::drishti::ProjectorInit::Dir(d) => d.display().to_string() }});
         }
         v
     }
@@ -504,7 +525,49 @@ pub struct Data {
 pub fn prepare_data(s: &TrainSettings) -> Result<Data> {
     let tok = ChatTokenizer::load(&s.model, s.chat_template.as_deref())?;
     let mut notes = Vec::new();
+    // Drishti: the pictures' tokens and how many rows each takes
+    let vision = match &s.vision {
+        Some(v) => {
+            let info = crate::drishti::EncoderInfo::from_dir(&v.encoder)?;
+            let pool = match &v.projector {
+                crate::drishti::ProjectorInit::Dir(d) => crate::drishti::read_config(d)?["pool"].as_u64().ok_or_else(|| anyhow!("{}: no pool", d.display()))? as usize,
+                crate::drishti::ProjectorInit::New => v.pool,
+            };
+            Some((crate::drishti::ImageTokens::of(&tok)?, info.rows(pool)))
+        }
+        None => None,
+    };
     let mut load = |path: &Path| -> Result<Vec<Example>> {
+        if let Some((it, rows)) = vision {
+            let (rows_read, bad) = chatdata::read_jsonl_images(path, s.data_format)?;
+            if !bad.is_empty() {
+                notes.push(format!("{}: {} unreadable rows left out (line {}: {})", path.display(), bad.len(), bad[0].0, bad[0].1));
+            }
+            let (mut examples, mut skipped, mut cut, mut pictures) = (Vec::new(), Vec::new(), 0usize, 0usize);
+            for (i, (r, imgs)) in rows_read.iter().enumerate() {
+                match tok.encode_with_images(r, imgs, &it, rows, s.max_len, s.score_everything) {
+                    Ok(ex) => {
+                        if ex.images.len() < imgs.len() || ex.tokens.len() == s.max_len {
+                            cut += 1;
+                        }
+                        pictures += ex.images.len();
+                        examples.push(ex);
+                    }
+                    Err(e) => skipped.push(format!("conversation {}: {e}", i + 1)),
+                }
+            }
+            if !skipped.is_empty() {
+                notes.push(format!("{}: {} conversations left out ({})", path.display(), skipped.len(), skipped.iter().take(5).cloned().collect::<Vec<_>>().join("; ")));
+            }
+            if cut > 0 {
+                notes.push(format!("{}: {cut} conversations reach the {}-token cap and were cut there (a picture the cut reaches is left out whole)", path.display(), s.max_len));
+            }
+            notes.push(format!("{}: {} conversations, {pictures} pictures of {rows} rows each", path.display(), examples.len()));
+            if examples.is_empty() {
+                bail!("{}: no usable conversation", path.display());
+            }
+            return Ok(examples);
+        }
         let (records, bad) = chatdata::read_jsonl(path, s.data_format)?;
         if !bad.is_empty() {
             notes.push(format!("{}: {} unreadable rows left out (line {}: {})", path.display(), bad.len(), bad[0].0, bad[0].1));
@@ -628,6 +691,19 @@ struct Runner {
     var_block: Vec<Option<usize>>,
     /// lines for the log from inside a step (LISA's samples)
     pending: Vec<String>,
+    /// Drishti: the projector, the features and the picture tokens
+    vision: Option<VisionRun>,
+}
+
+/// A run with pictures (see [`crate::drishti`]).
+struct VisionRun {
+    proj: crate::drishti::Projector,
+    features: crate::drishti::FeatureCache,
+    tokens: crate::drishti::ImageTokens,
+    /// the LoRA settings the adapter is saved with (None: no LoRA trains, none is saved)
+    lora: Option<LoraSpec>,
+    /// written into projector.json
+    meta: Value,
 }
 
 struct LisaRun {
@@ -687,7 +763,32 @@ impl Runner {
         if let (Some(_), Some(note)) = (s.stream_layers, crate::layer_stream::host_memory_note()) {
             on_event(Event::Log(format!("host memory after the streamed load: {note}")));
         }
-        model.add_lora(&s.lora)?;
+        // Drishti: the text model's LoRA is a loaded adapter (frozen unless --train-lora), a fresh one (--train-lora), or
+        // none; every block is in the trained part, so the gradient reaches the projector
+        let mut lora_trains = true;
+        let mut vision_lora: Option<LoraSpec> = None;
+        match &s.vision {
+            None => model.add_lora(&s.lora)?,
+            Some(v) => {
+                if let Some(a) = &v.adapter {
+                    let spec = model.load_adapter(a).with_context(|| format!("the adapter {}", a.display()))?;
+                    on_event(Event::Log(format!("adapter {} on the text model (rank {}, {} trained blocks){}", a.display(), spec.r,
+                                                cfg.num_hidden_layers - model.first_trained(), if v.train_lora { ", trained along" } else { ", frozen" })));
+                    if v.train_lora {
+                        vision_lora = Some(spec);
+                    } else {
+                        model.set_active_blocks(Some(&[]));
+                        lora_trains = false;
+                    }
+                } else if v.train_lora {
+                    model.add_lora(&s.lora)?;
+                    vision_lora = Some(s.lora.clone());
+                } else {
+                    lora_trains = false;
+                }
+                model.set_first_trained(0);
+            }
+        }
         if s.stream_layers.is_some() && !s.gradient_checkpointing {
             on_event(Event::Log("layer streaming turns gradient checkpointing on: the backward pass replays each block from its streamed weights".into()));
         }
@@ -698,8 +799,41 @@ impl Runner {
         if s.tf32 {
             on_event(Event::Log("TF32 products: the f32 matrix products use the tensor cores (not bit-exact)".into()));
         }
-        let (names, vars): (Vec<String>, Vec<Var>) = model.lora_vars().into_iter().unzip();
-        let var_block: Vec<Option<usize>> = names.iter().map(|n| block_of(n)).collect();
+        let (mut names, mut vars): (Vec<String>, Vec<Var>) = if lora_trains { model.lora_vars().into_iter().unzip() } else { (Vec::new(), Vec::new()) };
+        let vision = match &s.vision {
+            Some(v) => {
+                let info = crate::drishti::EncoderInfo::from_dir(&v.encoder)?;
+                let proj = match &v.projector {
+                    crate::drishti::ProjectorInit::New => {
+                        let mid = v.mid.unwrap_or(cfg.hidden_size);
+                        crate::drishti::Projector::new(info.pooled_width(v.pool), mid, cfg.hidden_size, v.pool, s.seed, model.device())?
+                    }
+                    crate::drishti::ProjectorInit::Dir(d) => crate::drishti::Projector::load(d, model.device())?,
+                };
+                if proj.out_dim != cfg.hidden_size || proj.in_dim != info.pooled_width(proj.pool) {
+                    bail!("the projector maps {} values to {}; this encoder pooled {} x {} gives {} and the text model takes {}", proj.in_dim, proj.out_dim,
+                          proj.pool, proj.pool, info.pooled_width(proj.pool), cfg.hidden_size);
+                }
+                let mut features = crate::drishti::FeatureCache::open(&v.feature_cache.clone().unwrap_or_else(crate::drishti::default_feature_root), &v.encoder)?;
+                let images: Vec<PathBuf> = data.train.iter().chain(&data.eval).flat_map(|e| e.images.iter().cloned()).collect();
+                features.fill(&images, v.encoder_exe.as_deref(), v.encoder_threads, &mut |l| on_event(Event::Log(l)))?;
+                let tokens = crate::drishti::ImageTokens::of(&ChatTokenizer::load(&s.model, s.chat_template.as_deref())?)?;
+                on_event(Event::Log(format!("Drishti: {} pictures, {} rows each ({}x{} grid of {}-wide features pooled {}x{}), a {}-{}-{} projector of {} parameters{}",
+                                            images.len(), info.rows(proj.pool), info.grid, info.grid, info.width, proj.pool, proj.pool, proj.in_dim, proj.mid, proj.out_dim,
+                                            proj.params(), if lora_trains { " and the LoRA" } else { "; the text model is frozen" })));
+                let meta = json!({"encoder": {"dir": v.encoder.display().to_string(), "image_size": info.image_size, "patch": info.patch, "grid": info.grid,
+                                              "width": info.width, "fingerprint": crate::drishti::encoder_fingerprint(&v.encoder)?},
+                                  "rows_per_image": info.rows(proj.pool), "image_tokens": tokens.to_json(), "base_model": s.model.display().to_string(),
+                                  "adapter": v.adapter.as_ref().map(|a| a.display().to_string()), "lora_trained": lora_trains});
+                for (n, var) in proj.vars() {
+                    names.push(n);
+                    vars.push(var);
+                }
+                Some(VisionRun { proj, features, tokens, lora: vision_lora, meta })
+            }
+            None => None,
+        };
+        let var_block: Vec<Option<usize>> = names.iter().map(|n| if n.starts_with("projector.") { None } else { block_of(n) }).collect();
         let lisa = s.lisa.map(|l| {
             let candidates: Vec<usize> = (first..cfg.num_hidden_layers).collect();
             on_event(Event::Log(format!("LISA: {} of the {} blocks with adapters train at a time, sampled anew every {} steps (seed {})",
@@ -717,7 +851,7 @@ impl Runner {
                   offload_auto: s.offload_checkpoints.is_none() && (s.gradient_checkpointing || s.stream_layers.is_some()),
                   tokens_seen: 0, lower_in_memory, last_aux: None, private: false,
                   mem_trace: std::env::var_os("AM2_MEM_TRACE").map(PathBuf::from).or_else(|| Some(s.out.join("memory-trace.log"))), lisa, var_block,
-                  pending: Vec::new() })
+                  pending: Vec::new(), vision })
     }
 
     /// LISA: the blocks of the interval step `step` is in. Moving to a new interval clears the moments of the blocks
@@ -749,7 +883,26 @@ impl Runner {
         Ok(())
     }
 
+    /// Drishti: the input rows of `tokens` (the conversations `examples`, end to end): the embeddings, each
+    /// image-pad row replaced by the projector's row of its picture. A pass without pictures is its embeddings.
+    fn vision_rows(&self, tokens: &[u32], examples: &[Example]) -> Result<Tensor> {
+        let v = self.vision.as_ref().expect("a run with pictures");
+        let h = self.model.embed_tokens(tokens)?;
+        let images: Vec<&PathBuf> = examples.iter().flat_map(|e| e.images.iter()).collect();
+        if images.is_empty() {
+            if tokens.contains(&v.tokens.pad) {
+                bail!("an image-pad token without a picture");
+            }
+            return Ok(h);
+        }
+        let x = v.features.pooled(&images, v.proj.pool, v.proj.w1.as_tensor().device())?;
+        crate::drishti::splice_rows(&h, &v.proj.forward(&x)?, tokens, v.tokens.pad)
+    }
+
     fn hidden(&mut self, ex: &Example) -> Result<Tensor> {
+        if self.vision.is_some() {
+            return self.vision_rows(&ex.tokens, std::slice::from_ref(ex));
+        }
         if let Some(c) = self.cache.as_mut() {
             return c.get(&ex.tokens, self.model.device())?.ok_or_else(|| anyhow!("a hidden state is missing from the activation cache (was the folder changed during the run?)"));
         }
@@ -759,6 +912,9 @@ impl Runner {
     /// The hidden state entering the first trained block for a pass: each conversation's cached state end to end, or
     /// the lower blocks run once over the whole pass (a block-diagonal mask: the same states).
     fn hidden_pass(&mut self, pass: &Pass) -> Result<Tensor> {
+        if self.vision.is_some() {
+            return self.vision_rows(&pass.tokens, &pass.examples);
+        }
         if pass.examples.len() == 1 {
             return self.hidden(&pass.examples[0]);
         }
@@ -1055,6 +1211,21 @@ impl Runner {
 
     fn save_adapter(&self, dir: &Path, base: &Path, spec: &LoraSpec) -> Result<()> {
         std::fs::create_dir_all(dir)?;
+        // Drishti: the projector in its folder; the adapter only when a LoRA trains
+        let spec = match &self.vision {
+            Some(v) => {
+                let mut meta = v.meta.clone();
+                if self.private {
+                    meta["prastara_private"] = json!(true);
+                }
+                v.proj.save(&dir.join(crate::drishti::PROJECTOR_DIR), &meta)?;
+                match &v.lora {
+                    Some(l) => l,
+                    None => return Ok(()),
+                }
+            }
+            None => spec,
+        };
         let tensors: HashMap<String, Tensor> = model::adapter_tensors(&self.model).into_iter().collect();
         candle_core::safetensors::save(&tensors, dir.join(ADAPTER_FILE))?;
         std::fs::write(dir.join(CONFIG_FILE), serde_json::to_string_pretty(&model::adapter_config(spec, &self.model.cfg, &base.display().to_string()))?)?;
@@ -1092,7 +1263,17 @@ impl Runner {
         }
         // on the host, then to each variable's device: a variable on the second card never gets a GPU-to-GPU copy
         // (candle's dtod between two cards' contexts does not wait for its source; see `model::move_to`)
-        let adapter = candle_core::safetensors::load(dir.join(ADAPTER_FILE), &Device::Cpu)?;
+        let mut adapter = if self.vision.as_ref().is_some_and(|v| v.lora.is_none()) {
+            HashMap::new()
+        } else {
+            candle_core::safetensors::load(dir.join(ADAPTER_FILE), &Device::Cpu)?
+        };
+        if self.vision.is_some() {
+            let p = dir.join(crate::drishti::PROJECTOR_DIR).join(crate::drishti::PROJECTOR_FILE);
+            for (k, t) in candle_core::safetensors::load(&p, &Device::Cpu).with_context(|| format!("{}", p.display()))? {
+                adapter.insert(format!("projector.{k}"), t);
+            }
+        }
         let moments = candle_core::safetensors::load(dir.join(OPTIMIZER_FILE), &Device::Cpu)?;
         for (name, var) in self.names.iter().zip(&self.vars) {
             for (key, map) in [(name.clone(), &adapter), (format!("{name}.exp_avg"), &moments), (format!("{name}.exp_avg_sq"), &moments)] {
@@ -1273,6 +1454,8 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
                                                "bytes_copied": st.bytes, "prefetch_hits": st.prefetch_hits, "demand_loads": st.demand_loads})),
         "lisa": s.lisa.map(|l| json!({"layers": l.layers, "interval": l.interval, "seed": l.seed})),
         "packing": {"packed": s.pack, "units": units, "units_per_epoch": run.sched.per_epoch(), "seqs_per_pass": run.seqs_per_pass},
+        "vision": run.vision.as_ref().map(|v| json!({"projector_params": v.proj.params(), "pool": v.proj.pool, "pictures_encoded": v.features.computed,
+                                                     "feature_cache": v.features.dir.display().to_string(), "lora_trained": v.lora.is_some()})),
     }))?)?;
     Ok(report)
 }
