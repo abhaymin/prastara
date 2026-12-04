@@ -368,5 +368,9 @@ contexts, and Mula refining itself on Prastara's own tasks.
     was 3.4 MB raw f32; the pooling is a space-to-depth, so it keeps every value: a quarter-size cache would need an
     averaging pool, a different projector); `--feature-prepool` / `--feature-dtype f32` keep the other layouts, and
     `am2strata-workshop drishti-encode --data <jsonl> --vision <dir>` fills it ahead (resumable, 5.9 s a picture here);
+  - OCR pages: `am2strata-workshop render-pages` (`crates/strata-workshop/src/render_pages.rs`), Indian-script text
+    shaped by rustybuzz and drawn by ab_glyph in the Noto Sans/Serif fonts (`Strata-data/workshop/downloads/drishti/
+    fonts-noto`, OFL-1.1), rows with the exact text drawn; a first set in `Strata-data/workshop/datasets/drishti-v1/render`: 1,000 pages each
+    for hi, bn, ta, te, ml, kn, gu, pa, mr from the IndicCorp v2 and Aya parts (63 s on 4 threads, 5.6 GB of PNG).
   - open: the projector's real training run (GPU), the device graph taking rows, Mula's chat template writing
     `<|vision_start|><|image_pad|><|vision_end|>` for the server, OCR data.

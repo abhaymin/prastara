@@ -8,6 +8,7 @@
 //! am2strata-workshop upcycle <hf-folder> --experts 10 --top-k 1 --out <dir>
 //! am2strata-workshop upcycle <hf-folder> --experts 120 --expert-ff 1024 --top-k 5 [--split cluster|contiguous] [--calib chat.jsonl] [--dense-start-check] --out <dir>
 //! am2strata-workshop drishti-encode --data <pictures.jsonl> --vision <siglip-folder> [--threads N] [--pool 2] [--feature-dtype f16|f32] [--feature-prepool] [--feature-cache DIR]
+//! am2strata-workshop render-pages --fonts <dir> --corpus <txt|jsonl>... --lang hi|bn|ta|te|ml|kn|gu|pa|or|mr --count N --out <dir> [--seed S] [--threads N]
 //! am2strata-workshop export-mmproj --encoder <siglip-folder> --projector <dir> --out <mmproj.gguf> [--type f16|f32]
 //! am2strata-workshop export-moe <upcycled-folder> [--adapter <dir>] --out <model.gguf> [--type q4_k|q8_0|f16|f32] [--no-abliterate-carry | --allow-unprojected] [--direction <file>]
 //! am2strata-workshop abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto|N|N:P] [--scale 1.0] [--check N] --out <dir>
@@ -183,6 +184,27 @@ enum Cmd {
         /// the encoder program (default am2strata-vision beside this one, AM2STRATA_VISION_EXE, or the PATH)
         #[arg(long)]
         vision_exe: Option<PathBuf>,
+    },
+    /// Drishti: synthetic pages of Indian-script text for OCR training (shaped with rustybuzz, drawn with ab_glyph):
+    /// PNG pages and a JSONL of Drishti rows whose answer is the exact text drawn
+    RenderPages {
+        /// a folder of .ttf/.otf fonts (searched below it); the script's Noto Sans/Serif fonts are picked by name
+        #[arg(long)]
+        fonts: PathBuf,
+        /// text to draw: plain text (a line a paragraph) or chat JSONL (the messages' text); repeat for more
+        #[arg(long, required = true)]
+        corpus: Vec<PathBuf>,
+        #[arg(long)]
+        lang: String,
+        #[arg(long)]
+        count: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// worker threads (the pages are the same whatever the number)
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
     },
     /// Drishti: the image encoder (SigLIP2's Hugging Face folder) and a trained projector (`train --vision`'s
     /// `<out>/projector`) as one mmproj GGUF (clip, projector_type drishti) for the Rust engine and a Kosha pack
@@ -1891,6 +1913,14 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             Ok((fc.dir.clone(), "drishti-features".into(), json!({"pictures": r.pictures, "cached": r.cached, "computed": r.computed, "converted": r.converted,
                                                                 "skipped": r.skipped.len(), "layout": layout.ext(), "entry_bytes": layout.bytes(&fc.info)})))
         }
+        Cmd::RenderPages { fonts, corpus, lang, count, out: dst, seed, threads } => {
+            let lang = strata_workshop::render_pages::Lang::from_code(lang).map_err(|e| e.to_string())?;
+            out.event(json!({"event": "start", "what": format!("render {count} {} pages into {}", lang.code(), dst.display())}));
+            let opts = strata_workshop::render_pages::RenderOptions { fonts: fonts.clone(), corpus: corpus.clone(), lang, count: *count, out: dst.clone(), seed: *seed,
+                                                                      threads: *threads, ..Default::default() };
+            let r = strata_workshop::render_pages::render_pages(&opts, &mut |l| out.event(json!({"event": "log", "message": l}))).map_err(|e| format!("{e:#}"))?;
+            Ok((r.jsonl.clone(), "drishti-pages".into(), r.to_json()))
+        }
         Cmd::ExportMmproj { encoder, projector, out: dst, ty } => {
             let t = strata_workshop::export_mmproj::MmprojType::from_s(ty).map_err(|e| e.to_string())?;
             out.event(json!({"event": "start", "what": format!("export {} with the projector {} as an mmproj GGUF ({ty}) to {}", encoder.display(), projector.display(), dst.display())}));
@@ -2201,7 +2231,7 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 other => Err(format!("library {other:?}: list, show, init or import")),
             }
         }
-        Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
+        Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
             Ok((path.clone(), "info".into()))

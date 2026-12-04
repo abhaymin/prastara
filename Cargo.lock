@@ -4198,6 +4198,7 @@ dependencies = [
 name = "strata-workshop"
 version = "0.2.0"
 dependencies = [
+ "ab_glyph",
  "am2pack",
  "anyhow",
  "base64 0.22.1",
@@ -4216,6 +4217,7 @@ dependencies = [
  "prost",
  "regex",
  "reqwest",
+ "rustybuzz",
  "safetensors 0.8.0",
  "serde",
  "serde_json",

@@ -39,6 +39,10 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # private_import: images decoded for the check models (never shown), archives unpacked under guards (zip is the
 # workspace's patched copy)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# render-pages (Drishti's synthetic OCR pages): HarfBuzz's shaping in Rust and the glyphs' rasteriser, the versions
+# the server's captions already use (MIT; Apache-2.0)
+rustybuzz = "0.20"
+ab_glyph = "0.2"
 zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 # import: the datasets as published (Parquet without Arrow: the row reader; CSV; globs for the file lists)

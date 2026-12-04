@@ -20,6 +20,7 @@ pub mod convert;
 pub mod dataset;
 pub mod drishti;
 pub mod export_mmproj;
+pub mod render_pages;
 pub mod export_moe;
 pub mod finetune;
 pub mod import;
