@@ -333,7 +333,11 @@ async fn configure(s: &AppState, start: &Value) -> Result<Cfg, String> {
 }
 
 async fn hear(s: &AppState, cfg: &Cfg, x: &[f32]) -> Result<String, String> {
-    let body = json!({"file": format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(wav16k(x))),
+    hear_bytes(s, cfg, &wav16k(x)).await
+}
+
+async fn hear_bytes(s: &AppState, cfg: &Cfg, file: &[u8]) -> Result<String, String> {
+    let body = json!({"file": format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(file)),
                       "response_format": "json", "model": cfg.stt, "language": cfg.language});
     let rq = axum::http::Request::builder().method("POST").uri("/v1/audio/transcriptions")
         .header(axum::http::header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
@@ -631,8 +635,9 @@ pub async fn turn(State(s): State<AppState>, headers: HeaderMap, Json(req): Json
                 Ok(b) => b,
                 Err(e) => return crate::error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("audio: {e:#}")),
             };
-            match crate::vani::transcribe(&s, &bytes, cfg.language.as_deref(), "json").await {
-                Ok(t) => serde_json::from_str::<Value>(&t).ok().and_then(|v| v["text"].as_str().map(|x| x.trim().to_string())).unwrap_or_default(),
+            // the same fast Whisper the live session hears with
+            match hear_bytes(&s, &cfg, &bytes).await {
+                Ok(t) => t,
                 Err(e) => return crate::error(StatusCode::BAD_GATEWAY, "audio_error", e),
             }
         }
