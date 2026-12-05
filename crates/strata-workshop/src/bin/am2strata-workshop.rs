@@ -20,6 +20,7 @@
 //! am2strata-workshop import <mapping.json>... --out-dir <dir>   (Parquet, JSON, JSONL, CSV, TSV, lines, CoNLL-U, OPUS Moses → chat JSONL)
 //! am2strata-workshop import-peek <file-or-glob[!zip-member-glob]>... [--n 3] [--format F] [--json-path P]
 //! am2strata-workshop private-data --name <name> --source <folder>... [--model <local-model>] [--data-dir ~/Development/Strata-data]
+//! am2strata-workshop private-data --from-import <released-import> --drishti [--writer <local-model>] [--prompt "..."]
 //! am2strata-workshop private-import (--folder <dir> | --url <https-url> | --hf <owner/name> [--revision main] [--pattern "*.zip"]) --name <name> [--attestation SOURCE.toml] [--confirm-bytes N] [--id <import-id>] [--drishti]
 //! am2strata-workshop private-import-probe (--folder <dir> | --url <https-url> | --hf <owner/name>)
 //! am2strata-workshop private-import-discard --id <import-id>
@@ -338,13 +339,31 @@ enum Cmd {
     /// (AM2STRATA_URL, AM2STRATA_API_KEY); into <data-dir>/private/<name>/ (0700). The safety gates cannot be turned off.
     PrivateData {
         /// the dataset's name: its folder under <data-dir>/private
-        #[arg(long)]
-        name: String,
+        #[arg(long, required_unless_present = "from_import")]
+        name: Option<String>,
         /// a source folder (repeat it); each needs its own SOURCE.toml
-        #[arg(long = "source", required = true)]
+        #[arg(long = "source", required_unless_present = "from_import", conflicts_with = "from_import")]
         sources: Vec<PathBuf>,
+        /// caption a released private import's pictures for Mula Drishti instead (<data-dir>/private/datasets/<name>):
+        /// its pictures, which passed every import check, described by the local model, each caption through the
+        /// fixed gates and the installed text check models, into its drishti.jsonl (merged, resumable). Its attestation
+        /// is the import's own.
+        #[arg(long, conflicts_with = "name")]
+        from_import: Option<String>,
+        /// with --from-import: write drishti.jsonl (what --from-import does; accepted for clarity)
+        #[arg(long, requires = "from_import")]
+        drishti: bool,
+        /// with --from-import: the user turn of every pair (default "Describe this image."; at most 2,000 characters)
+        #[arg(long, requires = "from_import")]
+        prompt: Option<String>,
+        /// with --from-import: a TOML file whose [drishti] table sets prompt = "..." (as a SOURCE.toml's does)
+        #[arg(long, requires = "from_import", conflicts_with = "prompt")]
+        prompt_toml: Option<PathBuf>,
+        /// with --from-import: one text check of one caption at most this many seconds
+        #[arg(long, default_value_t = 120)]
+        check_timeout_s: u64,
         /// the local model (default: the loaded one); a <provider>/<model> name is refused
-        #[arg(long)]
+        #[arg(long, visible_alias = "writer")]
         model: Option<String>,
         /// Prastara's data folder
         #[arg(long, default_value = "~/Development/Strata-data")]
@@ -1865,8 +1884,52 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
                 "rounds": r.rounds.iter().map(|x| json!({"round": x.round, "sampled": x.sampled, "passing": x.passing, "kept": x.kept,
                     "regressions": x.regressions, "promoted": x.promoted, "note": x.note})).collect::<Vec<_>>()})))
         }
-        Cmd::PrivateData { name, sources, model, data_dir, text_count, per_chunk, chunk_chars, temperature, every_s, max_frames } => {
+        Cmd::PrivateData { from_import: Some(set), model, data_dir, temperature, prompt, prompt_toml, check_timeout_s, .. } => {
             use strata_workshop::private_data as pd;
+            use strata_workshop::private_import::{self as pi, caption};
+            if let Some(m) = model {
+                pd::refuse_remote_name(m).map_err(|e| e.to_string())?;
+            }
+            let root = pd::private_root(&home_path(data_dir)?);
+            // the released import (its attestation is the import's own) before the server is asked anything
+            let rel = caption::released(&root, set).map_err(|e| format!("{e:#}"))?;
+            let mut s = caption::Settings::new(root.clone(), set);
+            s.temperature = *temperature;
+            s.timeout = std::time::Duration::from_secs((*check_timeout_s).clamp(1, 3600));
+            if let Some(p) = prompt {
+                s.prompt = p.trim().to_string();
+            }
+            if let Some(t) = prompt_toml {
+                let text = std::fs::read_to_string(t).map_err(|e| format!("{}: {e}", t.display()))?;
+                s.prompt_from_toml(&text).map_err(|e| format!("{e:#}"))?;
+            }
+            let mut local = pd::Local::from_env().map_err(|e| e.to_string())?;
+            local.choose(model.as_deref(), true).map_err(|e| e.to_string())?;
+            out.event(json!({"event": "start", "what": format!("Drishti captions for the private import {set} with {}", local.model)}));
+            install_term_handler();
+            let models = root.join(pi::CHECK_MODELS);
+            let timeout = s.timeout;
+            let mut loader = |k: pi::checks::CheckKind| pi::checks::load(k, &models, timeout);
+            let mut progress = |done: usize, total: usize, msg: &str| out.event(json!({"event": "progress", "done": done, "total": total, "message": msg}));
+            let stop = || TERM.load(std::sync::atomic::Ordering::SeqCst);
+            let o = caption::run(&s, &local, &mut loader, &mut progress, &stop).map_err(|e| format!("{e:#}"))?;
+            let (c, stopped) = match o {
+                caption::Outcome::Done(c) => (c, None),
+                caption::Outcome::Stopped { reason, counts } => (counts, Some(reason)),
+            };
+            let pairs = rel.dir.join(pi::DRISHTI);
+            out.event(json!({"event": "log", "message": format!("{} pictures described, {} pairs written, {} deleted as minor flags (hashes blocked), {} left out; {}",
+                c.described, c.pairs, c.deleted, c.dropped.values().sum::<usize>(), pairs.display())}));
+            if let Some(r) = stopped {
+                return Err(format!("{r} ({} pairs so far are kept; run it again to go on)", c.pairs));
+            }
+            Ok((rel.dir.clone(), "private-dataset".into(), json!({"private": true, "import": rel.import,
+                "drishti": {"path": pairs.is_file().then(|| pairs.display().to_string()), "described": c.described, "pairs": c.pairs,
+                            "deleted": c.deleted, "dropped": c.dropped, "unusable": c.unusable, "skipped": c.skipped}})))
+        }
+        Cmd::PrivateData { name, sources, model, data_dir, text_count, per_chunk, chunk_chars, temperature, every_s, max_frames, .. } => {
+            use strata_workshop::private_data as pd;
+            let name = name.as_ref().ok_or("private-data needs --name (or --from-import <released import>)")?;
             pd::check_name(name).map_err(|e| e.to_string())?;
             if let Some(m) = model {
                 pd::refuse_remote_name(m).map_err(|e| e.to_string())?;

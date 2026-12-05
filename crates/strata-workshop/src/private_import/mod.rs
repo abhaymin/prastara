@@ -22,10 +22,13 @@
 //!    then the quarantine is deleted.
 //!    With `--drishti` (off by default) the release also writes `drishti.jsonl`: each picture paired with its caption
 //!    when both passed every check, for Mula Drishti's vision-projector training ([`drishti`]).
+//!    A released import of pictures without captions is captioned for Drishti afterwards by a local private model,
+//!    every caption checked again ([`caption`]).
 //! 6. **Audit.** `<private>/audit.jsonl` (0600, append only): every fetch, walk, rejection, deletion and release, with
 //!    hashes, counts, reasons and times; never content, names or thumbnails.
 
 pub mod archive;
+pub mod caption;
 pub mod checks;
 pub mod drishti;
 pub mod fetch;
