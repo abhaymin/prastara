@@ -576,6 +576,18 @@ enum Cmd {
         #[arg(long, default_value = "~/Development/PolyStrata")]
         models_dir: String,
     },
+    /// the content workflow from a terminal (the Producer uses it): outliers [--lane L] | pick [--day D] | factcheck <script.json> [--round N]
+    /// | frames <sheet.jpg> | comments | pieces. Nothing here uploads, publishes or posts
+    Workflow {
+        #[command(flatten)]
+        o: bin_skills::WorkflowOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
     /// what was published about a topic in the last days, dated and linked (the last30days skill's tool, on the server):
     /// research "topic" [--days 30] [--max-items 25] [--json]
     Research {
@@ -1147,6 +1159,7 @@ fn main() -> ExitCode {
             bin_ops::memory_cmd(bin_ops::MemoryOpts { action, values, query, json }, url, api_key, &models_dir),
         Cmd::Skills { o, url, api_key, models_dir } => bin_skills::skills_cmd(o, url, api_key, &models_dir),
         Cmd::Fetch { o, url, api_key, models_dir } => bin_skills::fetch_cmd(o, url, api_key, &models_dir),
+        Cmd::Workflow { o, url, api_key, models_dir } => bin_skills::workflow_cmd(o, url, api_key, &models_dir),
         Cmd::Research { o, url, api_key, models_dir } => bin_skills::research_cmd(o, url, api_key, &models_dir),
         Cmd::MediaPull { model, data_dir } => media_pull(&model, &expand_path(&data_dir)),
         Cmd::GgufStackExperts { input, out } => done(strata_pack::stack_experts::run(&strata_pack::stack_experts::Options {

@@ -27,6 +27,9 @@ pub struct SkillServer {
     pub auto: bool,
     /// the content workflow's settings (the "workflow" block)
     pub workflow: Value,
+    /// this server's own address and key (frame_review's default vision model is this server)
+    pub self_base: Option<String>,
+    pub self_key: Option<String>,
 }
 
 /// Is `name` one of the skill tools?
@@ -42,7 +45,23 @@ impl SkillServer {
             youtube_key: c["youtube_key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string),
             auto: c["auto"].as_bool().unwrap_or(true),
             workflow: c["workflow"].clone(),
+            self_base: None,
+            self_key: None,
         }
+    }
+
+    /// This server's own address and key, for the tools that call its APIs (frame_review's vision model).
+    pub fn with_self(mut self, base: String, key: Option<String>) -> SkillServer {
+        self.self_base = Some(base);
+        self.self_key = key;
+        self
+    }
+
+    /// The tools for a chat on this server: as `tools`, without frame_review when its vision model is this server
+    /// (the chat holds the model; it runs from the CLI, the web app or MCP instead).
+    pub fn chat_tools(&self, web: bool) -> Vec<Value> {
+        let no_frames = crate::workflow_tools::vision_is_self(self);
+        self.tools(web).into_iter().filter(|t| !(no_frames && t["name"] == "frame_review")).collect()
     }
 
     /// The YouTube key, read now from its reference. None: not configured or not readable (the reason is logged

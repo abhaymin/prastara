@@ -164,3 +164,43 @@ pub fn research_cmd(o: ResearchOpts, url: Option<String>, api_key: Option<String
             "args": {"topic": topic, "days": o.days, "max_items": o.max_items}}))?, o.json)
     })())
 }
+
+#[derive(Args)]
+pub struct WorkflowOpts {
+    /// outliers [--lane L] | pick [--day Sat] | factcheck <script.json|text file> [--round 2] | frames <sheet.jpg>
+    /// | comments | pieces (the content workflow's tools on the server; none uploads, publishes or posts)
+    pub action: String,
+    pub values: Vec<String>,
+    #[arg(long)]
+    pub lane: Option<String>,
+    #[arg(long)]
+    pub day: Option<String>,
+    #[arg(long)]
+    pub round: Option<u32>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub fn workflow_cmd(o: WorkflowOpts, url: Option<String>, api_key: Option<String>, models_dir: &str) -> ExitCode {
+    done((|| {
+        let (tool, args) = match o.action.as_str() {
+            "outliers" => ("outlier_research", json!({"lane": o.lane})),
+            "pick" => ("topic_pick", json!({"day": o.day})),
+            "factcheck" | "fact-check" => {
+                let f = o.values.first().ok_or("factcheck needs the script's path")?;
+                let p = std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}"))?;
+                ("fact_check", json!({"path": p, "round": o.round.unwrap_or(1)}))
+            }
+            "frames" => {
+                let f = o.values.first().ok_or("frames needs the contact sheet's path")?;
+                let p = std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}"))?;
+                ("frame_review", json!({"sheet": p}))
+            }
+            "comments" => ("comments_read", json!({})),
+            "pieces" => ("piece_status", json!({})),
+            other => return Err(format!("unknown action {other:?}: outliers, pick, factcheck, frames, comments or pieces")),
+        };
+        let (c, base, key) = server(&format!("workflow {}", o.action), url, api_key, models_dir);
+        print(&post(&c, &base, &key, "/api/skills/call", json!({"name": tool, "args": args}))?, o.json)
+    })())
+}

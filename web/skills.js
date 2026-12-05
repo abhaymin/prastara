@@ -144,6 +144,87 @@
     } catch (e) { el("sk-r-out").innerHTML = `<p class="msg-warn small">${esc(e.message)}</p>`; }
   }
 
+  // ---- the content workflow: ready pieces (the approval gate), reply drafts (review only), and the tools
+  async function workflow() {
+    const box = el("sk-wf");
+    let w;
+    try { w = await api("/api/workflow"); } catch (e) { box.innerHTML = `<p class="msg-warn small">${esc(e.message)}</p>`; return; }
+    const st = w.settings || {};
+    if (!st.configured) {
+      box.innerHTML = `<p class="small">The content workflow is not set up: add <code>skills.workflow</code> to the run config (data_dir, pieces_dirs,
+        lanes, rhythm, channels, voice). The folders and names are yours; none are built in.</p>`;
+      return;
+    }
+    const q = (piece, name) => `/api/workflow/file?piece=${encodeURIComponent(piece)}&name=${encodeURIComponent(name)}`;
+    const pieceCard = (p) => `<div class="st-card sk-piece" data-piece="${esc(p.id)}">
+        <div class="cv-bar"><strong>${esc(p.title || p.id)}</strong><span class="cv-spacer"></span><span class="st-badge">${esc(p.state)}</span></div>
+        ${p.file_present ? `<video class="sk-video" controls preload="none" data-src="${esc(q(p.id, p.file))}"></video>` : `<p class="msg-warn small">The video file (${esc(p.file || "none")}) is not there yet.</p>`}
+        ${p.cover ? `<img class="sk-cover" alt="Cover" data-src="${esc(q(p.id, p.cover))}">` : ""}
+        <p class="small sk-desc">${esc(p.description || "")}</p>
+        <p class="muted small">${esc(p.visibility || "")} · ${esc(p.id)}${p.approval && p.approval.note ? ` · last edit note: ${esc(p.approval.note)}` : ""}</p>
+        <textarea class="st-input" rows="2" placeholder="What to change (for Request edit)" aria-label="Edit notes"></textarea>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" data-act="approve" ${p.file_present ? "" : "disabled"}>Approve this publish</button>
+          <button type="button" class="st-btn st-btn--secondary" data-act="edit">Request edit</button><span class="muted small" role="status"></span></div></div>`;
+    const draftRow = (d) => `<div class="st-card sk-draft" data-id="${esc(d.id)}">
+        <p class="small"><b>${esc(d.author || "someone")}</b> on ${esc(d.video || "a video")}: ${esc(d.comment)}</p>
+        <textarea class="st-input" rows="2" aria-label="Reply">${esc(d.reply)}</textarea>
+        ${d.health_flags && d.health_flags.length ? `<p class="msg-warn small">Health claim: ${esc(d.health_flags.join(", "))}</p>` : ""}
+        <div class="cv-bar"><span class="st-badge">${esc(d.status)}</span><span class="cv-spacer"></span>
+          <button type="button" class="st-btn st-btn--primary" data-rs="approved">Ready to post (I post it)</button>
+          <button type="button" class="st-btn st-btn--secondary" data-rs="discarded">Discard</button></div></div>`;
+    const open = (w.drafts || []).filter((d) => d.status === "draft" || d.status === "flagged");
+    box.innerHTML = `
+      <h4>Ready pieces</h4>
+      <p class="muted small">Approve records your yes for that one piece's publish (the publish step requires it; a new render needs a new yes). Nothing is uploaded or published from here.</p>
+      <div class="sk-card-grid">${(w.pieces || []).map(pieceCard).join("") || `<p class="small">No pieces with an upload.json in the pieces folders.</p>`}</div>
+      <h4>Reply drafts (${open.length} to review)</h4>
+      <p class="muted small">Drafted by the Producer from new comments. Nothing here posts: marking one ready only records it for you to post.</p>
+      <div class="sk-card-grid">${open.map(draftRow).join("") || `<p class="small">No drafts waiting.</p>`}</div>
+      <h4>Tools</h4>
+      <div class="cv-bar"><button type="button" class="st-btn st-btn--secondary" data-tool="topic_pick">Propose today's piece</button>
+        <button type="button" class="st-btn st-btn--secondary" data-tool="outlier_research">Find outliers (${esc((st.lanes || []).length)} lanes)</button>
+        <button type="button" class="st-btn st-btn--secondary" data-tool="comments_read">Read new comments</button></div>
+      <div class="cv-vm__grid"><label class="small">Script to fact-check (JSON or text)<textarea class="st-input" id="sk-wf-script" rows="4"></textarea></label>
+        <label class="small">Contact sheet path<input class="st-input" id="sk-wf-sheet" placeholder="…/final/short-sheet.jpg"></label></div>
+      <div class="cv-bar"><button type="button" class="st-btn st-btn--secondary" data-tool="fact_check">Fact-check</button>
+        <button type="button" class="st-btn st-btn--secondary" data-tool="frame_review">Review the frames</button></div>
+      <pre class="sk-text" id="sk-wf-out" aria-live="polite"></pre>`;
+    // media load only when seen, through the key-bearing fetch (a <video src> cannot send the key)
+    for (const m of box.querySelectorAll("[data-src]")) {
+      const load = async () => {
+        if (m.src) return;
+        try { const r = await fetch(m.dataset.src, {headers: headers(false)}); m.src = URL.createObjectURL(await r.blob()); } catch (e) { /* missing file */ }
+      };
+      if (m.tagName === "IMG") { load(); } else { m.addEventListener("click", load, {once: true}); m.title = "Click to load the video"; }
+    }
+    for (const c of box.querySelectorAll(".sk-piece")) {
+      for (const b of c.querySelectorAll("[data-act]")) b.onclick = async () => {
+        const msg = c.querySelector("[role=status]");
+        const note = c.querySelector("textarea").value;
+        try {
+          await api("/api/workflow/decide", {method: "POST", body: JSON.stringify({piece: c.dataset.piece, decision: b.dataset.act, note})});
+          workflow();
+        } catch (e) { msg.textContent = "✗ " + e.message; }
+      };
+    }
+    for (const c of box.querySelectorAll(".sk-draft")) {
+      for (const b of c.querySelectorAll("[data-rs]")) b.onclick = async () => {
+        try {
+          await api(`/api/workflow/replies/${encodeURIComponent(c.dataset.id)}`, {method: "POST", body: JSON.stringify({status: b.dataset.rs, reply: c.querySelector("textarea").value})});
+          workflow();
+        } catch (e) { c.querySelector(".st-badge").textContent = "✗ " + e.message; }
+      };
+    }
+    for (const b of box.querySelectorAll("[data-tool]")) b.onclick = async () => {
+      const out = box.querySelector("#sk-wf-out");
+      const t = b.dataset.tool;
+      const args = t === "fact_check" ? {script: box.querySelector("#sk-wf-script").value} : t === "frame_review" ? {sheet: box.querySelector("#sk-wf-sheet").value.trim()} : {};
+      out.textContent = `${t} …`;
+      try { const r = await call(t, args); out.textContent = r.text; } catch (e) { out.textContent = "✗ " + e.message; }
+    };
+  }
+  window.skillsWorkflow = workflow;
+
   function wire() {
     if (wired) return;
     wired = true;

@@ -227,7 +227,7 @@ pub async fn offer(s: &AppState, headers: &HeaderMap, req: &Value, prep: &mut Pr
             if !forced {
                 let web = (req.get("strata_web") == Some(&Value::Bool(true)) || has("web")) && s.mgr.web.get().is_some();
                 let own = own_names(prep);
-                let extra: Vec<Value> = sk.tools(web).into_iter().filter(|t| !own.iter().any(|o| t["name"] == o.as_str())).collect();
+                let extra: Vec<Value> = sk.chat_tools(web).into_iter().filter(|t| !own.iter().any(|o| t["name"] == o.as_str())).collect();
                 if !extra.is_empty() {
                     add(prep, &mut offered, extra);
                 }

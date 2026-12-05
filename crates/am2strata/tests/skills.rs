@@ -83,3 +83,30 @@ fn research_live() {
     println!("{out}\n{err}");
     assert!(ok && out.contains("Dated items in the window"));
 }
+
+/// The approval gate on a running server: the ready piece is listed, the owner approves it (recorded for that one
+/// file), and the Producer sees the decision through piece_status; the CLI lists it too.
+#[test]
+fn the_approval_gate_records_the_owners_yes() {
+    let tmp = std::env::temp_dir().join(format!("am2-wf-it-{}", uuid::Uuid::new_v4().simple()));
+    let piece = tmp.join("runs/short-1");
+    std::fs::create_dir_all(&piece).unwrap();
+    std::fs::write(piece.join("upload.json"), r#"{"title": "Rain for focus", "description": "D", "file": "short.mp4", "visibility": "private"}"#).unwrap();
+    std::fs::write(piece.join("short.mp4"), b"video").unwrap();
+    let wf = json!({"skills": {"workflow": {"data_dir": tmp.join("data"), "pieces_dirs": [tmp.join("runs")], "rhythm": {"Mon": "1 long mix"}}}});
+    let s = Server::start(&[Model { extra: wf, ..Model::default() }], &[ids("x")], json!({}));
+    let (code, w) = s.get("/api/workflow", true);
+    assert_eq!(code, 200, "{w}");
+    let id = w["pieces"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(w["pieces"][0]["state"], "waiting");
+    let (code, r) = s.post("/api/workflow/decide", &json!({"piece": id, "decision": "approve"}));
+    assert_eq!(code, 200, "{r}");
+    let (_, r) = s.post("/api/skills/call", &json!({"name": "piece_status", "args": {}}));
+    assert!(r["text"].as_str().unwrap().contains("[approved] Rain for focus"), "{r}");
+    let file = reqwest::blocking::Client::new().get(format!("{}/api/workflow/file?piece={}&name=short.mp4", s.base, id)).bearer_auth(KEY).send().unwrap();
+    assert_eq!(file.bytes().unwrap().as_ref(), b"video");
+    assert_eq!(reqwest::blocking::Client::new().get(format!("{}/api/workflow/file?piece={}&name=../x", s.base, id)).bearer_auth(KEY).send().unwrap().status().as_u16(), 400);
+    let (ok, out, err) = run(&s, "workflow", &["pieces"]);
+    assert!(ok && out.contains("approved"), "{out} {err}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
