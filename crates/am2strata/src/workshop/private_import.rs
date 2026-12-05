@@ -163,6 +163,56 @@ impl Workshop {
         Ok(("private-import".into(), args, output))
     }
 
+    /// A private-data job over a released private import (`"from_import"`: its name): its pictures without a caption
+    /// described by a local private model and each caption checked again, into its `drishti.jsonl`. `"model"`? (a
+    /// local model marked private that reads images; a `<provider>/<model>` name is refused), `"prompt"`? (the pairs'
+    /// user turn, default "Describe this image."), `"temperature"`?, `"drishti"`? (true or left out) ->
+    /// `<data>/private/datasets/<name>`. The command checks the release itself (card, manifest, audit log).
+    pub(super) fn plan_caption(&self, req: &Value) -> Result<(String, Vec<String>, PathBuf), String> {
+        let name = req["from_import"].as_str().filter(|n| plain(n, 64))
+            .ok_or("\"from_import\" is the name of a released private import (1-64 letters, digits, '.', '_' or '-')")?;
+        if !req["sources"].is_null() || !req["name"].is_null() {
+            return Err("\"from_import\" takes no \"name\" or \"sources\": the import's own pictures and attestation are used".into());
+        }
+        if req["drishti"] == Value::Bool(false) {
+            return Err("\"from_import\" writes drishti.jsonl: leave \"drishti\" out or true".into());
+        }
+        drishti_flag(req)?;
+        let data_dir = self.data_dir();
+        let output = private_root(&data_dir).join("datasets").join(name);
+        let card = std::fs::read_to_string(output.join("dataset.card.md")).unwrap_or_default();
+        if !card.starts_with("<!-- prastara: private -->") || !output.join("manifest.jsonl").is_file() {
+            return Err(format!("{}: refused, not a released private import (run private-import first)", output.display()));
+        }
+        let mut args = vec!["private-data".to_string(), "--from-import".into(), name.into(), "--drishti".into(),
+                            "--data-dir".into(), data_dir.display().to_string()];
+        if let Some(m) = req["model"].as_str().filter(|m| !m.is_empty()) {
+            if m.contains('/') {
+                return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
+            }
+            args.extend(["--model".into(), m.chars().take(200).collect()]);
+        }
+        if let Some(p) = req["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+            if p.chars().count() > 2_000 {
+                return Err("\"prompt\" is at most 2,000 characters".into());
+            }
+            args.extend(["--prompt".into(), p.into()]);
+        }
+        match &req["temperature"] {
+            Value::Null => {}
+            v => {
+                let t = v.as_f64().filter(|t| (0.0..=2.0).contains(t)).ok_or("\"temperature\" is a number from 0 to 2")?;
+                args.extend(["--temperature".into(), t.to_string()]);
+            }
+        }
+        // one captioning of a dataset at a time, and none while an import writes it
+        let busy = self.jobs.lock().unwrap().iter().any(|j| matches!(j.state, "queued" | "running") && j.output == output);
+        if busy {
+            return Err(format!("{}: a job is already writing this dataset", output.display()));
+        }
+        Ok(("private-data".into(), args, output))
+    }
+
     /// Whether a model name is this server's own local model (a `<provider>/<model>` name, a mix, or a name the
     /// server does not have is not).
     pub(super) fn local_model(&self, name: &str) -> bool {
@@ -332,6 +382,35 @@ mod tests {
         assert!(w.plan_import(&req(json!(true))).unwrap().1.contains(&"--drishti".to_string()));
         for bad in [json!("yes"), json!(1), json!({})] {
             assert!(w.plan_import(&req(bad)).unwrap_err().contains("\"drishti\" is true or false"));
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_released_import_is_captioned_by_a_private_data_job() {
+        let (w, base) = workshop("caption");
+        let set = base.join("Strata-data/private/datasets/pics");
+        let req = |extra: Value| {
+            let mut r = json!({"kind": "private-data", "from_import": "pics"});
+            for (k, v) in extra.as_object().unwrap() { r[k] = v.clone(); }
+            r
+        };
+        assert!(w.plan(&req(json!({}))).unwrap_err().contains("not a released private import"), "nothing there yet");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("dataset.card.md"), "# Dataset card\n").unwrap();
+        std::fs::write(set.join("manifest.jsonl"), "").unwrap();
+        assert!(w.plan(&req(json!({}))).unwrap_err().contains("not a released private import"), "not a private card");
+        std::fs::write(set.join("dataset.card.md"), "<!-- prastara: private -->\n# Private dataset card: pics\n").unwrap();
+        let (kind, args, out) = w.plan(&req(json!({"model": "mula-abliterated", "prompt": "What is shown?", "drishti": true}))).unwrap();
+        assert_eq!(kind, "private-data");
+        assert_eq!(&args[..4], ["private-data", "--from-import", "pics", "--drishti"]);
+        assert!(args.windows(2).any(|a| a[0] == "--model" && a[1] == "mula-abliterated") && args.windows(2).any(|a| a[0] == "--prompt" && a[1] == "What is shown?"));
+        assert!(out.ends_with("private/datasets/pics"));
+        for (bad, why) in [(json!({"model": "openai/gpt-5.5"}), "remote"), (json!({"drishti": false}), "drishti"),
+                           (json!({"sources": ["/x"]}), "takes no"), (json!({"from_import": "../up"}), "from_import"),
+                           (json!({"temperature": 9}), "temperature")] {
+            let e = w.plan(&req(bad)).unwrap_err();
+            assert!(e.contains(why), "{e}");
         }
         std::fs::remove_dir_all(&base).ok();
     }

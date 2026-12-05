@@ -240,6 +240,48 @@ Rules:
   `"node"`, named or `"any"`. The adapter it makes is marked private by the trainer (the rows carry `"private": true`
   and the folder has the private card).
 
+## Pictures without captions (`private-data --from-import`)
+
+A set that is only pictures gives no pairs at import. Caption it afterwards for Drishti:
+
+1. Import it as usual (`private-import <folder> --name my-pics`); `--drishti` is not needed. Its pictures pass every
+   image check there, and it is released to `<data>/private/datasets/my-pics/`.
+2. Caption it with a local model marked private, uncensored or abliterated that reads images:
+   ```sh
+   am2strata-run workshop private-data --from-import my-pics --writer <local-vision-model> --drishti
+   # optional: --drishti-prompt "What is shown?" (the pairs' user turn; default "Describe this image.")
+   ```
+   or in the UI: Workshop › Private data › Import a dataset › Released › **Caption for Drishti** beside the import (the model in
+   the Model field above, else the loaded one). On its own:
+   `am2strata-workshop private-data --from-import my-pics --drishti --writer <model> [--prompt "..." | --prompt-toml file]`
+   (`--prompt-toml` reads a `[drishti] prompt = "..."` table). Server job:
+   `{"kind": "private-data", "from_import": "my-pics", "model"?, "prompt"?, "temperature"?, "drishti"?: true}`.
+3. Train on `<data>/private/datasets/my-pics/drishti.jsonl` (the **Use in Drishti training** button).
+
+What it does:
+- **Source.** Only a released private import: its card (private mark, adults only and consent attested, the import
+  id), its manifest of private rows and the import's `release` in the audit log. Anything else is refused (a folder,
+  a `private-data` output, a copied dataset). The attestation is the import's own: no new `SOURCE.toml`. The
+  blocklist still applies (a picture blocked since is deleted from the set).
+- **Describing.** The private-data describing request, through the server on this machine with `strata_local_only`;
+  a `<provider>/<model>` name, a remote model, an unmarked model or one that does not read images is refused. The
+  description is the caption.
+- **Gates (fixed).** `age_assessment` must be `adult`: `minor` deletes the picture, `uncertain` or none drops the pair
+  and blocks the hash (the picture stays; it passed the import's age check). The minor-safety word rules over the
+  description and tags: a match deletes the picture. `real_person_named`: the pair is dropped. Then the caption goes
+  through the installed **text-minor** check (a flag deletes the picture, as an import minor flag: unlinked, out of
+  the manifest and `drishti.jsonl`, hash blocked, audited by hash and reason only) and **text-real-person** check (a
+  flag drops the pair). A check that errors drops the pair; one that times out stops the run; a text check model not
+  installed refuses the run before any picture is sent.
+- **Output.** `drishti.jsonl` in the import's own format (`files/<sha256>.<ext>`, `"private": true`), merged with the
+  pairs there (a picture already paired is not described again), written whole (0600); `drishti-captions.json`
+  (0600; hashes and outcomes only) makes a stopped run resume and a second run ask nothing. The card gets a
+  "Drishti captions" section (pictures, described, pairs, deleted, left out by reason; never a caption). The audit
+  log gets `caption_start`, `delete` / `caption_blocked` (hash and reason), `caption_done` / `caption_stopped`.
+- Limits: tags are not made into extra rows; the 1 % minor share is not applied to captioning (each flag deletes its
+  picture; the import's share applied at import); a picture the model gives no usable answer for is asked again on
+  the next run.
+
 ## The check models
 
 None is downloaded by Prastara. The owner installs each as a Hugging Face model folder in

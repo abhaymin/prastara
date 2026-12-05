@@ -2467,7 +2467,12 @@ impl Workshop {
     /// Workshop's folders, each with its SOURCE.toml), `"model"`? (a local model marked private, uncensored or
     /// abliterated; a `<provider>/<model>` name is refused), `"text_count"`?, `"per_chunk"`?, `"chunk_chars"`?,
     /// `"temperature"`?, `"every_s"`?, `"max_frames"`? -> `<data>/private/<name>/`.
+    /// With `"from_import"` (a released private import's name) instead of `"name"` and `"sources"`: its pictures
+    /// captioned for Drishti into its `drishti.jsonl` (`"model"`?, `"prompt"`?, `"temperature"`?; see `plan_caption`).
     fn plan_private(&self, req: &Value) -> Result<(String, Vec<String>, PathBuf), String> {
+        if !req["from_import"].is_null() {
+            return self.plan_caption(req);
+        }
         let name = req["name"].as_str().filter(|n| !n.is_empty()).ok_or("private-data needs \"name\": the dataset's name")?;
         let ok = name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
         if !ok {

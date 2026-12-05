@@ -5259,7 +5259,7 @@ async function wsPiStart(body, btn) {
   try {
     // never sent to another machine: no "node", whatever the Run on choice is
     const j = await wsFetch("v1/workshop/jobs", {method: "POST", body: JSON.stringify(body)});
-    toast("success", `Job #${j.id} queued`, "private import: its counts show below");
+    toast("success", `Job #${j.id} queued`, body.kind === "private-data" ? "Drishti captions: the counts go on the dataset's card" : "private import: its counts show below");
     refreshJobs();
   } catch (e) { wsError(e.message); }
   finally { btn.disabled = false; }
@@ -5283,7 +5283,7 @@ const wsPiCounts = (c) => c ? `fetched ${c.fetched ?? 0} · checked ${c.checked 
   `deleted ${c.deleted ?? 0} · released ${c.released ?? 0}` + (c.drishti_pairs || c.captions ? ` · Drishti pairs ${c.drishti_pairs ?? 0}` : "") : "";
 let wsPiAt = 0;
 async function wsPiRefresh(jobs) {
-  const live = jobs.filter((x) => x.kind === "private-import" && (x.state === "running" || x.state === "queued"));
+  const live = jobs.filter((x) => (x.kind === "private-import" || x.kind === "private-data") && (x.state === "running" || x.state === "queued"));
   const last = jobs.find((x) => x.kind === "private-import");
   const job = live[0] || last;
   $("ws-pi-status").innerHTML = job ? `<p><strong>#${job.id} ${esc(job.state)}</strong>${job.progress?.counts ? ` · ${esc(wsPiCounts(job.progress.counts))}` : ""}</p>` +
@@ -5297,6 +5297,7 @@ async function wsPiRefresh(jobs) {
     (live.length ? "" : ` <button type="button" class="st-btn st-btn--ghost" data-pi-resume="${esc(i.id)}" data-pi-name="${esc(i.name)}">Check again</button>` +
       ` <button type="button" class="st-btn st-btn--ghost" data-pi-discard="${esc(i.id)}">Discard</button>`) + "</li>");
   const sets = (l.datasets || []).map((d) => `<li><span class="ws-tag ws-tag--private">private</span> <span class="mono">${esc(d.name)}</span>` +
+    (live.length ? "" : ` <button type="button" class="st-btn st-btn--ghost" data-pi-caption="${esc(d.name)}" title="Describe its pictures with the local private model (Private data's model, else the loaded one); each caption is checked again">Caption for Drishti</button>`) +
     (d.drishti ? ` <button type="button" class="st-btn st-btn--ghost" data-pi-drishti="${esc(d.drishti)}">Use in Drishti training</button>` : "") + "</li>");
   $("ws-pi-list").innerHTML = (rows.length ? `<p>In quarantine (nothing in it is used or shown):</p><ul>${rows.join("")}</ul>` : "") +
     (sets.length ? `<p>Released:</p><ul>${sets.join("")}</ul>` : "") +
@@ -5305,6 +5306,15 @@ async function wsPiRefresh(jobs) {
     wsPiStart({kind: "private-import", name: b.dataset.piName, resume: b.dataset.piResume}, e.currentTarget);
   // the Train step pre-filled with the released pairs; it is marked private there, so it never gets a "node"
   for (const b of document.querySelectorAll("[data-pi-drishti]")) b.onclick = () => wsUseForDrishti(b.dataset.piDrishti);
+  // pictures without captions: described by a local private model that reads images (never a remote one), each caption
+  // through the fixed gates and the text check models, into the dataset's drishti.jsonl (resumable; asks nothing twice)
+  for (const b of document.querySelectorAll("[data-pi-caption]")) b.onclick = (e) => {
+    const model = $("ws-p-model").value.trim();
+    if (!confirm(`Caption the pictures of ${b.dataset.piCaption} for Drishti with ${model || "the loaded model"}?\n\n` +
+      "Only a local model marked private, uncensored or abliterated that reads images is used. A caption flagged as involving " +
+      "a minor deletes its picture from the dataset and blocks it; other refusals only leave the pair out.")) return;
+    wsPiStart({kind: "private-data", from_import: b.dataset.piCaption, model, drishti: true}, e.currentTarget);
+  };
   for (const b of document.querySelectorAll("[data-pi-discard]")) b.onclick = async () => {
     if (!confirm(`Delete everything import ${b.dataset.piDiscard} holds in quarantine? It cannot be undone.`)) return;
     try { await wsFetch(`v1/workshop/private-imports/${encodeURIComponent(b.dataset.piDiscard)}/discard`, {method: "POST"}); } catch (e) { wsError(e.message); }
