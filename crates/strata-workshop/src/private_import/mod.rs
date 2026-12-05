@@ -1147,7 +1147,7 @@ fn card(s: &Settings, st: &State, checks: &BTreeMap<CheckKind, Check>) -> String
     o.push_str(&format!("\n## Checks (fixed; they cannot be switched off)\n\nThe SHA-256 blocklist; the fixed minor-safety word rules for text; \
         the minor share of the source at most {:.1} %; and these check models:\n\n", strata_safety::import::minor_share(s.minor_share) * 100.0));
     for (k, ch) in checks {
-        o.push_str(&format!("- {}: flags {} at {:.2}\n", k.label(), ch.rule.flag_labels.join(", "), ch.rule.threshold));
+        o.push_str(&format!("- {}: {}\n", k.label(), ch.rule.describe()));
     }
     o
 }
