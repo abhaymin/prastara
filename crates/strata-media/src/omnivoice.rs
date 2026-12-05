@@ -693,7 +693,7 @@ impl Rng {
 }
 
 /// Where the model's files are: a folder named by `AM2STRATA_OMNIVOICE_DIR`, else `models/omnivoice` beside the media
-/// engine's own folder, else ~/Development/Strata-data/models/omnivoice.
+/// engine's own folder (`$MOLD_HOME/../models/omnivoice`), else `$AM2STRATA_MODELS_DIR/omnivoice`.
 pub fn find_dir(media_home: Option<&Path>) -> Option<PathBuf> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("AM2STRATA_OMNIVOICE_DIR") {
@@ -705,8 +705,8 @@ pub fn find_dir(media_home: Option<&Path>) -> Option<PathBuf> {
             c.push(p.join("models").join("omnivoice"));
         }
     }
-    if let Some(h) = std::env::var_os("HOME") {
-        c.push(PathBuf::from(h).join("Development/Strata-data/models/omnivoice"));
+    if let Some(m) = std::env::var_os("AM2STRATA_MODELS_DIR") {
+        c.push(PathBuf::from(m).join("omnivoice"));
     }
     c.into_iter().find(|d| d.join("model.safetensors").is_file() && d.join("audio_tokenizer/model.safetensors").is_file()
         && d.join("tokenizer.json").is_file())

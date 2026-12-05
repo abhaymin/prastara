@@ -7,7 +7,7 @@
 //!                          [--ref-codes c.json] [--frames N] [--steps 32] [--pt 5] [--seed 0] [--codes out.json]
 //!                          [--wav out.wav] [--logp0 out.json]
 //!
-//! Environment: AM2STRATA_OMNIVOICE_DIR (default ~/Development/Strata-data/models/omnivoice).
+//! Environment: AM2STRATA_OMNIVOICE_DIR or AM2STRATA_MODELS_DIR (its omnivoice folder).
 
 #[path = "../higgs_codec.rs"]
 mod higgs_codec;
