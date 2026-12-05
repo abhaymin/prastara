@@ -23,7 +23,6 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 pub const RATE: u32 = 24000;
-pub const FRAME: usize = 1920;
 pub const FPS: f64 = 12.5;
 /// The languages it was trained on (maya3_config.json); Assamese has no trained native voice.
 pub const LANGUAGES: &[&str] = &["as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"];
@@ -43,7 +42,6 @@ const THETA: f32 = 1_000_000.0;
 const DD: usize = 1024;
 const DHEADS: usize = 16;
 const DHD: usize = 64;
-const DFF: usize = 3072;
 const DLAYERS: usize = 4;
 const GROUPS: usize = 11;
 const RANK: usize = 128;
@@ -1012,7 +1010,8 @@ pub struct Maya2 {
     mimi_path: PathBuf,
     pub ecapa_dir: Option<PathBuf>,
     ecapa: Option<crate::ecapa::Ecapa>,
-    pub named: Vec<String>,
+    /// the backbone's cache after the last clone voice's reference span (constant per voice): its items, ECAPA, cache
+    prefix: std::sync::Mutex<Option<(Vec<Item>, Option<Vec<f32>>, Cache)>>,
 }
 
 pub struct Spoken {
@@ -1033,11 +1032,9 @@ impl Maya2 {
         let anchor = Anchor { fc1: w.mat("speaker_anchor.fc1.weight")?, b1: w.vec("speaker_anchor.fc1.bias")?, fc2: w.mat("speaker_anchor.fc2.weight")?,
                               b2: w.vec("speaker_anchor.fc2.bias")?, null_vec: w.vec("speaker_anchor.null_vec")? };
         let depth = Depth::load(&w)?;
-        let named = std::fs::read(dir.join("voices/voices.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v["voices"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect()))
-            .unwrap_or_default();
         let mimi_path = if mimi.is_dir() { mimi.join("model.safetensors") } else { mimi.to_path_buf() };
-        Ok(Maya2 { tok, backbone, audio_in, anchor, depth, audio_id, mimi: None, mimi_path, ecapa_dir: ecapa.map(Path::to_path_buf), ecapa: None, named })
+        Ok(Maya2 { tok, backbone, audio_in, anchor, depth, audio_id, mimi: None, mimi_path, ecapa_dir: ecapa.map(Path::to_path_buf), ecapa: None,
+                   prefix: std::sync::Mutex::new(None) })
     }
 
     fn mimi(&mut self) -> Result<&mut candle_transformers::models::mimi::Model> {
@@ -1158,6 +1155,26 @@ impl Maya2 {
         (cache, h)
     }
 
+    /// As `prefill`, reusing the reference span's cache when the voice is the last one cloned (the span ends at the
+    /// clip's end-of-audio; everything after it is the target text).
+    pub fn prefill_cached(&self, items: &[Item], voice: &Voice) -> (Cache, Vec<f32>) {
+        let Some(split) = items.iter().position(|i| *i == Item::Aeos).map(|p| p + 1) else { return self.prefill(items, voice) };
+        let (head, tail) = items.split_at(split);
+        let mut guard = self.prefix.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = match guard.as_ref() {
+            Some((h, e, c)) if h.as_slice() == head && *e == voice.ecapa => c.clone(),
+            _ => {
+                let mut c = Cache::new();
+                self.backbone.forward(self.embed_prompt(head, voice), &mut c);
+                *guard = Some((head.to_vec(), voice.ecapa.clone(), c.clone()));
+                c
+            }
+        };
+        drop(guard);
+        let h = self.backbone.forward(self.embed_prompt(tail, voice), &mut cache);
+        (cache, h)
+    }
+
     /// The last position's residual stream after the first `layers` layers (parity checks).
     pub fn prefix_layers(&self, items: &[Item], voice: &Voice, layers: usize) -> Vec<f32> {
         self.backbone.forward_n(self.embed_prompt(items, voice), &mut Cache::new(), layers)
@@ -1185,7 +1202,7 @@ impl Maya2 {
     pub fn generate_piece(&self, voice: &Voice, text: &str, lang: &str, s: &Settings, rng: &mut Rng,
                           on_frame: &mut dyn FnMut(usize, usize)) -> Result<(Vec<Vec<u32>>, String)> {
         let items = self.prompt(voice, text, lang)?;
-        let (mut cache, mut h) = self.prefill(&items, voice);
+        let (mut cache, mut h) = self.prefill_cached(&items, voice);
         let cross = self.speaker_cross(voice);
         let (cap, minimum) = match s.frames {
             Some(n) => (n, usize::MAX),

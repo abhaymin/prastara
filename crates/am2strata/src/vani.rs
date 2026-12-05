@@ -1,6 +1,7 @@
 //! Vani, Prastara's voice studio: speech in a chosen voice, voices cloned from a clip or designed from a sentence, dubs,
 //! transcripts and audiobooks, over the speech engines the media engine already runs (Whisper, Parler-TTS, Chatterbox,
-//! OmniVoice). The web app's Vani tab and `am2strata-run vani …` are two faces of the same API:
+//! Maya 2 Native, OmniVoice, Kokoro). Maya 2 Native (Apache-2.0) is the default cloner for the Indic languages, so a
+//! monetised Indic clone job has a commercial engine. The web app's Vani tab and `am2strata-run vani …` are two faces of the same API:
 //!
 //! - `GET /api/vani` — the engines (each with its licence: commercial or not), the voice library and the preset voices.
 //! - `GET /api/vani/voices`, `DELETE /api/vani/voices/{id}`, `GET /api/vani/voices/{id}/audio` — the voice library.
@@ -327,7 +328,21 @@ pub async fn engines(s: &AppState) -> Vec<Value> {
 
 /// A family that speaks in the voice of a reference clip.
 pub fn clones(family: &str) -> bool {
-    matches!(family, "chatterbox" | "omnivoice")
+    matches!(family, "chatterbox" | "omnivoice" | "maya2")
+}
+
+/// The Indic languages Maya 2 Native speaks (it also speaks English): it clones first in these.
+pub const MAYA2_INDIC: &[&str] = &["as", "bn", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"];
+
+/// The engines that clone, in the order they are tried for `lang`.
+pub fn clone_order(lang: &str) -> &'static [&'static str] {
+    if MAYA2_INDIC.contains(&lang) {
+        &["maya2", "chatterbox-multilingual", "omnivoice", "chatterbox-turbo"]
+    } else if lang == "en" {
+        &["chatterbox-turbo", "chatterbox-multilingual", "maya2", "omnivoice"]
+    } else {
+        &["chatterbox-multilingual", "omnivoice", "chatterbox-turbo"]
+    }
 }
 
 fn find<'a>(engines: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -356,10 +371,8 @@ pub fn pick_engine(engines: &[Value], kind: &str, asked: Option<&str>, voice: Op
     }
     let lang = language.unwrap_or("en");
     if needs_clone {
-        let order: &[&str] = if lang == "en" { &["chatterbox-turbo", "chatterbox-multilingual", "omnivoice"] }
-                             else { &["chatterbox-multilingual", "omnivoice", "chatterbox-turbo"] };
-        return order.iter().find(|n| have(n)).map(|n| n.to_string())
-            .ok_or_else(|| "a cloned voice needs an engine that clones (Chatterbox or OmniVoice): download one in Settings > Models".into());
+        return clone_order(lang).iter().find(|n| have(n)).map(|n| n.to_string())
+            .ok_or_else(|| "a cloned voice needs an engine that clones (Maya 2, Chatterbox or OmniVoice): download one in Settings > Models".into());
     }
     if kind == "design" {
         let order: &[&str] = if INDIC.contains(&lang) { &["indic-parler-tts", "omnivoice", "parler-tts-mini-v1"] }
@@ -508,7 +521,7 @@ pub async fn queue(s: &AppState, mut req: Value) -> Result<Value, String> {
             return Err(format!("{engine} is not downloaded: download it in Settings > Models ({} GB)", e["size_gb"]));
         }
         if voice.as_ref().is_some_and(|v| v["kind"] == "clone") && !clones(e["family"].as_str().unwrap_or("")) {
-            return Err(format!("{engine} does not speak in a cloned voice; pick Chatterbox or OmniVoice"));
+            return Err(format!("{engine} does not speak in a cloned voice; pick Maya 2, Chatterbox or OmniVoice"));
         }
         let lic = e["licence"].clone();
         check_monetised(monetised, &engine, &lic, voice.as_ref())?;
@@ -580,12 +593,16 @@ pub fn speech_body(s_dir: &std::path::Path, engine: &str, family: &str, voice: O
         "design" if parler => b["voice"] = v["description"].clone(),
         "design" | "clone" => {
             if !clones(family) {
-                return Err(format!("{engine} does not speak in a cloned voice; pick Chatterbox or OmniVoice"));
+                return Err(format!("{engine} does not speak in a cloned voice; pick Maya 2, Chatterbox or OmniVoice"));
             }
             let clip = voice_audio(s_dir, v).ok_or("the voice's reference clip is gone from the library")?;
             b["voice_audio"] = json!(b64(&clip));
             if let Some(t) = v["transcript"].as_str() {
                 b["voice_text"] = json!(t);
+            }
+            // the clip's own language (Maya 2 tags the reference with it; the text may be in another)
+            if let Some(l) = v["language"].as_str().filter(|l| !l.is_empty() && *l != "auto") {
+                b["voice_language"] = json!(l);
             }
             if v["kind"] == "design" {
                 if let Some(d) = v["description"].as_str() {
@@ -1235,6 +1252,8 @@ mod tests {
         assert_eq!(o["commercial"], false);
         assert!(o["name"].as_str().unwrap().contains("CC-BY-NC"));
         assert!(o["name"].as_str().unwrap().contains("Higgs"));
+        // Maya 2 Native: Apache-2.0 weights and code, commercial
+        assert_eq!(licence_of("maya2", Some("Apache-2.0"))["commercial"], true);
         assert_eq!(licence_of("f5-tts-v1", None)["commercial"], false);
         assert_eq!(licence_of("someone-tts", Some("CC-BY-NC-4.0"))["commercial"], false);
         assert_eq!(licence_of("someone-tts", None)["commercial"], false, "unknown is non-commercial");
@@ -1343,6 +1362,18 @@ mod tests {
         assert!(pick_engine(&all, "speak", Some("nope"), None, None, "x").is_err());
         let none = vec![eng("parler-tts-mini-v1", "parler-tts", "tts", true)];
         assert!(pick_engine(&none, "clone", None, None, None, "x").unwrap_err().contains("clones"));
+        // Maya 2 Native clones first in the Indic languages, after Chatterbox in English, not at all elsewhere
+        let mut with = all.clone();
+        with.push(eng("maya2", "maya2", "tts", true));
+        assert_eq!(pick_engine(&with, "clone", None, None, Some("hi"), "x").unwrap(), "maya2");
+        assert_eq!(pick_engine(&with, "clone", None, None, Some("ml"), "x").unwrap(), "maya2");
+        assert_eq!(pick_engine(&with, "clone", None, None, Some("en"), "x").unwrap(), "chatterbox-turbo");
+        assert_eq!(pick_engine(&with, "clone", None, None, Some("es"), "x").unwrap(), "chatterbox-multilingual");
+        let only = vec![eng("maya2", "maya2", "tts", true)];
+        assert_eq!(pick_engine(&only, "clone", None, None, Some("en"), "x").unwrap(), "maya2");
+        assert!(pick_engine(&only, "clone", None, None, Some("es"), "x").is_err());
+        assert_eq!(pick_engine(&with, "speak", None, Some(&json!({"kind": "clone"})), Some("ta"), "x").unwrap(), "maya2");
+        assert!(clones("maya2"));
     }
 
     #[test]
@@ -1357,6 +1388,10 @@ mod tests {
         assert_eq!((b["voice"].as_str(), b["seed"].as_u64(), b["language"].as_str()), (Some("A calm low voice."), Some(7), Some("en")));
         let b = speech_body(&dir, "chatterbox-turbo", "chatterbox", Some(&cl), "hi", None, None, "mj-1").unwrap();
         assert_eq!(b["voice_text"], "namaste");
+        // Maya 2 gets the clip's own language beside the text's
+        let hi = save_voice(&dir, json!({"name": "Asha", "kind": "clone", "transcript": "नमस्ते", "language": "hi"}), &wav).unwrap();
+        let b = speech_body(&dir, "maya2", "maya2", Some(&hi), "Hello", Some("en"), None, "mj-1").unwrap();
+        assert_eq!((b["voice_text"].as_str(), b["voice_language"].as_str(), b["language"].as_str()), (Some("नमस्ते"), Some("hi"), Some("en")));
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(b["voice_audio"].as_str().unwrap()).unwrap(), wav);
         assert!(speech_body(&dir, "parler-tts-mini-v1", "parler-tts", Some(&cl), "hi", None, None, "mj-1").is_err());
         let _ = std::fs::remove_dir_all(&dir);

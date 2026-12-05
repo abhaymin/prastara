@@ -247,7 +247,8 @@ pub fn talk_engine(engines: &[Value], asked: Option<&str>, voice: Option<&Value>
     });
     let clip = voice.is_some_and(|v| v["kind"] == "clone" || (v["kind"] == "design" && v["audio_ext"].is_string()));
     let order: &[&str] = if clip && voice.is_some_and(|v| v["kind"] == "clone") {
-        &["chatterbox-turbo", "chatterbox-multilingual", "omnivoice"]
+        // Maya 2 Native first for an Indic language (commercial), Chatterbox first for English
+        crate::vani::clone_order(language)
     } else {
         &["kokoro", "chatterbox-turbo", "chatterbox-multilingual", "parler-tts-mini-v1", "parler-tts-mini-multilingual", "indic-parler-tts", "omnivoice"]
     };
@@ -765,6 +766,13 @@ mod tests {
         assert_eq!(talk_engine(&all, None, None, "ml").unwrap(), "omnivoice");
         let clone = json!({"kind": "clone"});
         assert_eq!(talk_engine(&all, None, Some(&clone), "en").unwrap(), "chatterbox-turbo");
+        // a cloned voice speaking an Indic language talks through Maya 2 Native when it is there
+        let mut with = all.clone();
+        with.push(eng("maya2", &["hi", "ml", "ta", "en"], true));
+        assert_eq!(talk_engine(&with, None, Some(&clone), "ml").unwrap(), "maya2");
+        assert_eq!(talk_engine(&with, None, Some(&clone), "hi").unwrap(), "maya2");
+        assert_eq!(talk_engine(&with, None, Some(&clone), "en").unwrap(), "chatterbox-turbo");
+        assert_eq!(talk_engine(&with, None, None, "hi").unwrap(), "kokoro");
         assert_eq!(talk_engine(&all, Some("parler-tts-mini-v1"), None, "en").unwrap(), "parler-tts-mini-v1");
         assert!(talk_engine(&all, Some("nope"), None, "en").is_err());
         assert!(talk_engine(&[], None, None, "en").is_err());

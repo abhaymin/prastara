@@ -26,6 +26,8 @@
 //!   -> {"op":"speak","model":"parler-tts-mini-v1","text":..,"voice"?,"seed"?,"device"?}
 //!      a chatterbox-* model (the onnx feature) also takes "voice_audio" (base64 clip of the voice), "language",
 //!      "exaggeration", "temperature", "threads"; a named voice is a clip Parler made once (audio/voices/<name>.wav)
+//!      maya2 (Maya 2 Native) clones from "voice_audio" + "voice_text" + "voice_language" (the clip's language), or speaks
+//!      in one of its named voices ("voice": "Ahana", or a preset name), in "language" (hi, bn, ta, te, ml, ... en)
 //!                                                         <- {"event":"part","done":1,"total":3} ...
 //!                                                         <- {"event":"speech","format":"wav","sample_rate":..,"seconds":..,"data":"<base64>"}
 //!   -> {"op":"unload_audio"}                              <- {"event":"unloaded"}  (Whisper and Parler only)
@@ -63,6 +65,10 @@ mod demucs;
 mod omnivoice;
 #[path = "../kokoro.rs"]
 mod kokoro;
+#[path = "../maya2.rs"]
+mod maya2;
+#[path = "../ecapa.rs"]
+mod ecapa;
 #[path = "../kokoro_g2p.rs"]
 mod kokoro_g2p;
 #[path = "../acestep/mod.rs"]
@@ -93,6 +99,9 @@ struct State {
     omnivoice: Option<omnivoice::OmniVoice>,
     kokoro: Option<(kokoro::Kokoro, Option<kokoro_g2p::English>)>,
     demucs: Option<demucs::Demucs>,
+    maya2: Option<maya2::Maya2>,
+    /// the last voice Maya 2 cloned, by a hash of its clip, transcript and language (an audiobook's chapters reuse it)
+    maya2_voice: Option<(u64, maya2::Voice)>,
 }
 
 impl State {
@@ -102,6 +111,8 @@ impl State {
         self.parler = None;
         self.omnivoice = None;
         self.kokoro = None;
+        self.maya2 = None;
+        self.maya2_voice = None;
         self.demucs = None;
         #[cfg(feature = "onnx")]
         {
@@ -302,6 +313,9 @@ fn speak(st: &mut State, cmd: &Value) -> Result<Value> {
     if e.family == "kokoro" {
         return speak_kokoro(st, e, cmd);
     }
+    if e.family == "maya2" {
+        return speak_maya2(st, e, cmd);
+    }
     if st.parler.as_ref().is_none_or(|p| p.name != name) {
         st.parler = None;
         st.parler = Some(audio::Parler::load(e, cmd)?);
@@ -372,6 +386,77 @@ fn speak_omnivoice(st: &mut State, e: &'static audio::Entry, cmd: &Value) -> Res
     Ok(json!({"event": "speech", "format": "wav", "sample_rate": rate, "seconds": (secs * 100.0).round() / 100.0,
               "ms": ms, "model": e.name, "instruct": instruct, "rtf": ((ms as f64 / 1000.0 / secs.max(0.01)) * 100.0).round() / 100.0,
               "data": base64::engine::general_purpose::STANDARD.encode(audio::wav(&pcm, rate))}))
+}
+
+/// Maya 2 Native (Vani's Indic cloner, Apache-2.0): a clip to clone ("voice_audio" with "voice_text", what it says, and
+/// "voice_language", its language), one of its twenty named voices or a preset mapped to one ("voice"), else its plain
+/// voice. CPU, on "threads" threads; "seed" fixes the sampling.
+fn speak_maya2(st: &mut State, e: &'static audio::Entry, cmd: &Value) -> Result<Value> {
+    let text = cmd["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| anyhow!("no text to speak"))?.to_string();
+    let language = cmd["language"].as_str().unwrap_or("hi").to_string();
+    if !maya2::LANGUAGES.contains(&language.as_str()) {
+        bail!("Maya 2 does not speak {} (it speaks {})", audio::language_name(&language), maya2::LANGUAGES.join(", "));
+    }
+    if st.maya2.is_none() {
+        let dir = maya2::find_dir(mold_home().as_deref())
+            .ok_or_else(|| anyhow!("Maya 2 Native is not installed (models/maya2-native with mimi and ecapa beside it, or AM2STRATA_MAYA2_DIR)"))?;
+        let mimi = maya2::sibling(&dir, "mimi").ok_or_else(|| anyhow!("Maya 2 needs Mimi (models/mimi beside it)"))?;
+        st.maya2 = Some(maya2::Maya2::load(&dir, &mimi, maya2::sibling(&dir, "ecapa").as_deref())?);
+    }
+    let threads = cmd["threads"].as_u64().map(|n| n.clamp(1, 64) as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(4));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+    let t0 = std::time::Instant::now();
+    let voice = match cmd["voice_audio"].as_str().filter(|b| !b.is_empty()) {
+        Some(b64) => {
+            let said = cmd["voice_text"].as_str().unwrap_or("").trim().to_string();
+            if said.is_empty() {
+                bail!("Maya 2 clones from a clip and what it says: send \"voice_text\" (Vani fills it with Whisper)");
+            }
+            let clip_lang = cmd["voice_language"].as_str().filter(|l| maya2::LANGUAGES.contains(l)).unwrap_or(&language).to_string();
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (b64, &said, &clip_lang).hash(&mut h);
+                h.finish()
+            };
+            match &st.maya2_voice {
+                Some((k, v)) if *k == key => v.clone(),
+                _ => {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).context("voice_audio: base64")?;
+                    let (pcm, r, _) = audio::decode(bytes)?;
+                    let m = st.maya2.as_mut().unwrap();
+                    let v = pool.install(|| m.clone_voice(&pcm, r, &said, &clip_lang))?;
+                    st.maya2_voice = Some((key, v.clone()));
+                    v
+                }
+            }
+        }
+        None => match cmd["voice"].as_str().and_then(audio::maya2_voice) {
+            Some(n) => maya2::Voice::named(n),
+            None => maya2::Voice::plain(),
+        },
+    };
+    let mut s = maya2::Settings::default();
+    if let Some(sd) = cmd["seed"].as_u64().filter(|s| *s > 0) {
+        s.seed = sd;
+    }
+    let m = st.maya2.as_mut().unwrap();
+    let mut last = 0usize;
+    let sp = pool.install(|| m.speak(&text, &language, &voice, &s, &mut |done, total| {
+        // about a hundred progress lines however long the text
+        if done == total || done >= last + total / 100 {
+            last = done;
+            emit(json!({"event": "part", "done": done, "total": total}));
+        }
+    }))?;
+    let rate = maya2::RATE;
+    let secs = sp.pcm.len() as f64 / rate as f64;
+    let ms = t0.elapsed().as_millis() as u64;
+    Ok(json!({"event": "speech", "format": "wav", "sample_rate": rate, "seconds": (secs * 100.0).round() / 100.0, "ms": ms,
+              "model": e.name, "voice": voice.name, "cloned": voice.clip.is_some(), "stops": sp.stops,
+              "rtf": ((ms as f64 / 1000.0 / secs.max(0.01)) * 100.0).round() / 100.0,
+              "data": base64::engine::general_purpose::STANDARD.encode(audio::wav(&sp.pcm, rate))}))
 }
 
 /// Kokoro (Vani's live talk): English or Hindi text in a Kokoro voice (or a named voice mapped to one), sentence by
@@ -1311,7 +1396,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     let mut st = State { config: mold_core::Config::load_or_default(), engine: None, model: None, placement: None, whisper: None, parler: None,
                          #[cfg(feature = "onnx")]
-                         chatterbox: None, song: None, omnivoice: None, kokoro: None, demucs: None };
+                         chatterbox: None, song: None, omnivoice: None, kokoro: None, demucs: None, maya2: None, maya2_voice: None };
     // the video formats this build can encode (mold: mp4 with its mp4 feature, webp with its webp feature)
     // "cuda" is the server's flag for "this engine has a GPU" (the Mac's Metal counts); "gpu" names which
     emit(json!({"event": "ready", "cuda": audio::gpu_kind().is_some(), "gpu": audio::gpu_kind(), "version": env!("CARGO_PKG_VERSION"),

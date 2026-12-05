@@ -7,6 +7,12 @@
 
 #[path = "../demucs.rs"]
 mod demucs;
+#[path = "../maya2.rs"]
+#[allow(dead_code)]
+mod maya2;
+#[path = "../ecapa.rs"]
+#[allow(dead_code)]
+mod ecapa;
 #[path = "../audio.rs"]
 #[allow(dead_code)]
 mod audio;

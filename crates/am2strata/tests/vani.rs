@@ -140,6 +140,54 @@ fn vani_engines_voices_licences_and_jobs() {
     assert_eq!(s.delete("/api/vani/voices/v-..%2F..%2Fx").0, 404);
 }
 
+#[test]
+fn vani_maya2_clones_indic_voices_for_monetised_jobs() {
+    let s = Server::start(&[Model::default()], &[], json!({}));
+
+    // Maya 2 Native: Apache-2.0, so commercial; it clones
+    let (_, v) = s.get("/api/vani", true);
+    let m = v["engines"].as_array().unwrap().iter().find(|e| e["name"] == "maya2").cloned().expect("maya2 in the engines");
+    assert_eq!((m["licence"]["commercial"].as_bool(), m["clones"].as_bool()), (Some(true), Some(true)), "{m}");
+
+    // a Hindi clone with the speaker's commercial consent, for monetised work: Maya 2 is the default cloner
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "clone", "name": "Meera", "audio": wav(), "consent": true, "language": "hi",
+                                                  "transcript": "नमस्ते, यह मेरी आवाज़ है।", "rights": "commercial", "monetised": true}));
+    assert_eq!(c, 200, "{j}");
+    assert_eq!(j["model"], "maya2");
+    let done = wait(&s, j["id"].as_str().unwrap());
+    assert_eq!(done["state"], "done", "{done}");
+    let id = done["meta"]["voice"]["id"].as_str().unwrap().to_string();
+
+    // monetised speech in the clone, in Hindi and (cross-lingual) in English: the clip, its transcript and its language go along
+    for (text, lang) in [("आज मौसम अच्छा है।", "hi"), ("The weather is lovely today.", "en")] {
+        let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "speak", "text": text, "voice": id, "language": lang, "monetised": true}));
+        assert_eq!(c, 200, "{j}");
+        assert_eq!(j["model"], "maya2");
+        assert_eq!(j["licence"]["commercial"], true);
+        assert_eq!(wait(&s, j["id"].as_str().unwrap())["state"], "done");
+    }
+    let speaks: Vec<Value> = media_cmds(&s).iter().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|c| c["op"] == "speak" && c["model"] == "maya2").collect();
+    assert!(speaks.iter().any(|c| c["language"] == "hi" && c["voice_language"] == "hi" && c["voice_text"] == "नमस्ते, यह मेरी आवाज़ है।"
+                              && c["voice_audio"].as_str().is_some_and(|a| a.len() > 100)), "{speaks:?}");
+    assert!(speaks.iter().any(|c| c["language"] == "en" && c["voice_language"] == "hi"), "{speaks:?}");
+
+    // its named voices through the OpenAI-style endpoint
+    let (c, _) = s.post("/v1/audio/speech", &json!({"input": "नमस्ते", "model": "maya2", "voice": "Ahana", "language": "hi"}));
+    assert_eq!(c, 200);
+    assert!(media_cmds(&s).iter().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|c| c["op"] == "speak" && c["model"] == "maya2" && c["voice"] == "Ahana"));
+
+    // and from the CLI, monetised
+    let dir = std::env::temp_dir().join(format!("vani-maya2-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("m.wav");
+    let (ok, out, err) = cli(&s, &["speak", "--engine", "maya2", "--language", "ta", "--monetised", "--out", a.to_str().unwrap(), "--", "வணக்கம்"]);
+    assert!(ok, "{out} {err}");
+    assert_eq!(&std::fs::read(&a).unwrap()[0..4], b"RIFF");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn media_cmds(s: &Server) -> Vec<String> {
     std::fs::read_to_string(s.dir.join("media-record.txt")).unwrap_or_default().lines().map(str::to_owned).collect()
 }

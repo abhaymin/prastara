@@ -81,6 +81,11 @@ pub const CATALOG: &[Entry] = &[
     Entry { name: "kokoro", display: "Kokoro 82M", repo: "hexgrad/Kokoro-82M", task: "tts",
             about: "fast text to speech on the CPU, English and Hindi, in its own voices (no cloning): the live-talk voice",
             licence: "Apache-2.0", size_gb: 0.33, family: "kokoro", files: KOKORO, extra: &[], languages: KOKORO_LANGUAGES },
+    // Maya 2 Native (Vani's Indic cloner): weights and code Apache-2.0, so commercial; Mimi codec CC-BY-4.0 and ECAPA
+    // Apache-2.0 beside it (attribution in NOTICE). Its files are folders of their own (maya2::find_dir), not the HF cache
+    Entry { name: "maya2", display: "Maya 2 Native", repo: "maya-research/maya2-native", task: "tts",
+            about: "text to speech in Hindi, Bengali, Tamil, Telugu, Malayalam and the other Indic languages and English, in the voice of a short clip or one of its 20 named voices; Apache-2.0: commercial",
+            licence: "Apache-2.0", size_gb: 5.47, family: "maya2", files: MAYA2, extra: &[], languages: crate::maya2::LANGUAGES },
     // Demucs v4 htdemucs (Vani's vocal isolation): MIT; music source separation, the voice taken out before a dub
     Entry { name: "demucs", display: "Demucs v4 (htdemucs)", repo: "facebookresearch/demucs", task: "separate",
             about: "separates a recording into vocals, drums, bass and other music: the voice taken out before dubbing",
@@ -88,6 +93,25 @@ pub const CATALOG: &[Entry] = &[
 ];
 
 const DEMUCS: &[&str] = &["htdemucs.th"];
+
+/// Maya 2's own files, then Mimi's and ECAPA's from their sibling folders (local() resolves the `../` paths).
+const MAYA2: &[&str] = &["model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+    "backbone/tokenizer.json", "voices/voices.json", "../mimi/model.safetensors", "../ecapa/embedding_model.ckpt"];
+
+/// Maya 2's voice for a named preset voice (the presets' genders onto its trained voices); its own voice names (Ahana,
+/// Siddhant, ...) are taken as they are.
+pub const MAYA2_PRESETS: &[(&str, &str)] = &[("laura", "Vaidehi"), ("lea", "Charvi"), ("female", "Vaidehi"), ("jon", "Anirban"),
+    ("gary", "Vasant"), ("male", "Anirban"), ("gautham", "Siddhant")];
+
+/// Maya 2's twenty trained voices (voices/voices.json), selected by name.
+pub const MAYA2_VOICES: &[&str] = &["Ahana", "Vaidehi", "Malini", "Charvi", "Jahnavi", "Anirban", "Nakul", "Vasant", "Siddhant", "Satvik",
+    "Abhay", "Nivedita", "Ishwari", "Ritvik", "Vrinda", "Sreekar", "Kayal", "Shaunak", "Akshat", "Tanushree"];
+
+/// The Maya 2 voice a request's `voice` names, if any.
+pub fn maya2_voice(voice: &str) -> Option<&'static str> {
+    let v = voice.trim().to_lowercase();
+    MAYA2_PRESETS.iter().find(|p| p.0 == v).map(|p| p.1).or_else(|| MAYA2_VOICES.iter().find(|n| n.to_lowercase() == v).copied())
+}
 
 const KOKORO: &[&str] = &["kokoro-v1_0.pth", "config.json", "misaki/us_gold.json", "misaki/us_silver.json", "voices/af_heart.pt"];
 const KOKORO_LANGUAGES: &[&str] = &["en", "hi"];
@@ -212,6 +236,18 @@ fn local(e: &Entry) -> Option<Vec<PathBuf>> {
         let dir = crate::omnivoice::find_dir(home.as_deref())?;
         return Some(e.files.iter().map(|f| dir.join(f)).collect());
     }
+    if e.family == "maya2" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::maya2::find_dir(home.as_deref())?;
+        let files: Vec<PathBuf> = e.files.iter().map(|f| match f.strip_prefix("../") {
+            Some(rest) => {
+                let (folder, file) = rest.split_once('/').unwrap_or((rest, ""));
+                crate::maya2::sibling(&dir, folder).unwrap_or_else(|| dir.join("..").join(folder)).join(file)
+            }
+            None => dir.join(f),
+        }).collect();
+        return files.iter().all(|p| p.is_file()).then_some(files);
+    }
     let cache = hf_hub::Cache::new(cache_dir());
     let repo = cache.model(e.repo.to_string());
     let mut files: Vec<PathBuf> = e.files.iter().map(|f| repo.get(f)).collect::<Option<_>>()?;
@@ -228,6 +264,11 @@ pub fn voices_dir() -> PathBuf {
 
 /// The model's whole Hugging Face cache folder (blobs, snapshots, refs): what removing it deletes.
 pub fn folder(e: &Entry) -> PathBuf {
+    if e.family == "maya2" {
+        if let Some(d) = crate::maya2::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
     if e.family == "omnivoice" {
         if let Some(d) = crate::omnivoice::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
             return d;
@@ -333,6 +374,10 @@ impl<'a> Fetcher<'a> {
 /// Downloads a model's files (resumable by hf-hub), telling `on` the bytes as they arrive (stdout is the protocol, so
 /// no progress bar).
 pub fn pull(e: &Entry, on: OnBytes) -> Result<()> {
+    if e.family == "maya2" {
+        bail!("Maya 2 Native is installed from pinned commits, not pulled: its folder models/maya2-native (maya-research/maya2-native) \
+               with models/mimi (kyutai/mimi) and models/ecapa (speechbrain/spkrec-ecapa-voxceleb) beside it, each with SOURCE.md and SHA256SUMS");
+    }
     let api = hf_hub::api::sync::ApiBuilder::new().with_cache_dir(cache_dir()).with_progress(false).build()?;
     let cache = hf_hub::Cache::new(cache_dir());
     let repo = api.model(e.repo.to_string());
@@ -352,6 +397,7 @@ pub fn list() -> Vec<Value> {
         "name": e.name, "display_name": e.display, "kind": "audio", "task": e.task, "family": e.family,
         "description": e.about, "licence": e.licence, "size_gb": e.size_gb, "downloaded": downloaded(e),
         "voices": if e.family == "kokoro" { json!(KOKORO_VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) }
+                  else if e.family == "maya2" { json!(VOICES.iter().map(|v| v.0).chain(MAYA2_VOICES.iter().copied()).collect::<Vec<_>>()) }
                   else if e.task == "tts" { json!(VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) } else { Value::Null },
         "languages": if e.name == "chatterbox-multilingual" { json!(CHATTERBOX_LANGUAGES.iter().map(|l| json!({"code": l.0, "name": l.1})).collect::<Vec<_>>()) }
                      else if !e.languages.is_empty() { json!(e.languages.iter().map(|c| json!({"code": c, "name": language_name(c)})).collect::<Vec<_>>()) }
