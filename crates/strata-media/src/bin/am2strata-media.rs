@@ -59,6 +59,10 @@ mod higgs_codec;
 mod diarize;
 #[path = "../omnivoice.rs"]
 mod omnivoice;
+#[path = "../kokoro.rs"]
+mod kokoro;
+#[path = "../kokoro_g2p.rs"]
+mod kokoro_g2p;
 #[path = "../acestep/mod.rs"]
 mod acestep;
 #[path = "../chain_hold.rs"]
@@ -85,6 +89,7 @@ struct State {
     chatterbox: Option<chatterbox::Chatterbox>,
     song: Option<acestep::pipeline::AceStep>,
     omnivoice: Option<omnivoice::OmniVoice>,
+    kokoro: Option<(kokoro::Kokoro, Option<kokoro_g2p::English>)>,
 }
 
 impl State {
@@ -93,6 +98,7 @@ impl State {
         self.whisper = None;
         self.parler = None;
         self.omnivoice = None;
+        self.kokoro = None;
         #[cfg(feature = "onnx")]
         {
             self.chatterbox = None;
@@ -266,6 +272,9 @@ fn speak(st: &mut State, cmd: &Value) -> Result<Value> {
     if e.family == "omnivoice" {
         return speak_omnivoice(st, e, cmd);
     }
+    if e.family == "kokoro" {
+        return speak_kokoro(st, e, cmd);
+    }
     if st.parler.as_ref().is_none_or(|p| p.name != name) {
         st.parler = None;
         st.parler = Some(audio::Parler::load(e, cmd)?);
@@ -335,6 +344,56 @@ fn speak_omnivoice(st: &mut State, e: &'static audio::Entry, cmd: &Value) -> Res
     let ms = t0.elapsed().as_millis() as u64;
     Ok(json!({"event": "speech", "format": "wav", "sample_rate": rate, "seconds": (secs * 100.0).round() / 100.0,
               "ms": ms, "model": e.name, "instruct": instruct, "rtf": ((ms as f64 / 1000.0 / secs.max(0.01)) * 100.0).round() / 100.0,
+              "data": base64::engine::general_purpose::STANDARD.encode(audio::wav(&pcm, rate))}))
+}
+
+/// Kokoro (Vani's live talk): English or Hindi text in a Kokoro voice (or a named voice mapped to one), sentence by
+/// sentence, with a short pause between. CPU unless "device" is "cuda".
+fn speak_kokoro(st: &mut State, e: &'static audio::Entry, cmd: &Value) -> Result<Value> {
+    let text = cmd["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| anyhow!("no text to speak"))?.to_string();
+    let dir = kokoro::find_dir(mold_home().as_deref()).ok_or_else(|| anyhow!("Kokoro is not downloaded (its folder: models/kokoro beside the media folder, or AM2STRATA_KOKORO_DIR)"))?;
+    if st.kokoro.is_none() {
+        let dev = if cmd["device"] == "cuda" { candle_core::Device::cuda_if_available(0)? } else { candle_core::Device::Cpu };
+        st.kokoro = Some((kokoro::Kokoro::load(&dir, &dev)?, None));
+    }
+    let language = cmd["language"].as_str().unwrap_or("en");
+    let hindi = language == "hi" || text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+    let (k, eng) = st.kokoro.as_mut().unwrap();
+    if !hindi && eng.is_none() {
+        *eng = Some(kokoro_g2p::English::load(&dir)?);
+    }
+    let voice = audio::kokoro_voice(cmd["voice"].as_str().unwrap_or("laura"), if hindi { "hi" } else { "en" });
+    let speed = cmd["speed"].as_f64().unwrap_or(1.0).clamp(0.5, 2.0) as f32;
+    let seed = cmd["seed"].as_u64().unwrap_or(0);
+    let t0 = std::time::Instant::now();
+    let pieces = omnivoice::chunk_text(&text, 1);
+    let mut pcm: Vec<f32> = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        let ph = if hindi { kokoro_g2p::hindi(p) } else { eng.as_ref().unwrap().phonemes(p) };
+        // a phoneme string over Kokoro's 510 tokens is cut at a space
+        let mut rest = ph.as_str();
+        while !rest.trim().is_empty() {
+            let cut = if rest.chars().count() <= 400 { rest.len() } else {
+                let idx = rest.char_indices().nth(400).map(|x| x.0).unwrap_or(rest.len());
+                rest[..idx].rfind(' ').filter(|c| *c > 0).unwrap_or(idx)
+            };
+            let (a, b) = rest.split_at(cut);
+            if !a.trim().is_empty() {
+                let (y, _) = k.speak_phonemes(a.trim(), &voice, speed, kokoro::Noise::Seed(seed.wrapping_add(i as u64)))?;
+                if !pcm.is_empty() {
+                    pcm.extend(std::iter::repeat(0f32).take(kokoro::RATE as usize / 10));
+                }
+                pcm.extend(y);
+            }
+            rest = b;
+        }
+        emit(json!({"event": "part", "done": i + 1, "total": pieces.len()}));
+    }
+    let rate = kokoro::RATE;
+    let secs = pcm.len() as f64 / rate as f64;
+    let ms = t0.elapsed().as_millis() as u64;
+    Ok(json!({"event": "speech", "format": "wav", "sample_rate": rate, "seconds": (secs * 100.0).round() / 100.0, "ms": ms,
+              "model": e.name, "voice": voice, "rtf": ((ms as f64 / 1000.0 / secs.max(0.01)) * 100.0).round() / 100.0,
               "data": base64::engine::general_purpose::STANDARD.encode(audio::wav(&pcm, rate))}))
 }
 
@@ -1225,7 +1284,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     let mut st = State { config: mold_core::Config::load_or_default(), engine: None, model: None, placement: None, whisper: None, parler: None,
                          #[cfg(feature = "onnx")]
-                         chatterbox: None, song: None, omnivoice: None };
+                         chatterbox: None, song: None, omnivoice: None, kokoro: None };
     // the video formats this build can encode (mold: mp4 with its mp4 feature, webp with its webp feature)
     // "cuda" is the server's flag for "this engine has a GPU" (the Mac's Metal counts); "gpu" names which
     emit(json!({"event": "ready", "cuda": audio::gpu_kind().is_some(), "gpu": audio::gpu_kind(), "version": env!("CARGO_PKG_VERSION"),

@@ -13,6 +13,9 @@
 mod higgs_codec;
 #[path = "../omnivoice.rs"]
 mod omnivoice;
+#[path = "../kokoro.rs"]
+#[allow(dead_code)]
+mod kokoro;
 #[path = "../audio.rs"]
 #[allow(dead_code)]
 mod audio;

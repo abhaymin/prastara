@@ -40,6 +40,10 @@ It also carries, ported to Rust (crates/strata-media/src/acestep, parler_hf.rs):
   Rust from k2-fsa/OmniVoice (https://github.com/k2-fsa/OmniVoice, Apache-2.0, Copyright 2026 Xiaomi Corp., commit
   4d5ed0f). Its weights are CC-BY-NC-4.0 (non-commercial) and are not shipped; Prastara marks the model non-commercial
   and private.
+- Kokoro-82M (crates/strata-media/src/kokoro.rs): ported to Rust from hexgrad/kokoro (https://github.com/hexgrad/kokoro,
+  Apache-2.0, commit dfb907a; StyleTTS 2 and iSTFTNet modules); its weights (hexgrad/Kokoro-82M) are Apache-2.0 and are
+  downloaded on request. The English G2P (kokoro_g2p.rs) follows misaki's lexicon rules and reads misaki's lexicons
+  (https://github.com/hexgrad/misaki, Apache-2.0).
 - The Higgs Audio v2 audio tokenizer (crates/strata-media/src/higgs_codec.rs): written from the structure of
   transformers' HiggsAudioV2TokenizerModel, DAC and HuBERT modules (Apache-2.0, The HuggingFace Team). Its weights
   (bosonai/higgs-audio-v2-tokenizer, Boson AI) are under the Boson Higgs Audio 2 Community License, are not shipped and

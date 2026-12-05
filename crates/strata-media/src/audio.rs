@@ -77,12 +77,33 @@ pub const CATALOG: &[Entry] = &[
     Entry { name: "omnivoice", display: "OmniVoice (non-commercial)", repo: "k2-fsa/OmniVoice", task: "tts",
             about: "text to speech in 600+ languages (Hindi, Malayalam, Tamil and the other Indic ones) in the voice of a short clip, or a voice designed from tags; CC-BY-NC weights: private, not for monetised use",
             licence: "CC-BY-NC-4.0", size_gb: 3.27, family: "omnivoice", files: OMNIVOICE, extra: &[], languages: OMNIVOICE_LANGUAGES },
+    // Kokoro-82M (Vani's live-talk voice): Apache-2.0, fast on the CPU; English (misaki's lexicons) and Hindi (by rule)
+    Entry { name: "kokoro", display: "Kokoro 82M", repo: "hexgrad/Kokoro-82M", task: "tts",
+            about: "fast text to speech on the CPU, English and Hindi, in its own voices (no cloning): the live-talk voice",
+            licence: "Apache-2.0", size_gb: 0.33, family: "kokoro", files: KOKORO, extra: &[], languages: KOKORO_LANGUAGES },
 ];
+
+const KOKORO: &[&str] = &["kokoro-v1_0.pth", "config.json", "misaki/us_gold.json", "misaki/us_silver.json", "voices/af_heart.pt"];
+const KOKORO_LANGUAGES: &[&str] = &["en", "hi"];
 
 const OMNIVOICE: &[&str] = &["model.safetensors", "tokenizer.json", "config.json", "audio_tokenizer/model.safetensors", "audio_tokenizer/config.json"];
 /// The languages Vani offers OmniVoice for (it reads 600+; these are the ones named in the app)
 const OMNIVOICE_LANGUAGES: &[&str] = &["en", "hi", "ml", "ta", "te", "bn", "mr", "gu", "kn", "pa", "or", "as", "ne", "ur", "sa",
     "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ar", "tr", "ja", "ko", "zh", "sw"];
+
+/// Kokoro's voice for a named voice: (name, English voice, Hindi voice). Its own pack names are taken as they are.
+pub const KOKORO_VOICES: &[(&str, &str, &str)] = &[("laura", "af_heart", "hf_alpha"), ("lea", "af_bella", "hf_beta"),
+    ("female", "af_heart", "hf_alpha"), ("jon", "am_michael", "hm_omega"), ("gary", "bm_george", "hm_psi"),
+    ("male", "am_michael", "hm_omega"), ("gautham", "hm_omega", "hm_omega")];
+
+pub fn kokoro_voice(voice: &str, language: &str) -> String {
+    let v = voice.to_lowercase();
+    match KOKORO_VOICES.iter().find(|k| k.0 == v) {
+        Some(k) => (if language == "hi" { k.2 } else { k.1 }).to_string(),
+        None if v.len() > 3 && v.as_bytes()[2] == b'_' => v,
+        None => (if language == "hi" { "hf_alpha" } else { "af_heart" }).to_string(),
+    }
+}
 
 /// A language's English name ("Hindi" for "hi"); the code when it is not known here.
 pub fn language_name(code: &str) -> String {
@@ -170,6 +191,11 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn local(e: &Entry) -> Option<Vec<PathBuf>> {
+    if e.family == "kokoro" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::kokoro::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
     if e.family == "omnivoice" {
         let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
         let dir = crate::omnivoice::find_dir(home.as_deref())?;
@@ -193,6 +219,11 @@ pub fn voices_dir() -> PathBuf {
 pub fn folder(e: &Entry) -> PathBuf {
     if e.family == "omnivoice" {
         if let Some(d) = crate::omnivoice::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
+    if e.family == "kokoro" {
+        if let Some(d) = crate::kokoro::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
             return d;
         }
     }
@@ -309,7 +340,8 @@ pub fn list() -> Vec<Value> {
     CATALOG.iter().map(|e| json!({
         "name": e.name, "display_name": e.display, "kind": "audio", "task": e.task, "family": e.family,
         "description": e.about, "licence": e.licence, "size_gb": e.size_gb, "downloaded": downloaded(e),
-        "voices": if e.task == "tts" { json!(VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) } else { Value::Null },
+        "voices": if e.family == "kokoro" { json!(KOKORO_VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) }
+                  else if e.task == "tts" { json!(VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) } else { Value::Null },
         "languages": if e.name == "chatterbox-multilingual" { json!(CHATTERBOX_LANGUAGES.iter().map(|l| json!({"code": l.0, "name": l.1})).collect::<Vec<_>>()) }
                      else if !e.languages.is_empty() { json!(e.languages.iter().map(|c| json!({"code": c, "name": language_name(c)})).collect::<Vec<_>>()) }
                      else { Value::Null },
