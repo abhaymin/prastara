@@ -15,6 +15,8 @@ strata-gguf.workspace = true
 strata-hub.workspace = true
 strata-pack.workspace = true
 strata-safety.workspace = true
+# the skills and their helpers, and the rules of the polite fetch path (strata-skills: MIT, impeccable data Apache-2.0)
+strata-skills.workspace = true
 # the Kosha (.kosha) model pack (AGPL-3.0, its own licence): `am2strata-run pack`. Build with --no-default-features to leave it out.
 am2pack = { path = "../am2pack", optional = true }
 anyhow.workspace = true

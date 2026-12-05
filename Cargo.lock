@@ -116,6 +116,7 @@ dependencies = [
  "strata-pack",
  "strata-protocol",
  "strata-safety",
+ "strata-skills",
  "strata-template",
  "strata-tokenizer",
  "tokio",

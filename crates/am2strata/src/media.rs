@@ -59,6 +59,11 @@ pub fn non_public(ip: std::net::IpAddr) -> bool {
 /// GET of a public URL: each hop's address checked and pinned (no DNS rebinding between the check and the
 /// connection), up to 5 redirects, each checked again.
 pub async fn fetch_public(src: &str, allow_private: bool) -> Result<reqwest::Response> {
+    fetch_public_as(src, allow_private, "strata").await
+}
+
+/// fetch_public with a given User-Agent (the polite fetch path names the product honestly: web_tools.rs).
+pub async fn fetch_public_as(src: &str, allow_private: bool, user_agent: &str) -> Result<reqwest::Response> {
     let mut url = reqwest::Url::parse(src).map_err(|e| anyhow!("the URL could not be read: {e}"))?;
     for _ in 0..6 {
         let host = url.host_str().ok_or_else(|| anyhow!("the URL has no host"))?.to_string();
@@ -70,7 +75,7 @@ pub async fn fetch_public(src: &str, allow_private: bool) -> Result<reqwest::Res
             bail!("the URL points into a private network or this PC ({host}); such URLs are not fetched (\"allow_private_urls\" in the run config)");
         }
         let resp = reqwest::Client::builder()
-            .user_agent("strata")
+            .user_agent(user_agent)
             .timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .resolve(&host, addr)
