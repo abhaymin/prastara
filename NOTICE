@@ -47,6 +47,10 @@ It also carries, ported to Rust (crates/strata-media/src/acestep, parler_hf.rs):
 - Demucs v4 "htdemucs" (crates/strata-media/src/demucs.rs): ported to Rust from facebookresearch/demucs
   (https://github.com/facebookresearch/demucs, MIT, Copyright (c) Meta Platforms, Inc. and affiliates, commit e976d93);
   its weights (MIT) are downloaded on request. Vani uses it for vocal isolation before dubbing.
+- Maya 2 Native (maya-research/maya2-native, Apache-2.0, https://github.com/MayaResearch/maya2-native) and its
+  components, downloaded on request for Vani: Qwen3-1.7B-Base (Apache-2.0), SpeechBrain ECAPA-TDNN
+  (speechbrain/spkrec-ecapa-voxceleb, Apache-2.0) and Mimi by Kyutai (https://huggingface.co/kyutai/mimi), licensed
+  CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/): attribution "Mimi codec by Kyutai, CC-BY-4.0".
 - The Higgs Audio v2 audio tokenizer (crates/strata-media/src/higgs_codec.rs): written from the structure of
   transformers' HiggsAudioV2TokenizerModel, DAC and HuBERT modules (Apache-2.0, The HuggingFace Team). Its weights
   (bosonai/higgs-audio-v2-tokenizer, Boson AI) are under the Boson Higgs Audio 2 Community License, are not shipped and

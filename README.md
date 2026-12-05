@@ -399,6 +399,9 @@ adapters and writes training data in the `messages` format Unsloth reads.
 Vani, the voice studio tab, was inspired by the feature list of [VoiceStudio](https://github.com/debpalash/VoiceStudio)
 (AGPL-3.0); Vani is written from scratch in Rust and uses none of its code, text or assets.
 
+Vani's Indic voice engine Maya 2 Native (Apache-2.0) speaks through the Mimi codec by
+[Kyutai](https://huggingface.co/kyutai/mimi), licensed CC-BY-4.0.
+
 The other third-party work that Prastara bundles, links or ports (Mermaid, the Outfit font, mold, the ggml
 quantizers, ACE-Step, Chatterbox, Parler-TTS and more) is listed with its licences in [NOTICE](NOTICE).
 
