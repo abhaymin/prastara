@@ -105,7 +105,7 @@ impl WebTools {
                     "url": {"type": "string", "description": "the page's address"},
                     "format": {"type": "string", "enum": ["text", "markdown", "html", "links"], "description": "text (default), markdown, html or links"},
                     "selector": {"type": "string", "description": "optional CSS selector, e.g. \"article h2\" or \".price\": only the matching elements"},
-                    "adaptive": {"type": "boolean", "description": "with a selector: remember what it matched, and find those elements again if the site changes"},
+                    "adaptive": {"type": "boolean", "description": "with a selector: keep a fingerprint of what it matched, and find those elements again if the site changes"},
                     "max_chars": {"type": "integer", "description": "500 to 60,000 (default 20,000)"}}, "required": ["url"]}}),
             json!({"name": "image_search", "description": "Find images on the web for some words: each with its image address, its page and \
                  where it is from (and its licence when known).",

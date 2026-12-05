@@ -267,13 +267,14 @@ mod tests {
 
     #[test]
     fn secrets_resolve_from_env_and_never_echo() {
-        std::env::set_var("AM2_SKILLS_TEST_KEY", "  abc123 ");
-        assert_eq!(resolve_secret("env:AM2_SKILLS_TEST_KEY").unwrap(), "abc123");
+        // an environment variable every test process has (tests never change the environment)
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(resolve_secret("env:HOME").unwrap(), home.trim());
         let e = resolve_secret("env:AM2_SKILLS_NO_SUCH").unwrap_err();
         assert!(e.contains("AM2_SKILLS_NO_SUCH"));
-        let s = SkillServer::from_config(&[("skills".to_string(), json!({"youtube_key": "env:AM2_SKILLS_TEST_KEY"}))].into_iter().collect(), std::env::temp_dir());
+        let s = SkillServer::from_config(&[("skills".to_string(), json!({"youtube_key": "env:HOME"}))].into_iter().collect(), std::env::temp_dir());
         let st = s.keys_status().to_string();
-        assert!(st.contains("\"readable\":true") && !st.contains("abc123"), "{st}");
+        assert!(st.contains("\"readable\":true") && !st.contains(&home), "{st}");
     }
 
     #[test]
