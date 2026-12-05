@@ -230,6 +230,7 @@ const ROUTES: &[Row] = &[
         .foreign(Foreign::Status(403, "another site's page must not clone voices or queue speech with the owner's key")),
     row("POST", "/api/vani/batch", Client).json(r#"{}"#).ok(400).note("no items: nothing is queued")
         .foreign(Foreign::Status(403, "another site's page must not queue speech with the owner's key")),
+    row("POST", "/api/vani/talk/turn", Owner).json(r#"{}"#).ok(400).note("no audio and no text: nothing is said"),
     row("GET", "/api/vani/watch", Owner),
     row("POST", "/api/vani/watch", Owner).json(r#"{"folder": "/etc"}"#).ok(400).note("outside the Workshop's folders"),
     row("DELETE", "/api/vani/watch/{id}", Owner).at("/api/vani/watch/w0").ok(404),

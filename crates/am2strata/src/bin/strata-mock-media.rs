@@ -172,6 +172,10 @@ fn main() {
                     "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &w)}));
             }
             "speak" => {
+                // slow speech, for Talk's barge-in test
+                if let Some(ms) = std::env::var("MOCK_SPEAK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 emit(serde_json::json!({"event": "part", "done": 1, "total": 1}));
                 // a valid 1-sample WAV
                 emit(serde_json::json!({"event": "speech", "format": "wav", "sample_rate": 44100, "seconds": 0.5,

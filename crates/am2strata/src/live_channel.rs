@@ -360,6 +360,8 @@ struct Conn {
     next: u64,
     cancelled: std::collections::VecDeque<u64>,
     out: mpsc::Sender<(u64, String)>,
+    /// a Vani Talk session on this connection (vani_talk.rs): its inbox
+    talk: Option<mpsc::Sender<crate::vani_talk::In>>,
 }
 
 impl Drop for Conn {
@@ -393,7 +395,7 @@ async fn session(s: AppState, ctx: Ctx, sock: WebSocket) {
     };
     let (out, mut out_rx) = mpsc::channel::<(u64, String)>(256);
     let mut c = Conn { s, ctx: Arc::new(ctx), role, key, tx, subs: HashMap::new(), tasks: tokio::task::JoinSet::new(),
-                       in_flight: HashMap::new(), next: 0, cancelled: Default::default(), out };
+                       in_flight: HashMap::new(), next: 0, cancelled: Default::default(), out, talk: None };
     if !c.ready().await {
         return;
     }
@@ -517,9 +519,56 @@ impl Conn {
                     None => self.say(error_msg(Some(&id), "no request with this id is running (it may have finished)")).await,
                 }
             }
+            t if t.starts_with("talk.") => self.talk(t, &v).await,
             "" => self.say(error_msg(id.as_deref(), "a message needs a \"type\": auth, subscribe, unsubscribe, request, cancel or ping")).await,
             other => self.say(error_msg(id.as_deref(), format!("unknown type {other:?}: auth, subscribe, unsubscribe, request, cancel or ping"))).await,
         }
+    }
+
+    /// Vani Talk (vani_talk.rs): a spoken conversation on this connection; the server's own key only.
+    async fn talk(&mut self, t: &str, v: &Value) -> bool {
+        use crate::vani_talk::In;
+        if !matches!(self.role, Role::Owner) {
+            return self.say(json!({"type": "talk.error", "message": "Vani Talk needs the server's own key"})).await;
+        }
+        if t == "talk.start" {
+            if let Some(old) = self.talk.take() {
+                let _ = old.try_send(In::Stop);
+            }
+            let (tx, rx) = mpsc::channel::<In>(256);
+            let (etx, mut erx) = mpsc::unbounded_channel::<Value>();
+            let out = self.out.clone();
+            // the session's messages go out in order on the connection (number 0: never a cancelled request's)
+            tokio::spawn(async move {
+                while let Some(m) = erx.recv().await {
+                    if out.send((0, m.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let send: crate::vani_talk::Send = Arc::new(move |m: Value| { let _ = etx.send(m); });
+            tokio::spawn(crate::vani_talk::session(self.s.clone(), v.clone(), rx, send));
+            self.talk = Some(tx);
+            return true;
+        }
+        let Some(tx) = self.talk.clone() else {
+            return self.say(json!({"type": "talk.error", "message": "no Talk session: send talk.start first"})).await;
+        };
+        let msg = match t {
+            "talk.audio" => In::Audio(crate::vani_talk::pcm16(v["pcm"].as_str().unwrap_or(""))),
+            "talk.text" => In::Text(v["text"].as_str().unwrap_or("").to_string()),
+            "talk.barge" => In::Barge,
+            "talk.end" => In::End,
+            "talk.voice" => In::Voice(v["voice"].as_str().map(str::to_string), v["engine"].as_str().map(str::to_string)),
+            "talk.stop" => {
+                self.talk = None;
+                In::Stop
+            }
+            other => return self.say(json!({"type": "talk.error", "message": format!("unknown {other:?}: talk.start, talk.audio, talk.text, talk.barge, talk.end, talk.voice or talk.stop")})).await,
+        };
+        // a full inbox (the session is busy) drops a microphone frame rather than stall the connection
+        let _ = tx.try_send(msg);
+        true
     }
 
     async fn subscribe(&mut self, v: &Value) -> bool {

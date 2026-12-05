@@ -101,6 +101,8 @@
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a file (or drop it here)" aria-label="Attach files">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
             <input type="file" id="file" multiple hidden>
+            <button type="button" class="st-btn st-btn--icon" id="talk-btn" title="Talk: a spoken conversation (Vani)" aria-label="Talk">
+              <svg class="st-icon"><use href="web/sprite.svg#i-volume"/></svg></button>
             <button type="button" class="st-btn st-btn--icon" id="mic-btn" title="Speak your message (speech to text)" aria-label="Dictate" hidden>
               <svg class="st-icon"><use href="web/sprite.svg#i-mic"/></svg></button>
             <div class="seg seg--4 think-seg" id="c-thinking" role="radiogroup" aria-label="Thinking">
@@ -1153,7 +1155,8 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
     <div class="vn" id="vn">
       <nav class="ws-rail vn-rail" aria-label="Vani">
         <div class="ws-rail__title"><h2>Vani</h2>
-          <p class="muted small">Your voice studio: speech in any voice, voices cloned or designed, dubs, transcripts and audiobooks, all on this PC.</p></div>
+          <p class="muted small">Your voice studio: speech in any voice, voices cloned or designed, dubs, transcripts and audiobooks, all on this PC.</p>
+          <button type="button" class="st-btn st-btn--primary vn-talk-btn" id="vn-talk">Talk with the model</button></div>
         <div class="ws-rail__list" id="vn-steps" role="tablist" aria-orientation="vertical">
           <button type="button" role="tab" data-vn-step="speak" aria-selected="true"><span>Speak</span></button>
           <button type="button" role="tab" data-vn-step="clone" aria-selected="false"><span>Clone a voice</span></button>
@@ -2078,6 +2081,37 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
     </div>
   </div>
   <button type="button" class="viewer-open" id="viewer-open" hidden>Open large</button>
+<!-- Vani Talk: a spoken conversation over the live channel (vani.js, the server's vani_talk.rs) -->
+<div class="vt" id="vt" role="dialog" aria-modal="true" aria-labelledby="vt-title" hidden>
+  <div class="vt__box">
+    <header class="vt__head"><h2 id="vt-title">Talk</h2>
+      <span class="vt__state" id="vt-state" data-state="off">Off</span><span class="cv-spacer"></span>
+      <button type="button" class="st-btn st-btn--icon" id="vt-debug-btn" title="Latency of each stage" aria-pressed="false">ms</button>
+      <button type="button" class="st-btn st-btn--icon" id="vt-close" aria-label="End the conversation">&times;</button></header>
+    <div class="vt__orb" id="vt-orb" aria-hidden="true"></div>
+    <div class="vt__captions" id="vt-captions" aria-live="polite"></div>
+    <div class="vt__debug" id="vt-debug" hidden></div>
+    <div class="vt__controls">
+      <label class="small">Voice<select class="st-input" id="vt-voice"></select></label>
+      <label class="small">Engine<select class="st-input" id="vt-engine"></select></label>
+      <label class="small">Language<input class="st-input" id="vt-lang" placeholder="auto" list="vn-langs"></label>
+      <label class="small">Mode<select class="st-input" id="vt-mode"><option value="hands-free">Hands-free</option><option value="ptt">Hold to talk</option></select></label>
+    </div>
+    <div class="vt__actions">
+      <button type="button" class="st-btn st-btn--primary vt__talk" id="vt-ptt" hidden>Hold to talk</button>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone">Clone a voice</button>
+      <button type="button" class="st-btn st-btn--danger" id="vt-stop">Stop</button>
+    </div>
+    <div class="vt__clone" id="vt-clone-box" hidden>
+      <p class="vn-consent small"><b>Only clone voices you have permission to use.</b></p>
+      <input class="st-input" id="vt-clone-name" placeholder="The voice's name">
+      <label class="ws-check small"><input type="checkbox" id="vt-clone-ok"> I have the speaker's permission</label>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone-rec">Record 8 s</button>
+      <span class="muted small" id="vt-clone-state"></span>
+    </div>
+    <p class="muted small vt__note" id="vt-note">Speak; a short pause ends your turn. Start speaking to interrupt.</p>
+  </div>
+</div>
 <script src="web/app.js"></script>
 <script src="web/api-keys.js"></script>
 <script src="web/browser.js"></script>

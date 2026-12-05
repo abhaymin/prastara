@@ -66,6 +66,7 @@ mod unsloth;
 mod web;
 mod web_tools;
 mod vani;
+mod vani_talk;
 
 use anyhow::{bail, Context, Result};
 use axum::http::{HeaderMap, StatusCode};
@@ -682,6 +683,7 @@ async fn main() -> Result<()> {
         .route("/api/vani/voices/{id}/audio", get(vani::voice_clip))
         .route("/api/vani/jobs", get(vani::jobs).post(vani::submit))
         .route("/api/vani/batch", post(vani::batch))
+        .route("/api/vani/talk/turn", post(vani_talk::turn))
         .route("/api/vani/watch", get(vani::watch_get).post(vani::watch_post))
         .route("/api/vani/watch/{id}", axum::routing::delete(vani::watch_delete))
         .route("/v1/search/images", post(image_search::images))

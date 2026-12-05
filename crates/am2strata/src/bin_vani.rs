@@ -10,6 +10,8 @@
 //!   transcribe <audio> [--format text|srt|vtt|json] [--language xx] [--out file]
 //!   audiobook <book.md> [--title T] [--voice V] --out book.wav   (each # heading a chapter; chapter marks in the meta)
 //!   dictate <recording> [--language xx]       the recording as text, quickly
+//!   talk <recording | "text"> [--voice V] [--engine E] [--lines history.json] [--out reply.wav]
+//!                                             one spoken turn with the loaded model (the web app's Talk is live)
 //!   batch <file,file|folder> [--voice V]      each text or Markdown file a job (they run in order)
 //!   watch | watch-add <folder> [--out dir] [--voice V] | watch-rm <id>   watch folders (inside the Workshop's folders)
 //!   jobs                                      the Vani jobs (the batch queue)
@@ -246,6 +248,38 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             let id = first.ok_or("job needs an id")?;
             follow(client, send, url, id, o)?;
         }
+        "talk" => {
+            // a spoken turn from a recording (or typed text): what was heard, the reply, its speech in --out and each
+            // stage's time. The media stack has no microphone capture of its own: the web app's Talk is the live one.
+            // --lines names a history file (JSON) the turn is read from and added to, for a conversation over turns.
+            let a = first.ok_or("talk needs a recording (or the text in quotes)")?;
+            let p = expand_path(Path::new(a));
+            let mut body = if p.is_file() { json!({"audio": audio_arg(a)?}) } else { json!({"text": a}) };
+            for (k, v) in [("voice", &o.voice), ("engine", &o.engine), ("language", &o.language)] {
+                if let Some(v) = v { body[k] = json!(v); }
+            }
+            let hist_path = o.lines.as_ref().map(|h| expand_path(Path::new(h)));
+            let mut history: Vec<Value> = hist_path.as_ref().and_then(|h| std::fs::read(h).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            body["history"] = json!(history);
+            let j: Value = send(client.post(format!("{url}/api/vani/talk/turn")).json(&body))?.json().map_err(|e| e.to_string())?;
+            println!("you:   {}", j["user"].as_str().unwrap_or(""));
+            println!("model: {}", j["assistant"].as_str().unwrap_or(""));
+            let t = &j["timings"];
+            eprintln!("{} · end of speech -> text {} ms, -> first token {} ms, -> first audio {} ms, total {} ms",
+                      j["engine"].as_str().unwrap_or(""), t["stt_ms"], t["first_token_ms"], t["first_audio_ms"], t["total_ms"]);
+            if let Some(out) = &o.out {
+                let wav = base64::engine::general_purpose::STANDARD.decode(j["wav"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+                let out = expand_path(Path::new(out));
+                std::fs::write(&out, wav).map_err(|e| format!("{}: {e}", out.display()))?;
+                println!("saved {}", out.display());
+            }
+            if let Some(h) = hist_path {
+                history.push(json!({"role": "user", "content": j["user"]}));
+                history.push(json!({"role": "assistant", "content": j["assistant"]}));
+                std::fs::write(&h, serde_json::to_vec_pretty(&history).unwrap()).map_err(|e| format!("{}: {e}", h.display()))?;
+            }
+        }
         "dictate" => {
             // a recording as text, quickly (the web app's push-to-talk does the same from the microphone)
             let audio = audio_arg(first.ok_or("dictate needs a recording")?)?;
@@ -344,7 +378,7 @@ fn run(action: &str, first: Option<&str>, o: &VaniOpts, client: &reqwest::blocki
             if o.no_wait { return Ok(()); }
             follow(client, send, url, &id, o)?;
         }
-        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, dictate, batch, watch, watch-add, watch-rm, jobs, job")),
+        a => return Err(format!("unknown action {a:?}: engines, voices, rm-voice, speak, clone, design, dub, transcribe, audiobook, talk, dictate, batch, watch, watch-add, watch-rm, jobs, job")),
     }
     Ok(())
 }

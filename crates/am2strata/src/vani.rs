@@ -598,11 +598,11 @@ pub fn speech_body(s_dir: &std::path::Path, engine: &str, family: &str, voice: O
     Ok(b)
 }
 
-async fn family_of(s: &AppState, engine: &str) -> String {
+pub(crate) async fn family_of(s: &AppState, engine: &str) -> String {
     engines(s).await.iter().find(|e| e["name"] == engine).and_then(|e| e["family"].as_str().map(str::to_string)).unwrap_or_default()
 }
 
-async fn speak(s: &AppState, body: Value) -> Result<(Vec<u8>, Value), String> {
+pub(crate) async fn speak(s: &AppState, body: Value) -> Result<(Vec<u8>, Value), String> {
     let r = crate::audio_api::speech(State(s.clone()), crate::media_jobs::own_key(s), Json(body)).await;
     let ok = r.status().is_success();
     let info = {

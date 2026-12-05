@@ -417,6 +417,7 @@
     for (const b of el("vn-steps").querySelectorAll("[data-vn-step]")) b.onclick = () => step(b.dataset.vnStep);
     for (const b of document.querySelectorAll("[data-vn-go]")) b.onclick = () => go(b.dataset.vnGo, b);
     el("vn-c-rec").onclick = () => record(el("vn-c-rec"));
+    el("vn-talk").onclick = () => { if (window.vaniTalk) window.vaniTalk.open(); };
     const x = el("vn-x-btn");
     x.addEventListener("pointerdown", (e) => { e.preventDefault(); pttStart(); });
     for (const ev of ["pointerup", "pointerleave", "pointercancel"]) x.addEventListener(ev, () => pttStop());
@@ -453,4 +454,226 @@
   };
   const start = () => { if (!el("view-vani").hidden) window.vaniTab(true); };   // opened straight on #vani
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();
+})();
+
+// Vani Talk: a spoken conversation with the loaded model over the live channel (the server's vani_talk.rs). The
+// microphone (echo cancelled) goes up as 16 kHz PCM; the replies come back sentence by sentence and are played one
+// after another without gaps; speaking while a reply plays stops it at once (barge-in). The turns go into the chat
+// on screen, so the conversation is in the chat list. Its own scope: only vaniTalk is shared.
+(() => {
+  const el = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+  const store = {get: (k, d) => { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } },
+                 set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* storage off */ } }};
+  let ctx = null, stream = null, node = null, src = null, on = false, playing = [], nextAt = 0, turn = 0, wired = false;
+  let pttHeld = false, localRun = 0, buf = [], level = 0, metrics = [];
+  const mode = () => el("vt-mode").value;
+
+  function state(s) {
+    el("vt-state").dataset.state = s;
+    el("vt").dataset.state = s;
+    el("vt-state").textContent = {listening: "Listening", hearing: "Hearing you", thinking: "Thinking", speaking: "Speaking", stopped: "Stopped", off: "Off"}[s] || s;
+  }
+
+  function caption(who, text, final, t) {
+    const box = el("vt-captions");
+    let p = box.querySelector(`p[data-who="${who}"][data-turn="${t}"]`);
+    if (!p) {
+      p = document.createElement("p");
+      p.dataset.who = who; p.dataset.turn = t;
+      p.className = who === "user" ? "vt-me" : "";
+      box.appendChild(p);
+    }
+    p.textContent = text;
+    p.classList.toggle("vt-partial", !final);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function stopPlayback() {
+    for (const s of playing) { try { s.stop(); } catch (e) { /* ended */ } }
+    playing = [];
+    nextAt = 0;
+  }
+
+  async function play(b64) {
+    if (!ctx) return;
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const buf = await ctx.decodeAudioData(bytes.buffer);
+    const s = ctx.createBufferSource();
+    s.buffer = buf;
+    s.connect(ctx.destination);
+    const at = Math.max(ctx.currentTime + 0.02, nextAt);
+    s.start(at);
+    nextAt = at + buf.duration;
+    playing.push(s);
+    s.onended = () => { playing = playing.filter((x) => x !== s); };
+  }
+
+  function showDebug() {
+    const d = el("vt-debug");
+    if (d.hidden) return;
+    d.textContent = metrics.slice(-6).map((m) => `turn ${m.turn}: speech end → text ${m.stt_ms ?? "–"} ms · → first token ${m.first_token_ms ?? "–"} ms · → first audio ${m.first_audio_ms ?? "–"} ms · total ${m.total_ms ?? "–"} ms`).join("\n") || "No turns yet.";
+  }
+
+  function onMessage(m) {
+    if (!on) return;
+    switch (m.type) {
+      case "talk.ready":
+        el("vt-note").textContent = `${m.engine}${m.voice ? " · " + m.voice : ""}${m.stt ? " · hears with " + m.stt : ""}. Speak; a short pause ends your turn. Start speaking to interrupt.`;
+        break;
+      case "talk.state": state(m.state); break;
+      case "talk.caption": caption(m.who, m.text, m.final, m.turn); break;
+      case "talk.audio": if (m.turn >= turn) { turn = m.turn; play(m.wav).catch(() => {}); } break;
+      case "talk.barge": stopPlayback(); break;
+      case "talk.turn": {
+        if (m.timings) { metrics.push({turn: m.turn, ...m.timings}); showDebug(); }
+        if (window.chatBridge && m.user) {
+          window.chatBridge.append("user", m.user, {talk: true});
+          window.chatBridge.append("assistant", m.assistant + (m.interrupted ? " …" : ""), {talk: true});
+        }
+        break;
+      }
+      case "talk.error": toast("error", "Talk", m.message, 6000); break;
+    }
+  }
+
+  // the microphone: echo-cancelled, down to 16 kHz int16, sent every ~100 ms; a local level check stops playback at
+  // once when the user starts speaking over a reply (the server cancels the turn on its own detection too)
+  function frames(input) {
+    const ratio = ctx.sampleRate / 16000;
+    let e = 0;
+    for (let i = 0; i < input.length; i++) e += input[i] * input[i];
+    const rms = Math.sqrt(e / input.length);
+    level = level * 0.7 + rms * 0.3;
+    el("vt-orb").style.setProperty("--vt-level", String(1 + Math.min(0.6, level * 6)));
+    if (playing.length && rms > 0.06) { if (++localRun >= 3) { stopPlayback(); live.send({type: "talk.barge"}); localRun = 0; } } else localRun = 0;
+    if (mode() === "ptt" && !pttHeld) return;
+    for (let i = 0; i < input.length / ratio; i++) buf.push(input[Math.floor(i * ratio)]);
+    if (buf.length >= 1600) {
+      const n = buf.length, pcm = new Int16Array(n);
+      for (let i = 0; i < n; i++) pcm[i] = Math.max(-1, Math.min(1, buf[i])) * 32767;
+      buf = [];
+      const bytes = new Uint8Array(pcm.buffer);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      live.send({type: "talk.audio", pcm: btoa(bin)});
+    }
+  }
+
+  async function start() {
+    if (!live.connected) { toast("error", "Talk", "Talk needs the live connection (it reconnects by itself; try again in a moment)", 6000); return; }
+    // the audio context made and unlocked inside the tap (iOS and Android autoplay rules)
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const silent = ctx.createBuffer(1, 1, 22050); const s0 = ctx.createBufferSource(); s0.buffer = silent; s0.connect(ctx.destination); s0.start(0);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
+    } catch (e) { toast("error", "Talk", "The microphone could not be opened (it needs https:// or this PC's own address): " + e.message, 8000); return; }
+    src = ctx.createMediaStreamSource(stream);
+    node = ctx.createScriptProcessor(2048, 1, 1);
+    node.onaudioprocess = (ev) => { if (on) frames(ev.inputBuffer.getChannelData(0)); };
+    src.connect(node);
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    node.connect(mute); mute.connect(ctx.destination);
+    on = true; turn = 0; metrics = [];
+    el("vt-captions").innerHTML = "";
+    const lang = el("vt-lang").value.trim();
+    live.send({type: "talk.start", voice: el("vt-voice").value || undefined, engine: el("vt-engine").value || undefined,
+               language: lang && lang !== "auto" ? lang : undefined, history: window.chatBridge ? window.chatBridge.history() : []});
+    state("listening");
+  }
+
+  function stop() {
+    if (on) live.send({type: "talk.stop"});
+    on = false;
+    stopPlayback();
+    try { if (node) node.disconnect(); if (src) src.disconnect(); } catch (e) { /* gone */ }
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream = node = src = null;
+    state("off");
+  }
+
+  async function fill() {
+    try {
+      const r = await fetch("/api/vani", {headers: headers()});
+      const v = await r.json();
+      const saved = store.get("strata.vani.talk", "{}");
+      let pref = {};
+      try { pref = JSON.parse(saved); } catch (e) { /* none */ }
+      const lic = (l) => (l && l.commercial ? "commercial" : "non-commercial");
+      el("vt-voice").innerHTML = `<option value="">Default</option>` + (v.voices || []).map((x) => `<option value="${esc(x.id)}">${esc(x.name)} (${esc(x.kind)})</option>`).join("")
+        + (v.presets || []).map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("");
+      el("vt-engine").innerHTML = `<option value="">Fastest</option>` + (v.engines || []).filter((e) => e.task === "tts" && e.downloaded)
+        .map((e) => `<option value="${esc(e.name)}">${esc(e.display_name || e.name)} · ${lic(e.licence)}</option>`).join("");
+      for (const k of ["voice", "engine", "lang", "mode"]) if (pref[k] != null && el(`vt-${k}`)) el(`vt-${k}`).value = pref[k];
+      el("vt-ptt").hidden = mode() !== "ptt";
+    } catch (e) { /* the overlay still opens */ }
+  }
+  function remember() {
+    store.set("strata.vani.talk", JSON.stringify({voice: el("vt-voice").value, engine: el("vt-engine").value, lang: el("vt-lang").value, mode: mode()}));
+  }
+
+  // "Clone this voice" inside Talk: 8 s from the microphone (with consent), a clone job, then the voice is used
+  async function cloneHere() {
+    const name = el("vt-clone-name").value.trim();
+    if (!name) { el("vt-clone-state").textContent = "Give the voice a name."; return; }
+    if (!el("vt-clone-ok").checked) { el("vt-clone-state").textContent = "Only clone voices you have permission to use: tick the box."; return; }
+    const st = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
+    const rec = new MediaRecorder(st), chunks = [];
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    el("vt-clone-state").textContent = "Recording… speak for 8 seconds";
+    rec.start();
+    await new Promise((r) => setTimeout(r, 8000));
+    await new Promise((r) => { rec.onstop = r; rec.stop(); });
+    st.getTracks().forEach((t) => t.stop());
+    const wav = await window.vaniWav.toWav(new Blob(chunks, {type: rec.mimeType || "audio/webm"}));
+    const dataUrl = await new Promise((ok) => { const f = new FileReader(); f.onload = () => ok(f.result); f.readAsDataURL(wav); });
+    el("vt-clone-state").textContent = "Cloning…";
+    const r = await fetch("/api/vani/jobs", {method: "POST", headers: headers(true), body: JSON.stringify({kind: "clone", name, audio: dataUrl, consent: true})});
+    const j = await r.json();
+    if (!r.ok) { el("vt-clone-state").textContent = (j.error && j.error.message) || "not cloned"; return; }
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 1500));
+      const s = await (await fetch(`/api/jobs/${j.id}`, {headers: headers()})).json();
+      if (s.state === "error") { el("vt-clone-state").textContent = s.error; return; }
+      if (s.state === "done") {
+        const id = s.meta && s.meta.voice && s.meta.voice.id;
+        await fill();
+        if (id) { el("vt-voice").value = id; el("vt-engine").value = ""; remember(); if (on) live.send({type: "talk.voice", voice: id}); }
+        el("vt-clone-state").textContent = `“${name}” cloned and in use.`;
+        return;
+      }
+    }
+  }
+
+  function wire() {
+    if (wired) return;
+    wired = true;
+    live.onTalk(onMessage);
+    el("vt-close").onclick = () => { stop(); el("vt").hidden = true; };
+    el("vt-stop").onclick = () => { if (on) stop(); else start(); el("vt-stop").textContent = on ? "Stop" : "Start"; };
+    el("vt-debug-btn").onclick = () => { const d = el("vt-debug"); d.hidden = !d.hidden; el("vt-debug-btn").setAttribute("aria-pressed", String(!d.hidden)); showDebug(); };
+    for (const k of ["voice", "engine"]) el(`vt-${k}`).onchange = () => { remember(); if (on) live.send({type: "talk.voice", voice: el("vt-voice").value || undefined, engine: el("vt-engine").value || undefined}); };
+    el("vt-lang").onchange = remember;
+    el("vt-mode").onchange = () => { remember(); el("vt-ptt").hidden = mode() !== "ptt"; };
+    const ptt = el("vt-ptt");
+    const down = (e) => { e.preventDefault(); pttHeld = true; ptt.setAttribute("aria-pressed", "true"); stopPlayback(); if (on) live.send({type: "talk.barge"}); };
+    const up = () => { if (!pttHeld) return; pttHeld = false; ptt.setAttribute("aria-pressed", "false"); if (on) live.send({type: "talk.end"}); };
+    ptt.addEventListener("pointerdown", down);
+    for (const ev of ["pointerup", "pointerleave", "pointercancel"]) ptt.addEventListener(ev, up);
+    el("vt-clone").onclick = () => { el("vt-clone-box").hidden = !el("vt-clone-box").hidden; };
+    el("vt-clone-rec").onclick = () => cloneHere().catch((e) => { el("vt-clone-state").textContent = String(e.message || e); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("vt").hidden) { stop(); el("vt").hidden = true; } });
+  }
+
+  window.vaniTalk = {
+    async open() {
+      wire();
+      el("vt").hidden = false;
+      await fill();
+      el("vt-stop").textContent = "Stop";
+      await start();
+      if (!on) el("vt-stop").textContent = "Start";
+    },
+  };
 })();
