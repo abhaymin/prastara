@@ -16,6 +16,9 @@ mod omnivoice;
 #[path = "../kokoro.rs"]
 #[allow(dead_code)]
 mod kokoro;
+#[path = "../demucs.rs"]
+#[allow(dead_code)]
+mod demucs;
 #[path = "../audio.rs"]
 #[allow(dead_code)]
 mod audio;

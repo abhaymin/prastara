@@ -81,7 +81,13 @@ pub const CATALOG: &[Entry] = &[
     Entry { name: "kokoro", display: "Kokoro 82M", repo: "hexgrad/Kokoro-82M", task: "tts",
             about: "fast text to speech on the CPU, English and Hindi, in its own voices (no cloning): the live-talk voice",
             licence: "Apache-2.0", size_gb: 0.33, family: "kokoro", files: KOKORO, extra: &[], languages: KOKORO_LANGUAGES },
+    // Demucs v4 htdemucs (Vani's vocal isolation): MIT; music source separation, the voice taken out before a dub
+    Entry { name: "demucs", display: "Demucs v4 (htdemucs)", repo: "facebookresearch/demucs", task: "separate",
+            about: "separates a recording into vocals, drums, bass and other music: the voice taken out before dubbing",
+            licence: "MIT", size_gb: 0.08, family: "demucs", files: DEMUCS, extra: &[], languages: &[] },
 ];
+
+const DEMUCS: &[&str] = &["htdemucs.th"];
 
 const KOKORO: &[&str] = &["kokoro-v1_0.pth", "config.json", "misaki/us_gold.json", "misaki/us_silver.json", "voices/af_heart.pt"];
 const KOKORO_LANGUAGES: &[&str] = &["en", "hi"];
@@ -191,6 +197,11 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn local(e: &Entry) -> Option<Vec<PathBuf>> {
+    if e.family == "demucs" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::demucs::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
     if e.family == "kokoro" {
         let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
         let dir = crate::kokoro::find_dir(home.as_deref())?;
@@ -377,6 +388,43 @@ pub fn gpu_kind() -> Option<&'static str> {
 // ------------------------------------------------------------------ audio files
 
 /// Any file symphonia reads -> (mono samples, sample rate, warnings: packets that did not decode).
+/// An audio file as two channels at `rate` (a mono file twice), and its length in seconds: for source separation.
+pub fn decode_stereo(bytes: Vec<u8>, rate: u32) -> Result<([Vec<f32>; 2], f64)> {
+    use symphonia::core::audio::Signal;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(&Default::default(), mss, &Default::default(), &Default::default())
+        .map_err(|e| anyhow!("not an audio file this engine reads (WAV, FLAC, MP3, OGG/Vorbis, M4A): {e}"))?;
+    let mut format = probed.format;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or_else(|| anyhow!("no audio track"))?;
+    let from = track.codec_params.sample_rate.unwrap_or(0);
+    let id = track.id;
+    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("unsupported audio codec: {e}"))?;
+    let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != id {
+            continue;
+        }
+        let Ok(buf) = dec.decode(&packet) else { continue };
+        let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(buf.capacity() as u64, *buf.spec());
+        sb.copy_interleaved_ref(buf.clone());
+        let ch = buf.spec().channels.count().max(1);
+        for frame in sb.samples().chunks(ch) {
+            out[0].push(frame[0]);
+            out[1].push(if ch > 1 { frame[1] } else { frame[0] });
+        }
+        let _ = buf.frames();
+    }
+    if out[0].is_empty() || from == 0 {
+        bail!("no audio could be read");
+    }
+    let secs = out[0].len() as f64 / from as f64;
+    let out = if from == rate { out } else { [resample(&out[0], from, rate), resample(&out[1], from, rate)] };
+    Ok((out, secs))
+}
+
 pub fn decode(bytes: Vec<u8>) -> Result<(Vec<f32>, u32, Vec<String>)> {
     use symphonia::core::audio::{AudioBufferRef, Signal};
     use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};

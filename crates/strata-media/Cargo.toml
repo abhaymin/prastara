@@ -62,6 +62,10 @@ name = "am2strata-kokoro"
 path = "src/bin/am2strata-kokoro.rs"
 
 [[bin]]
+name = "am2strata-demucs"
+path = "src/bin/am2strata-demucs.rs"
+
+[[bin]]
 name = "am2strata-textgate"
 path = "src/bin/am2strata-textgate.rs"
 

@@ -1230,8 +1230,8 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
               <div class="ws-field"><label class="st-label" for="vn-u-bg">Music or background to keep (optional)</label><input class="st-input" type="file" id="vn-u-bg" accept="audio/*"></div>
               <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-diarize"> Several speakers: a voice each</label>
                 <input class="st-input" id="vn-u-voices" placeholder="S1=Asha, S2=laura (the rest: the voice below)"></div>
-              <div class="ws-field"><label class="ws-check small" title="Needs a separation model that is not downloaded yet"><input type="checkbox" id="vn-u-isolate" disabled> Separate the voice from the music first</label>
-                <span class="muted small">Needs a vocal-separation model (not downloaded yet). Until then give the music as the background.</span></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-isolate"> Separate the voice from the music first</label>
+                <span class="muted small">Demucs takes the voice out: Whisper hears it alone, and the music stays under the new voice.</span></div>
               <div class="ws-field ws-field--wide"><label class="st-label" for="vn-u-lines">Your own translation (optional: one line per heard line)</label>
                 <textarea class="st-input" id="vn-u-lines" rows="3" placeholder="Left empty: the loaded model translates"></textarea></div>
             </div>

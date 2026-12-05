@@ -181,6 +181,11 @@ fn main() {
                 emit(serde_json::json!({"event": "speech", "format": "wav", "sample_rate": 44100, "seconds": 0.5,
                     "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=="}));
             }
+            // vocal isolation: the voice is the input, the background silence (a valid WAV each)
+            "separate" => {
+                emit(serde_json::json!({"event": "separated", "sample_rate": 44100, "seconds": 1.0, "vocals": cmd["audio"],
+                    "background": "UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=="}));
+            }
             // speaker diarization: alternating speakers over the segments given (or one per 2 s window of a 4 s clip)
             "diarize" => {
                 let n = cmd["segments"].as_array().map(|a| a.len()).unwrap_or(2);
@@ -220,6 +225,8 @@ fn main() {
                  "gated": false, "licence": "CC-BY-NC-4.0", "private": true,
                  "languages": [{"code": "hi", "name": "Hindi"}, {"code": "ml", "name": "Malayalam"}, {"code": "ta", "name": "Tamil"},
                                {"code": "en", "name": "English"}]},
+                {"name": "demucs", "kind": "audio", "task": "separate", "family": "demucs", "size_gb": 0.08, "downloaded": true,
+                 "gated": false, "licence": "MIT"},
                 {"name": "wan21-t2v-1.3b:turbo", "kind": "video", "family": "wan", "size_gb": 4.2, "downloaded": true, "gated": false,
                  "continues": false, "defaults": {"steps": 3, "guidance": 1.0, "width": 832, "height": 480, "frames": 81, "fps": 16}},
                 {"name": "wan22-ti2v-5b:q8", "kind": "video", "family": "wan", "size_gb": 16.9, "downloaded": true, "gated": false, "continues": true,

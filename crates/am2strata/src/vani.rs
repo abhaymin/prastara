@@ -28,9 +28,9 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Separating the voice from music needs a model this server does not have yet (its download awaits the owner's yes).
-pub const ISOLATION_MISSING: &str = "vocal isolation needs a separation model (Demucs v4 \"htdemucs\", MIT, about 84 MB) that is not \
-    downloaded yet; dub without \"isolate\", or give the music as \"background\"";
+/// Separating the voice from the music needs Demucs (htdemucs, MIT), downloaded beside the other models.
+pub const ISOLATION_MISSING: &str = "vocal isolation needs Demucs (htdemucs, MIT, 84 MB) in models/demucs beside the media folder; \
+    dub without \"isolate\", or give the music as \"background\"";
 
 pub const KINDS: [&str; 6] = ["speak", "clone", "design", "dub", "transcribe", "audiobook"];
 
@@ -309,7 +309,7 @@ pub fn sample_line(language: &str) -> &'static str {
 pub async fn engines(s: &AppState) -> Vec<Value> {
     let list = s.media.list().await.unwrap_or_default();
     list["models"].as_array().into_iter().flatten()
-        .filter(|m| m["kind"] == "audio" && (m["task"] == "tts" || m["task"] == "stt"))
+        .filter(|m| m["kind"] == "audio" && matches!(m["task"].as_str(), Some("tts" | "stt" | "separate")))
         .map(|m| {
             let name = m["name"].as_str().unwrap_or("");
             let mut e = json!({"name": name, "display_name": m["display_name"].as_str().unwrap_or(name), "task": m["task"],
@@ -498,7 +498,7 @@ pub async fn queue(s: &AppState, mut req: Value) -> Result<Value, String> {
     if kind == "speak" && what.chars().count() > crate::audio_api::MAX_SPEECH_CHARS {
         return Err(format!("text: at most {} characters; make it an audiobook", crate::audio_api::MAX_SPEECH_CHARS));
     }
-    if kind == "dub" && req["isolate"] == true {
+    if kind == "dub" && req["isolate"] == true && !engines.iter().any(|e| e["name"] == "demucs" && e["downloaded"] == true) {
         return Err(ISOLATION_MISSING.into());
     }
     let engine = pick_engine(&engines, &kind, text_of(&req, "engine"), voice.as_ref(), language.as_deref(), &s.media.tts_model())?;
@@ -835,9 +835,18 @@ pub fn parse_lines(text: &str, n: usize) -> Option<Vec<String>> {
 async fn run_dub(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec<u8>, Value), String> {
     let audio = source(s, req["audio"].as_str().unwrap_or("")).await?;
     let target = text_of(req, "language").unwrap_or("en").to_lowercase();
-    if req["isolate"] == true {
-        return Err(ISOLATION_MISSING.into());
-    }
+    // the voice taken out of the music first (Demucs): Whisper hears the voice alone, and the music stays under the
+    // new voice (unless a background was given)
+    let mut isolated_bg: Option<Vec<u8>> = None;
+    let audio = if req["isolate"] == true {
+        s.media_jobs.set_meta(n, json!({"now": "isolating the voice"}));
+        let r = s.media.call(json!({"op": "separate", "audio": b64(&audio)}), |_| {}).await.map_err(|e| format!("vocal isolation: {e:#}"))?;
+        let dec = |k: &str| base64::engine::general_purpose::STANDARD.decode(r[k].as_str().unwrap_or("")).map_err(|e| format!("vocal isolation: {e}"));
+        isolated_bg = Some(dec("background")?);
+        dec("vocals")?
+    } else {
+        audio
+    };
     s.media_jobs.set_meta(n, json!({"now": "transcript"}));
     let t = transcribe(s, &audio, text_of(req, "source_language"), "verbose_json").await?;
     let tv: Value = serde_json::from_str(&t).map_err(|e| format!("the transcript: {e}"))?;
@@ -902,6 +911,8 @@ async fn run_dub(s: &AppState, n: u64, req: &Value) -> Result<(String, Vec<u8>, 
     if let Some(bg) = text_of(req, "background") {
         let b = source(s, bg).await?;
         dreq["stems"] = json!(format!("data:audio/wav;base64,{}", b64(&b)));
+    } else if let Some(b) = &isolated_bg {
+        dreq["stems"] = json!(format!("data:audio/wav;base64,{}", b64(b)));
     }
     let out = crate::media_dub::build(s, &dreq, false).await?;
     let raw = out["soundtrack"].as_str().unwrap_or("").split_once(";base64,").map(|(_, b)| b).unwrap_or("");

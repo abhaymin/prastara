@@ -57,6 +57,8 @@ mod parler_hf;
 mod higgs_codec;
 #[path = "../diarize.rs"]
 mod diarize;
+#[path = "../demucs.rs"]
+mod demucs;
 #[path = "../omnivoice.rs"]
 mod omnivoice;
 #[path = "../kokoro.rs"]
@@ -90,6 +92,7 @@ struct State {
     song: Option<acestep::pipeline::AceStep>,
     omnivoice: Option<omnivoice::OmniVoice>,
     kokoro: Option<(kokoro::Kokoro, Option<kokoro_g2p::English>)>,
+    demucs: Option<demucs::Demucs>,
 }
 
 impl State {
@@ -99,6 +102,7 @@ impl State {
         self.parler = None;
         self.omnivoice = None;
         self.kokoro = None;
+        self.demucs = None;
         #[cfg(feature = "onnx")]
         {
             self.chatterbox = None;
@@ -243,6 +247,29 @@ fn syllables_op(cmd: &Value) -> Result<Value> {
                     out["problem"] = json!(e.to_string()); }
     }
     Ok(out)
+}
+
+/// `{"op": "separate", "audio": <base64 file>}`: Demucs (htdemucs) on the CPU, or "device": "cuda". The voice and the
+/// rest (drums, bass and other music summed) as mono 44.1 kHz WAVs: `{"vocals", "background"}`, base64.
+fn separate_op(st: &mut State, cmd: &Value) -> Result<Value> {
+    let b64 = cmd["audio"].as_str().ok_or_else(|| anyhow!("separate needs \"audio\""))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).context("audio: base64")?;
+    if st.demucs.is_none() {
+        let dir = demucs::find_dir(mold_home().as_deref())
+            .ok_or_else(|| anyhow!("Demucs is not downloaded (its folder: models/demucs beside the media folder, or AM2STRATA_DEMUCS_DIR)"))?;
+        let dev = if cmd["device"] == "cuda" { candle_core::Device::cuda_if_available(0)? } else { candle_core::Device::Cpu };
+        st.demucs = Some(demucs::Demucs::load(&dir, &dev)?);
+    }
+    let (stereo, secs) = audio::decode_stereo(bytes, demucs::RATE)?;
+    let t0 = std::time::Instant::now();
+    let stems = st.demucs.as_ref().unwrap().separate(&stereo, &mut |done, total| emit(json!({"event": "part", "done": done, "total": total})))?;
+    let n = stems[0][0].len();
+    let mono = |s: usize| -> Vec<f32> { (0..n).map(|i| (stems[s][0][i] + stems[s][1][i]) / 2.0).collect() };
+    let vocals = mono(3);
+    let background: Vec<f32> = (0..n).map(|i| (0..3).map(|s| (stems[s][0][i] + stems[s][1][i]) / 2.0).sum()).collect();
+    let enc = |x: &[f32]| base64::engine::general_purpose::STANDARD.encode(audio::wav(x, demucs::RATE));
+    Ok(json!({"event": "separated", "sample_rate": demucs::RATE, "seconds": secs, "ms": t0.elapsed().as_millis() as u64,
+              "vocals": enc(&vocals), "background": enc(&background)}))
 }
 
 /// `{"op": "diarize", "audio": <base64 file>, "segments"?: [{"start", "end"}], "speakers"?: N, "threshold"?: 0.12}`:
@@ -1284,7 +1311,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     let mut st = State { config: mold_core::Config::load_or_default(), engine: None, model: None, placement: None, whisper: None, parler: None,
                          #[cfg(feature = "onnx")]
-                         chatterbox: None, song: None, omnivoice: None, kokoro: None };
+                         chatterbox: None, song: None, omnivoice: None, kokoro: None, demucs: None };
     // the video formats this build can encode (mold: mp4 with its mp4 feature, webp with its webp feature)
     // "cuda" is the server's flag for "this engine has a GPU" (the Mac's Metal counts); "gpu" names which
     emit(json!({"event": "ready", "cuda": audio::gpu_kind().is_some(), "gpu": audio::gpu_kind(), "version": env!("CARGO_PKG_VERSION"),
@@ -1344,6 +1371,10 @@ fn main() {
                 }
                 "syllables" => emit(syllables_op(&cmd)?),
                 "diarize" => emit(diarize_op(&cmd)?),
+                "separate" => {
+                    let r = separate_op(&mut st, &cmd)?;
+                    emit(r)
+                }
                 "video_frames" => emit(video_frames(&cmd)?),
                 "speak" => {
                     let r = speak(&mut st, &cmd)?;

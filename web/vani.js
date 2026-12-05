@@ -104,6 +104,7 @@
       const lines = el("vn-u-lines").value.split("\n").map((l) => l.trim()).filter(Boolean);
       if (lines.length) b.lines = lines;
       if (!b.language) throw new Error("Say which language to dub into");
+      if (el("vn-u-isolate").checked) b.isolate = true;
       if (el("vn-u-diarize").checked) {
         b.diarize = true;
         const voices = {};

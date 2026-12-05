@@ -214,10 +214,14 @@ fn vani_speakers_dubs_and_isolation() {
     assert!(srt.contains("[S1] Hello world."), "{srt}");
     assert!(media_cmds(&s).iter().any(|l| l.contains("\"op\":\"diarize\"")));
 
-    // vocal isolation is refused plainly until its model is downloaded
-    let (c, r) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "isolate": true}));
-    assert_eq!(c, 400);
-    assert!(r["error"]["message"].as_str().unwrap().contains("separation model"), "{r}");
+    // vocal isolation: the voice taken out (Demucs) before the dub, the background under the new voice
+    let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "isolate": true, "lines": ["Hi."]}));
+    assert_eq!(c, 200, "{j}");
+    assert_eq!(wait(&s, j["id"].as_str().unwrap())["state"], "done");
+    assert!(media_cmds(&s).iter().any(|l| l.contains("\"op\":\"separate\"")), "Demucs ran");
+    let (_, v) = s.get("/api/vani", true);
+    let d = v["engines"].as_array().unwrap().iter().find(|e| e["name"] == "demucs").cloned().unwrap();
+    assert_eq!((d["licence"]["commercial"].as_bool(), d["licence"]["name"].as_str()), (Some(true), Some("MIT")));
 
     // a dub with its own lines, the speakers found and each speaker's own voice
     let (c, j) = s.post("/api/vani/jobs", &json!({"kind": "dub", "audio": wav(), "language": "en", "lines": ["Hi there."],

@@ -88,7 +88,7 @@ pub struct VaniOpts {
     /// dub: each speaker's voice, "S1=Asha,S2=laura" (with --diarize)
     #[arg(long)]
     pub voices: Option<String>,
-    /// dub: separate the voice from the music first (needs a separation model)
+    /// dub: separate the voice from the music first (Demucs)
     #[arg(long)]
     pub isolate: bool,
     /// queue it and print the job id, without waiting

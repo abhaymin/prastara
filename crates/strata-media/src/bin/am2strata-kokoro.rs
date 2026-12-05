@@ -16,6 +16,9 @@ mod higgs_codec;
 mod kokoro;
 #[path = "../kokoro_g2p.rs"]
 mod kokoro_g2p;
+#[path = "../demucs.rs"]
+#[allow(dead_code)]
+mod demucs;
 #[path = "../audio.rs"]
 #[allow(dead_code)]
 mod audio;
