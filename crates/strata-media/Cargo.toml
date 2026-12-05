@@ -43,6 +43,10 @@ candle-transformers = { package = "candle-transformers-mold", git = "https://git
 unicode_categories = "0.1"
 # the MFCCs of speaker diarization (diarize.rs; already in the build)
 rustfft = "6"
+# Maya 2 Native (maya2.rs): bf16 weights with f32 arithmetic, the matrix rows in parallel (both already in the build
+# through candle)
+half = "2"
+rayon = "1"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 # ONNX Runtime 1.23 (API 23), opened with dlopen when an ONNX model loads
@@ -64,6 +68,10 @@ path = "src/bin/am2strata-kokoro.rs"
 [[bin]]
 name = "am2strata-demucs"
 path = "src/bin/am2strata-demucs.rs"
+
+[[bin]]
+name = "am2strata-maya2"
+path = "src/bin/am2strata-maya2.rs"
 
 [[bin]]
 name = "am2strata-textgate"
