@@ -12,6 +12,7 @@ members = [
     "crates/strata-safety",
     "crates/am2pack",
     "crates/strata-workshop",
+    "crates/strata-skills",
     "crates/am2strata",
 ]
 
@@ -55,6 +56,7 @@ strata-hub = { path = "crates/strata-hub" }
 strata-pack = { path = "crates/strata-pack" }
 strata-safety = { path = "crates/strata-safety" }
 strata-frontend = { path = "crates/strata-frontend" }
+strata-skills = { path = "crates/strata-skills" }
 
 # strata-workshop (the mold candle fork — same pinned rev as strata-media, CPU build here: no cuda feature). autograd +
 # AdamW prove the training path; llama/qwen/mistral defs load a frozen base when step 3 needs it.

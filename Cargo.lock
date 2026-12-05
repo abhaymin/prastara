@@ -4171,6 +4171,17 @@ name = "strata-safety"
 version = "0.2.0"
 
 [[package]]
+name = "strata-skills"
+version = "0.2.0"
+dependencies = [
+ "ego-tree",
+ "regex",
+ "scraper",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "strata-template"
 version = "0.2.0"
 dependencies = [

@@ -53,3 +53,20 @@ the shard cache, the memory and PCIe arithmetic), LISA (layerwise importance sam
 re-frozen layers) and freezing the bottom layers. The trainer is written from scratch in Rust on candle; no code of
 Soup is used. Three small example configs written by Soup's own
 CLI are kept, unchanged, as test fixtures under crates/strata-workshop/tests/fixtures/soup/ (Apache-2.0).
+
+The skills (crates/strata-skills) adapt the text of, or follow the ideas of, these open-source projects; each licence
+text is kept in crates/strata-skills/licenses/. The code is Prastara's own unless noted.
+- Hallmark (https://github.com/Nutlope/hallmark, at 04977e15), MIT, Copyright (c) 2026 Hallmark contributors: the
+  skill text and some reference files (skills/hallmark/), and the floor rules the design audit checks.
+- Humanizer (https://github.com/blader/humanizer, at a32f2440), MIT, Copyright (c) 2025 Siqi Chen: the skill text
+  (skills/humanizer/) and the pattern numbering the writing-tells lint reports against.
+- Impeccable (https://github.com/pbakaus/impeccable, at fd00b34e), Apache-2.0: the skill text and command references
+  (skills/impeccable/) and its antipattern catalog, copied as data into src/impeccable_registry.rs (changes noted in
+  that file's header); its NOTICE is kept as licenses/impeccable-NOTICE.md.
+- Diagram Design (https://github.com/cathrynlavery/diagram-design, at 8a6398c9), MIT, Copyright (c) 2025 Cathryn
+  Lavery: the skill text, its style guide and layout references (skills/diagram-design/) and the default skin the
+  diagram renderer uses.
+- last30days (https://github.com/mvanhorn/last30days-skill, at f9dadcaf), MIT, Copyright (c) 2026 Matt Van Horn: the
+  idea of the last-30-days research skill (text and code here are Prastara's own).
+- Scrapling (https://github.com/D4Vinci/Scrapling, at 6c61f60f), BSD-3-Clause, Copyright (c) 2024 Karim Shoair: the
+  ideas of selector extraction, Markdown output and adaptive element re-finding on the fetch path (no code copied).
