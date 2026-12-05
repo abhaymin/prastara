@@ -22,13 +22,17 @@
 <!-- Ads: leave empty for house ads only; put the EthicalAds publisher id here to show paid, privacy-friendly ads
      (_headers already allows media.ethicalads.io and server.ethicalads.io). -->
 <meta name="am2-ads-publisher" content="">
-<script>try { const d = document.documentElement, t = localStorage.getItem("am2-theme"), m = localStorage.getItem("am2-motion");
+<script>document.documentElement.classList.add("js");
+try { const d = document.documentElement, t = localStorage.getItem("am2-theme"), m = localStorage.getItem("am2-motion");
   if (t === "light" || t === "dark") d.dataset.theme = t;
   d.dataset.motion = m === "on" || m === "off" ? m : (matchMedia("(prefers-reduced-motion: reduce)").matches ? "off" : "on");
 } catch (e) { document.documentElement.dataset.motion = matchMedia("(prefers-reduced-motion: reduce)").matches ? "off" : "on"; }</script>
 <script src="ga.js" defer></script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a1020'/%3E%3Cpath d='M7 10h18M7 16h13M7 22h18' stroke='%235eead4' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
+/* Hallmark · v2.0.0 · built: the project · redesign: polish · genre modern-minimal · theme: the project's own (Catppuccin-derived light-dark palette, Outfit) */
+/* critique: the tells were tracked-label kickers, middle-dot chips, width animation and colour literals in the viewer; the layered-slab hero and the screens gallery stay */
+/* Hallmark · waive 38iii · .grad colours only "in layers", once, in the hero h1 · the coloured phrase is the name's meaning, the layers the slab stack draws */
 @font-face { font-family: "Outfit"; src: url("fonts/outfit-latin-wght.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 /* Colours: Catppuccin Mocha (dark) and Latte (light). Text colours reach WCAG AAA, 7:1, on every background they sit
    on (checked by tools/site/contrast.py); the bright Catppuccin hues (the -ui ones) are only for decoration. */
@@ -41,6 +45,9 @@
   --blue-ui: light-dark(#1e66f5, #89b4fa); --violet-ui: light-dark(#8839ef, #cba6f7); --accent: var(--teal);
   --accent-ink: light-dark(#ffffff, #11111b); --code-bg: light-dark(#dce0e8, #11111b); --code-ink: light-dark(#303246, #cdd6f4);
   --scrim: light-dark(rgba(239, 241, 245, .9), rgba(30, 30, 46, .86)); --glass: light-dark(rgba(255, 255, 255, .85), rgba(40, 40, 59, .78));
+  /* the viewer and media overlays sit on photos, so they stay dark in both themes */
+  --on-dark: #ffffff; --on-dark-muted: #c3c9de; --overlay: rgba(7, 13, 28, .72); --overlay-solid: #11111b; --overlay-line: rgba(255, 255, 255, .22);
+  --viewer-bg: rgba(3, 7, 16, .94); --viewer-backdrop: rgba(3, 7, 16, .7); --viewer-shadow: 0 30px 80px rgba(0, 0, 0, .6); --vw-btn: rgba(255, 255, 255, .08); --vw-btn-hi: rgba(255, 255, 255, .16);
   --shadow: 0 30px 60px -20px light-dark(rgba(76, 79, 105, .25), rgba(0, 0, 0, .55)), 0 10px 24px -12px light-dark(rgba(76, 79, 105, .2), rgba(0, 0, 0, .5));
   color-scheme: light dark;
 }
@@ -50,7 +57,8 @@
 h2, h3, b, strong { font-weight: 600; }
 html { scroll-behavior: smooth; scroll-padding-top: 84px; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 "Outfit", system-ui, -apple-system, "Segoe UI", sans-serif;
-       -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+       -webkit-font-smoothing: antialiased; overflow-x: clip; }
+html { overflow-x: clip; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 p a, .note a, footer a { text-decoration: underline; text-underline-offset: 3px; }
@@ -95,8 +103,8 @@ nav .links a:hover { color: var(--ink); text-decoration: none; }
 .hero .bgimg { position: absolute; inset: 0; background: url("assets/hero.webp") center / cover no-repeat; opacity: .16; z-index: -3; }
 .hero .scrim { position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, var(--scrim) 0%, var(--scrim) 52%, transparent 80%); }
 @media (max-width: 920px) { .hero .scrim { background: var(--scrim); } }
-.hero .wrap { display: grid; grid-template-columns: 1.05fr .95fr; align-items: center; gap: 30px; padding-top: 84px; padding-bottom: 92px; }
-@media (max-width: 920px) { .hero .wrap { grid-template-columns: 1fr; padding-top: 56px; } }
+.hero .wrap { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); align-items: center; gap: 30px; padding-top: 84px; padding-bottom: 92px; }
+@media (max-width: 920px) { .hero .wrap { grid-template-columns: minmax(0, 1fr); padding-top: 56px; } }
 .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; color: var(--ink); min-height: 44px; padding: 6px 14px 6px 8px; border-radius: 99px;
            border: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(6px); margin-bottom: 22px; }
 .eyebrow b { background: var(--accent); color: var(--accent-ink); border-radius: 99px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
@@ -106,6 +114,7 @@ nav .links a:hover { color: var(--ink); text-decoration: none; }
 .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 12px; font-weight: 600; border: 1px solid var(--line2);
        color: var(--ink); background: var(--glass); backdrop-filter: blur(8px); transition: transform .2s, border-color .2s, box-shadow .2s; }
 .btn:hover { text-decoration: none; border-color: var(--accent); }
+.btn:not(.primary) { background: transparent; }
 .btn.primary { background-color: var(--teal); color: var(--accent-ink); border-color: transparent; }
 .badges { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px; }
 .badge { font-size: 14px; color: var(--ink) !important; padding: 4px 11px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); background: var(--glass); }
@@ -130,8 +139,9 @@ nav .links a:hover { color: var(--ink); text-decoration: none; }
 .slab .cells i { width: 16px; height: 16px; border-radius: 4px; background: color-mix(in srgb, var(--c) 22%, transparent);
                  border: 1px solid color-mix(in srgb, var(--c) 40%, transparent); }
 .slab .cells i.on { background: var(--c); }
-.spark { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: var(--teal-ui); box-shadow: 0 0 16px var(--teal-ui), 0 0 4px #fff;
-         left: var(--x); top: var(--y); transform: translateZ(0); animation: rise 4.2s cubic-bezier(.45, 0, .2, 1) infinite; animation-delay: var(--d); opacity: 0; }
+.spark { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: var(--teal-ui); box-shadow: 0 0 16px var(--teal-ui), 0 0 4px var(--on-dark);
+         left: var(--x); top: var(--y); transform: translateZ(0); animation: rise 4.2s cubic-bezier(.45, 0, .2, 1) infinite; animation-delay: var(--d); }
+.js .spark { opacity: 0; }
 @keyframes rise { 0% { transform: translateZ(4px); opacity: 0; } 12% { opacity: 1; } 80% { opacity: 1; } 100% { transform: translateZ(160px); opacity: 0; } }
 .stage-cap { text-align: center; font-size: 15px; color: var(--faint); margin: -18px auto 0; max-width: 46ch; }
 
@@ -167,15 +177,15 @@ h2 { font-size: clamp(32px, 4.2vw, 46px); line-height: 1.08; margin: 0 0 14px; l
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 18px; }
 @media (max-width: 560px) { .stats { grid-template-columns: 1fr; } }
 .stat { padding: 20px; border-radius: 18px; border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); }
-.stat .n { font-size: clamp(28px, 2.9vw, 40px); white-space: nowrap; font-weight: 600; line-height: 1; letter-spacing: -.02em; }
+.stat .n { font-variant-numeric: tabular-nums; font-size: clamp(28px, 2.9vw, 40px); white-space: nowrap; font-weight: 600; line-height: 1; letter-spacing: -.02em; }
 .stat .l { color: var(--muted); font-size: 14px; margin-top: 8px; }
 .chart { padding: 24px; border-radius: 20px; border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); }
 .chart h3 { margin: 0 0 4px; font-size: 18px; }
 .chart .src { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
 .row { display: grid; grid-template-columns: 150px 1fr 54px; align-items: center; gap: 12px; margin: 10px 0; font-size: 15px; }
 .row .t { height: 14px; border-radius: 99px; background: color-mix(in srgb, var(--line) 70%, transparent); overflow: hidden; }
-.row .f { height: 100%; width: 0; border-radius: 99px; background: color-mix(in srgb, var(--muted) 55%, transparent); transition: width 1.4s cubic-bezier(.2, .7, .2, 1); }
-.chart.in .f { width: var(--w); }
+.row .f { height: 100%; width: var(--w); border-radius: 99px; background: color-mix(in srgb, var(--muted) 55%, transparent); transform-origin: left; transition: transform 1.4s cubic-bezier(.2, .7, .2, 1); }
+.js .chart:not(.in) .f { transform: scaleX(0); }
 .row.us .f { background: var(--teal-ui); }
 .row.us { font-weight: 600; }
 .row .v { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -190,8 +200,8 @@ h2 { font-size: clamp(32px, 4.2vw, 46px); line-height: 1.08; margin: 0 0 14px; l
 .shot button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .shot img { aspect-ratio: 16 / 9; object-fit: cover; width: 100%; height: auto; }
 .shot .zoom { position: absolute; right: 12px; top: 12px; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
-              background: rgba(7, 13, 28, .72); border: 1px solid rgba(255, 255, 255, .16); opacity: 0; transform: translateY(-4px); transition: .25s; }
-.shot .zoom svg { width: 18px; height: 18px; stroke: #fff; fill: none; stroke-width: 2; }
+              background: var(--overlay); border: 1px solid var(--overlay-line); opacity: .85; transition: .25s; }
+.shot .zoom svg { width: 18px; height: 18px; stroke: var(--on-dark); fill: none; stroke-width: 2; }
 .shot:hover .zoom, .shot button:focus-visible .zoom { opacity: 1; transform: none; }
 figcaption { padding: 13px 16px; font-size: 15px; color: var(--muted); }
 figcaption b { color: var(--ink); font-weight: 600; }
@@ -224,10 +234,10 @@ figcaption b { color: var(--ink); font-weight: 600; }
 .vid .thumb { position: relative; display: block; overflow: hidden; }
 .vid img { aspect-ratio: 16 / 9; object-fit: cover; width: 100%; height: auto; }
 .vid.short img { aspect-ratio: 9 / 16; max-height: 360px; object-position: center; }
-.vid .dur { position: absolute; right: 8px; bottom: 8px; background: #11111b; color: #ffffff; font-size: 13px; padding: 1px 6px; border-radius: 6px; }
-.vid .play { position: absolute; inset: 0; margin: auto; width: 58px; height: 58px; border-radius: 50%; background: rgba(7, 13, 28, .6);
-             border: 1px solid rgba(255, 255, 255, .3); backdrop-filter: blur(4px); opacity: 0; transform: scale(.85); transition: .25s; }
-.vid .play::after { content: ""; position: absolute; left: 23px; top: 17px; border-left: 17px solid #fff; border-top: 12px solid transparent; border-bottom: 12px solid transparent; }
+.vid .dur { position: absolute; right: 8px; bottom: 8px; background: var(--overlay-solid); color: var(--on-dark); font-size: 13px; padding: 1px 6px; border-radius: 6px; }
+.vid .play { position: absolute; inset: 0; margin: auto; width: 58px; height: 58px; border-radius: 50%; background: var(--overlay);
+             border: 1px solid var(--overlay-line); opacity: .85; transition: .25s; }
+.vid .play::after { content: ""; position: absolute; left: 23px; top: 17px; border-left: 17px solid var(--on-dark); border-top: 12px solid transparent; border-bottom: 12px solid transparent; }
 .vid:hover .play, .vid:focus .play { opacity: 1; transform: none; }
 .vid b { padding: 0 16px; font-size: 17px; line-height: 1.3; }
 .vid .desc { padding: 0 16px; color: var(--muted); font-size: 15px; }
@@ -287,29 +297,29 @@ footer .cols { display: flex; flex-wrap: wrap; gap: 30px; justify-content: space
 footer p { margin: 6px 0; max-width: 68ch; }
 
 /* reveal on scroll */
-.reveal { opacity: 0; translate: 0 26px; transition: opacity .7s ease, translate .7s cubic-bezier(.2, .7, .2, 1), transform .35s cubic-bezier(.2, .7, .2, 1), box-shadow .35s; }
-.reveal.in { opacity: 1; translate: 0 0; }
+.js .reveal { opacity: 0; translate: 0 26px; transition: opacity .7s ease, translate .7s cubic-bezier(.2, .7, .2, 1), transform .35s cubic-bezier(.2, .7, .2, 1), box-shadow .35s; }
+.js .reveal.in { opacity: 1; translate: 0 0; }
 
 /* the viewer */
-dialog.viewer { width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh; margin: 0; padding: 0; border: 0; background: rgba(3, 7, 16, .94);
-                color: #eef3f8; overflow: hidden; }
-dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(6px); }
+dialog.viewer { width: 100%; height: 100vh; max-width: 100%; max-height: 100vh; margin: 0; padding: 0; border: 0; background: var(--viewer-bg);
+                color: var(--on-dark); overflow: hidden; }
+dialog.viewer::backdrop { background: var(--viewer-backdrop); }
 .vw-stage { position: absolute; inset: 64px 0 76px; overflow: hidden; touch-action: none; cursor: grab; }
 .vw-stage.drag { cursor: grabbing; }
 .vw-stage img { position: absolute; left: 50%; top: 50%; max-width: min(94vw, 1800px); max-height: calc(100vh - 160px); transform-origin: 0 0;
-                user-select: none; -webkit-user-drag: none; border-radius: 10px; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); background: #1e1e2e; }
+                user-select: none; -webkit-user-drag: none; border-radius: 10px; box-shadow: var(--viewer-shadow); background: var(--overlay-solid); }
 .vw-top, .vw-bot { position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
 .vw-top { top: 0; justify-content: space-between; }
 .vw-bot { bottom: 0; justify-content: center; flex-wrap: wrap; }
 .vw-cap { font-size: 16px; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vw-cap small { color: #c3c9de; margin-left: 10px; }
-.vw-btn { font: inherit; font-size: 15px; min-height: 44px; min-width: 44px; justify-content: center; color: #eef3f8; background: rgba(255, 255, 255, .08); border: 1px solid rgba(255, 255, 255, .18); border-radius: 10px;
+.vw-cap small { color: var(--on-dark-muted); margin-left: 10px; }
+.vw-btn { font: inherit; font-size: 15px; min-height: 44px; min-width: 44px; justify-content: center; color: var(--on-dark); background: var(--vw-btn); border: 1px solid var(--overlay-line); border-radius: 10px;
           padding: 8px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
-.vw-btn:hover { background: rgba(255, 255, 255, .16); text-decoration: none; }
+.vw-btn:hover { background: var(--vw-btn-hi); text-decoration: none; }
 .vw-btn svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
 .vw-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; z-index: 2; }
 .vw-prev { left: 14px; } .vw-next { right: 14px; }
-.vw-zoom { min-width: 56px; text-align: center; color: #c3c9de; font-variant-numeric: tabular-nums; }
+.vw-zoom { min-width: 56px; text-align: center; color: var(--on-dark-muted); font-variant-numeric: tabular-nums; }
 
 :root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after {
   animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -324,6 +334,15 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
   :root:not([data-motion="on"]) .spark { display: none; }
 }
 
+
+[hidden] { display: none !important; }
+.flinks { list-style: none; margin: 6px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+/* polish pass: focus and press states, balanced heads, tabular figures */
+h1, h2, h3 { text-wrap: balance; overflow-wrap: break-word; min-width: 0; }
+.stat .n, .row span:last-child { font-variant-numeric: tabular-nums; }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; transition: none; }
+.btn:active, .navbtn:active, .tab:active, .copy:active, .vw-btn:active { transform: translateY(1px); filter: brightness(.95); }
+button:disabled, .btn[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 </style>
 <noscript><style>.reveal { opacity: 1; translate: none; } .row .f { width: var(--w); }</style></noscript>
 </head>
@@ -368,9 +387,9 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
         <a class="btn" href="https://github.com/abhaymin/prastara">View on GitHub</a>
       </div>
       <div class="badges">
-        <span class="badge">Free and open source · MIT</span>
+        <span class="badge">Free, open source, MIT</span>
         <span class="badge">Written in Rust</span>
-        <span class="badge">Linux · macOS · Windows · x64 and Arm</span>
+        <span class="badge">Linux, macOS, Windows, x64, Arm</span>
       </div>
     </div>
     <div>
@@ -393,55 +412,54 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 <main id="content">
 <section id="features">
   <div class="wrap">
-    <p class="kicker reveal">What it does</p>
     <h2 class="reveal">One server on your machine, one address for every app.</h2>
     <p class="sub reveal">Your models, your data and your keys stay with you.</p>
     <div class="grid">
-      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M3 7h18M3 12h12M3 17h18"/></svg></div>
+      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h18M3 12h12M3 17h18"/></svg></div>
         <h3>Bigger than RAM <span class="tag">Rust engine</span></h3>
         <p>The weights every token uses stay in GPU memory or RAM, the hot experts are pinned in RAM, and cold experts are read
-          from the SSD only when they are picked. A 17.5 GB model runs on a 16 GB Mac at 2.5x llama.cpp's speed.</p></div>
-      <div class="card reveal" style="--c: var(--blue)"><div class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
+          from the SSD only when they are picked. A 17.5 GB model runs on a 16 GB Mac at 2.5x llama.cpp’s speed.</p></div>
+      <div class="card reveal" style="--c: var(--blue)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
         <h3>Browser use</h3>
         <p>The model drives a real browser: it scrapes tables into datasets, fills forms and asks you before it sends anything.
           From the chat, the command line, or any coding agent through MCP.</p></div>
-      <div class="card reveal" style="--c: var(--indigo)"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="8" height="6" rx="1.5"/><rect x="13" y="14" width="8" height="6" rx="1.5"/><path d="M7 10v4a2 2 0 0 0 2 2h4"/></svg></div>
+      <div class="card reveal" style="--c: var(--indigo)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="6" rx="1.5"/><rect x="13" y="14" width="8" height="6" rx="1.5"/><path d="M7 10v4a2 2 0 0 0 2 2h4"/></svg></div>
         <h3>Cluster <span class="tag">mutual TLS</span></h3>
-        <p>Pair a Mac or another PC by a 6-digit code. Workers answer requests and serve small models as extra "brains" the main
+        <p>Pair a Mac or another PC by a 6-digit code. Workers answer requests and serve small models as extra “brains” the main
           model can ask, over mutual TLS 1.3 with pinned certificates.</p></div>
-      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M8 9l-4 3 4 3M16 9l4 3-4 3M14 5l-4 14"/></svg></div>
+      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9l-4 3 4 3M16 9l4 3-4 3M14 5l-4 14"/></svg></div>
         <h3>Compatible APIs</h3>
         <p>OpenAI, Anthropic, Responses and Gemini-compatible endpoints, streaming and tools included, so existing apps connect
           with just a base URL and a key.</p></div>
-      <div class="card reveal" style="--c: var(--cyan)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg></div>
+      <div class="card reveal" style="--c: var(--cyan)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg></div>
         <h3>Coding agents</h3>
         <p>Claude Code, Codex, opencode, Qwen Code, Aider, Goose, the Gemini CLI and more, connected to your own models in
           one command.</p></div>
-      <div class="card reveal" style="--c: var(--violet)"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
+      <div class="card reveal" style="--c: var(--violet)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
         <h3>Web app</h3>
         <p>Chat with a live canvas for HTML, diagrams and Python in a sandbox; a Monitor for speed, GPUs and the queue;
           settings for everything else.</p></div>
-      <div class="card reveal" style="--c: var(--pink)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg></div>
+      <div class="card reveal" style="--c: var(--pink)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg></div>
         <h3>Workshop</h3>
         <p>Convert a Hugging Face model to GGUF, quantize it, merge a LoRA adapter, and install the result. Turn your documents
           into training data and fine-tune, sized to your machine.</p></div>
-      <div class="card reveal" style="--c: var(--blue)"><div class="ico"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M9 20h6M12 16v4M9 9l2 2 4-4"/></svg></div>
+      <div class="card reveal" style="--c: var(--blue)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M9 20h6M12 16v4M9 9l2 2 4-4"/></svg></div>
         <h3>Sandbox VM <span class="tag">Linux · KVM</span></h3>
         <p>Computer use in its own small Debian virtual machine: the agent installs and runs what it needs inside, and your
           PC is untouched. It pauses when idle and resumes in about a second.</p></div>
-      <div class="card reveal" style="--c: var(--indigo)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M5 3l14 7-6 2-2 6z"/></svg></div>
+      <div class="card reveal" style="--c: var(--indigo)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"/></svg></div>
         <h3>Computer tab <span class="tag">Linux</span></h3>
-        <p>Watch the agent's desktop live, take control with your own mouse and keyboard, and copy and paste across. Rules
+        <p>Watch the agent’s desktop live, take control with your own mouse and keyboard, and copy and paste across. Rules
           you choose decide what it may do.</p></div>
-      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+      <div class="card reveal" style="--c: var(--teal)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
         <h3>Secure by default</h3>
         <p>HTTPS and secure WebSockets with a self-signed, your own or a Tailscale certificate. API keys with limits and
           expiry, and usage per key and per model.</p></div>
-      <div class="card reveal" style="--c: var(--violet)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
+      <div class="card reveal" style="--c: var(--violet)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
         <h3>Media <span class="tag">build from source</span></h3>
         <p>Songs that sing their lyrics in 50+ languages, voices, images, video and speech to text, all on your own GPU.
           Video frames are read without ffmpeg.</p></div>
-      <div class="card reveal" style="--c: var(--cyan)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 12h4l3 8 4-16 3 8h2"/></svg></div>
+      <div class="card reveal" style="--c: var(--cyan)"><div class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h4l3 8 4-16 3 8h2"/></svg></div>
         <h3>One live connection</h3>
         <p>The web app talks to the server over one WebSocket: answers stream over it, and status, the queue and jobs are
           pushed the moment they change.</p></div>
@@ -451,9 +469,8 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section class="alt" id="ram">
   <div class="wrap">
-    <p class="kicker reveal">The engine</p>
     <h2 class="reveal">Bigger than your RAM, and still fast.</h2>
-    <p class="sub reveal">A mixture-of-experts model uses only a few of its experts for each token. Prastara's Rust engine keeps
+    <p class="sub reveal">A mixture-of-experts model uses only a few of its experts for each token. Prastara’s Rust engine keeps
       those close and leaves the rest on the SSD, so a model larger than your memory runs without swapping.</p>
     <div class="split">
       <div class="tiers">
@@ -462,14 +479,14 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
         <div class="tier reveal" style="--c: var(--blue-ui)"><div class="bar"></div><div><b>Hot experts, pinned in RAM</b>
           <span>A learned profile ranks the experts; the hot ones are pinned so the OS cannot evict them. 98% of routing lands here.</span></div></div>
         <div class="tier reveal" style="--c: var(--violet-ui)"><div class="bar"></div><div><b>Cold experts on the SSD</b>
-          <span>Read only when the router picks them, all of a step's experts at once. Prompts are grouped by expert, so each is read once per chunk.</span></div></div>
+          <span>Read only when the router picks them, all of a step’s experts at once. Prompts are grouped by expert, so each is read once per chunk.</span></div></div>
         <p class="note reveal">Hand-written SIMD kernels (AVX2 on x86, NEON on Apple silicon) give exactly the same results as the
           plain ones; tokens are checked against llama.cpp.</p>
       </div>
       <div>
         <div class="stats">
-          <div class="stat reveal"><div class="n grad">2.5x</div><div class="l">llama.cpp's generation speed, past the memory limit</div></div>
-          <div class="stat reveal"><div class="n grad">0 GB</div><div class="l">swap written (llama.cpp's default: about 98 GB)</div></div>
+          <div class="stat reveal"><div class="n grad">2.5x</div><div class="l">llama.cpp’s generation speed, past the memory limit</div></div>
+          <div class="stat reveal"><div class="n grad">0 GB</div><div class="l">swap written (llama.cpp’s default: about 98 GB)</div></div>
           <div class="stat reveal"><div class="n grad">17.5 GB</div><div class="l">model on a 16 GB Mac mini M4</div></div>
         </div>
         <div class="chart reveal" id="chart">
@@ -483,7 +500,7 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
           <div class="row us"><span>Prastara</span><div class="t"><div class="f" style="--w: 93.6%"></div></div><span class="v">16.9</span></div>
           <div class="row"><span>llama.cpp, mmap</span><div class="t"><div class="f" style="--w: 96.2%"></div></div><span class="v">17.3</span></div>
           <div class="row"><span>llama.cpp, default</span><div class="t"><div class="f" style="--w: 63.3%"></div></div><span class="v">11.4</span></div>
-          <p class="note" style="margin-top:14px">llama.cpp's Metal path ran out of GPU memory on this model. Every number is in
+          <p class="note" style="margin-top:14px">llama.cpp’s Metal path ran out of GPU memory on this model. Every number is in
             <a href="https://github.com/abhaymin/prastara/blob/main/docs/HYBRID-SPEED.md">docs/HYBRID-SPEED.md</a>.</p>
         </div>
       </div>
@@ -493,7 +510,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section id="cluster">
   <div class="wrap">
-    <p class="kicker reveal">Cluster</p>
     <h2 class="reveal">Your machines, working as one.</h2>
     <p class="sub reveal">A PC as the master, a Mac mini as a worker: paired once, then every request between them is encrypted
       both ways. Apps keep talking to one address.</p>
@@ -505,10 +521,10 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
     </div>
     <details class="textver reveal" id="cluster-text"><summary>What each machine keeps (the diagram as text)</summary>
       <p><b>Master</b> (for example the Linux PC with the big GPUs): its main API key, its certificate (node-tls.json, which is its
-        pin), and cluster-workers.json with each worker's address, pin and the key it was given. Clients only ever talk to the
+        pin), and cluster-workers.json with each worker’s address, pin and the key it was given. Clients only ever talk to the
         master; their keys are never sent on to a worker.</p>
       <p><b>Worker</b> (for example a Mac mini): its own main API key, which never leaves it; its node key and certificate; and
-        cluster-masters.json with each master's pin and only the hash of the key it gave that master. Ports: 8000 for the API,
+        cluster-masters.json with each master’s pin and only the hash of the key it gave that master. Ports: 8000 for the API,
         8443 for the cluster (TLS), 8001 for HTTPS.</p>
       <p><b>Pairing:</b> the worker shows a 6-digit code, new every 10 minutes; five wrong codes lock pairing for 10 minutes. To
         remove a worker: Settings › Cluster › Remove; its key stops working at once.</p>
@@ -528,7 +544,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section class="alt" id="screens">
   <div class="wrap">
-    <p class="kicker reveal">See it</p>
     <h2 class="reveal">Real screens, one PC.</h2>
     <p class="sub reveal">Screenshots of the web app and infographics of how it works. Select any of them to view it full screen,
       zoom in and move around.</p>
@@ -556,7 +571,7 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
       <figure class="shot reveal"><button type="button" data-view="assets/chat.webp" data-cap="Chat" data-sub="Streamed at 68 tokens per second">
         <img src="assets/chat.webp" alt="A question and its answer, streamed at 68 tokens per second" loading="lazy" width="1200" height="675">
         <span class="zoom" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M11 8v6M8 11h6"/></svg></span></button>
-        <figcaption><b>Chat.</b> Answers stream as they are written, with the model's thinking alongside.</figcaption></figure>
+        <figcaption><b>Chat.</b> Answers stream as they are written, with the model’s thinking alongside.</figcaption></figure>
       <figure class="shot reveal"><button type="button" data-view="assets/canvas.webp" data-cap="Canvas" data-sub="An HTML page the model wrote, running live">
         <img src="assets/canvas.webp" alt="A digital clock the model wrote, running in the canvas" loading="lazy" width="1200" height="675">
         <span class="zoom" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M11 8v6M8 11h6"/></svg></span></button>
@@ -584,10 +599,9 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section id="videos">
   <div class="wrap">
-    <p class="kicker reveal">Videos</p>
     <h2 class="reveal">Recorded live, made with Prastara.</h2>
     <p class="sub reveal">Demos recorded on one PC, and music, pictures and voices made with Prastara itself. They open on YouTube.</p>
-    <h3 class="vh reveal">Demos and what's new</h3>
+    <h3 class="vh reveal">Demos and what’s new</h3>
     <div class="vids">
       <a class="vid feature reveal" href="https://www.youtube.com/watch?v=ByP6i4dtRdk" target="_blank" rel="noopener"><span class="thumb"><img src="assets/videos/ByP6i4dtRdk.webp" alt="" loading="lazy" width="640" height="360"><span class="dur">2:48</span><span class="play" aria-hidden="true"></span></span>
         <b>Browser Use: Scrape Tables, Fill Forms, Ask Before Sending</b><span class="desc">A Wikipedia table saved as a dataset of 85 cities, a form filled field by field with your OK before it sends, and the same from the command line.</span><span class="sr"> (opens in a new tab)</span></a>
@@ -598,7 +612,7 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
       <a class="vid reveal" href="https://www.youtube.com/watch?v=GeH_M_lEaRI" target="_blank" rel="noopener"><span class="thumb"><img src="assets/videos/GeH_M_lEaRI.webp" alt="" loading="lazy" width="640" height="360"><span class="dur">8:50</span><span class="play" aria-hidden="true"></span></span>
         <b>This Home PC Speaks 11 Languages, Writes Code and Paints</b><span class="desc">Voices in eleven languages, code and pictures, all on one PC with no cloud.</span><span class="sr"> (opens in a new tab)</span></a>
       <a class="vid reveal" href="https://www.youtube.com/watch?v=HP4ztKaqOyo" target="_blank" rel="noopener"><span class="thumb"><img src="assets/videos/HP4ztKaqOyo.webp" alt="" loading="lazy" width="640" height="360"><span class="dur">4:06</span><span class="play" aria-hidden="true"></span></span>
-        <b>Songs That Sing Your Lyrics (v0.1.4)</b><span class="desc">Songs that follow their lyrics, native voices, MCP tool servers from the app, and the server's tools for every app.</span><span class="sr"> (opens in a new tab)</span></a>
+        <b>Songs That Sing Your Lyrics (v0.1.4)</b><span class="desc">Songs that follow their lyrics, native voices, MCP tool servers from the app, and the server’s tools for every app.</span><span class="sr"> (opens in a new tab)</span></a>
     </div>
     <h3 class="vh reveal">Made with Prastara</h3>
     <div class="vids">
@@ -613,7 +627,7 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
       <a class="vid reveal" href="https://www.youtube.com/watch?v=37CjQ2mGrWo" target="_blank" rel="noopener"><span class="thumb"><img src="assets/videos/37CjQ2mGrWo.webp" alt="" loading="lazy" width="640" height="360"><span class="dur">3:22</span><span class="play" aria-hidden="true"></span></span>
         <b>Peace and Harmony</b><span class="desc">A calm song about kindness and living as one.</span><span class="sr"> (opens in a new tab)</span></a>
       <a class="vid short reveal" href="https://www.youtube.com/shorts/dqreY5Ffk3M" target="_blank" rel="noopener"><span class="thumb"><img src="assets/videos/dqreY5Ffk3M.webp" alt="" loading="lazy" width="360" height="640"><span class="dur">0:58</span><span class="play" aria-hidden="true"></span></span>
-        <b>The Moon Woman Singing to Maven (Short)</b><span class="desc">The ballad's chorus, vertical.</span><span class="sr"> (opens in a new tab)</span></a>
+        <b>The Moon Woman Singing to Maven (Short)</b><span class="desc">The ballad’s chorus, vertical.</span><span class="sr"> (opens in a new tab)</span></a>
     </div>
     <p class="note">More on the channel: <a href="https://www.youtube.com/channel/UCFI5M2Zw-qRLO6LcNtxSYfw" target="_blank" rel="noopener">Prastara on YouTube<span class="sr"> (opens in a new tab)</span></a>.</p>
     <aside class="adslot" id="ad-main" aria-label="Sponsored"><span class="adlbl">Sponsored</span></aside>
@@ -622,7 +636,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section class="alt" id="install">
   <div class="wrap">
-    <p class="kicker reveal">Install</p>
     <h2 class="reveal">One line, any of six platforms.</h2>
     <p class="sub reveal">The installer picks the right download for your system and processor, checks its SHA-256, needs no admin
       rights, and keeps your models and settings when you update.</p>
@@ -642,7 +655,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section id="platforms">
   <div class="wrap">
-    <p class="kicker reveal">Platforms</p>
     <h2 class="reveal">Where it runs</h2>
     <p class="sub reveal">Six downloads. The server, the web app, the APIs and the Workshop work on all of them.</p>
     <div class="table-wrap reveal">
@@ -653,8 +665,8 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
           <tr><td>Rust engine</td><td>CPU (AVX2) or GPU</td><td>CPU</td><td>CPU (NEON) or GPU</td><td>CPU</td><td>CPU (AVX2) or GPU</td><td>CPU</td></tr>
           <tr><td>Browser use</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td></tr>
           <tr><td>Cluster (master or worker)</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td><td class="yes">yes</td></tr>
-          <tr><td>Computer tab</td><td class="yes">yes</td><td class="yes">yes</td><td>–</td><td>–</td><td>–</td><td>–</td></tr>
-          <tr><td>Sandbox VM</td><td class="yes">yes (KVM)</td><td>–</td><td>–</td><td>–</td><td>–</td><td>–</td></tr>
+          <tr><td>Computer tab</td><td class="yes">yes</td><td class="yes">yes</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+          <tr><td>Sandbox VM</td><td class="yes">yes (KVM)</td><td>no</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
           <tr><td>Start at sign-in</td><td>systemd</td><td>systemd</td><td>launchd</td><td>launchd</td><td>Startup</td><td>Startup</td></tr>
         </tbody>
       </table>
@@ -664,7 +676,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section class="alt" id="why">
   <div class="wrap">
-    <p class="kicker reveal">Principles</p>
     <h2 class="reveal">Built to stay yours</h2>
     <div class="pillars" style="margin-top:34px">
       <div class="pillar reveal"><b>Local first</b><span>Models run on your hardware. Nothing leaves your PC unless you send it.</span></div>
@@ -677,7 +688,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section id="name">
   <div class="wrap">
-    <p class="kicker reveal">The name</p>
     <h2 class="reveal">Why “Prastara”</h2>
     <p class="sub reveal"><b>Prastara</b> (<span lang="sa">प्रस्तर</span>) is Sanskrit for a stone or rock, and for something spread out flat: a layer, a bed, a level surface. It comes from <i>pra-</i> (“forth”) and the root <i>stṛ</i> (<span lang="sa">स्तृ</span>), “to spread, to lay out in layers”.</p>
     <p class="sub reveal">The same ancient root runs through Latin <i>sternere</i> (“to spread”), which gave English <i>stratum</i> and <i>strata</i>. Prastara is the word <i>strata</i> in its oldest form, and that is what the platform does: it lays a model out in layers across a machine, the hot parts on the GPU and the rest in memory and on disk.</p>
@@ -706,7 +716,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section class="alt" id="faq">
   <div class="wrap">
-    <p class="kicker">Questions</p>
     <h2>Prastara in short answers</h2>
     <details class="textver"><summary>What is Prastara?</summary><p>Prastara is a free, open-source AI server, written in Rust, that you run on your own PC. It gives you a web app to chat with models, OpenAI-, Anthropic-, Responses- and Gemini-compatible APIs for the apps you already use, browser and computer use for agents, a model Workshop, and a cluster of your own machines. It is MIT licensed.</p></details>
     <details class="textver"><summary>Can Prastara run a model that is bigger than my RAM?</summary><p>Yes, for mixture-of-experts models. The weights every token uses stay in GPU memory or RAM, the hot experts are pinned in RAM, and cold experts are read from the SSD only when the router picks them. A 17.5 GB model runs on a 16 GB Mac mini M4 at 2.5x llama.cpp&#x27;s generation speed, with no swap written.</p></details>
@@ -720,7 +729,6 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 
 <section id="glossary">
   <div class="wrap">
-    <p class="kicker">Glossary</p>
     <h2>Words and abbreviations on this page</h2>
     <dl class="gloss">
       <div><dt>API</dt><dd>Application programming interface: the address and rules other programs use to talk to Prastara.</dd></div>
@@ -731,14 +739,14 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
       <div><dt>GGUF</dt><dd>A file format for AI models that run on your own computer.</dd></div>
       <div><dt>GPU</dt><dd>Graphics processing unit: the graphics card, which also runs AI models fast.</dd></div>
       <div><dt>HTTPS, TLS</dt><dd>Encrypted connections. Mutual TLS means both computers prove who they are to each other.</dd></div>
-      <div><dt>KVM</dt><dd>Kernel-based virtual machine: Linux's built-in way to run a separate computer inside your computer.</dd></div>
+      <div><dt>KVM</dt><dd>Kernel-based virtual machine: Linux’s built-in way to run a separate computer inside your computer.</dd></div>
       <div><dt>LoRA</dt><dd>A small add-on that changes how a model behaves, made by fine-tuning.</dd></div>
       <div><dt>MCP</dt><dd>Model Context Protocol: a standard way for AI apps to use tools.</dd></div>
       <div><dt>MIT</dt><dd>A short open-source licence: free to use, change and share.</dd></div>
       <div><dt>Mixture of experts (MoE)</dt><dd>A model made of many experts; a router picks a few for each word.</dd></div>
-      <div><dt>RAM</dt><dd>Random-access memory: the computer's fast working memory.</dd></div>
+      <div><dt>RAM</dt><dd>Random-access memory: the computer’s fast working memory.</dd></div>
       <div><dt>SIMD</dt><dd>Single instruction, multiple data: doing the same calculation on many numbers at once.</dd></div>
-      <div><dt>SSD</dt><dd>Solid-state drive: the computer's storage disk.</dd></div>
+      <div><dt>SSD</dt><dd>Solid-state drive: the computer’s storage disk.</dd></div>
       <div><dt>Swap</dt><dd>Disk space the system uses as extra memory when RAM is full; much slower than RAM.</dd></div>
       <div><dt>Tokens per second</dt><dd>How fast a model reads or writes text; a token is about three quarters of a word.</dd></div>
       <div><dt>VM</dt><dd>Virtual machine: a separate computer running inside your computer.</dd></div>
@@ -750,16 +758,17 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
 <footer>
   <div class="wrap cols">
     <div>
-      <p><b>Prastara</b> · free and open source (MIT) · <a href="#glossary">Glossary</a></p>
+      <p><b>Prastara</b>, free and open source (MIT)</p>
+      <p><a href="#glossary">Glossary</a></p>
       <p>Designed to WCAG 2.2 AAA: 7:1 text contrast in both themes, keyboard use throughout, a pause for all motion.</p>
-      <p><a href="https://github.com/abhaymin/prastara">GitHub</a> · <a href="https://github.com/abhaymin/prastara/releases/latest">Downloads</a>
-        · <a href="https://github.com/abhaymin/prastara/issues">Report an issue</a> · <a href="https://github.com/sponsors/abhaymin">Sponsor</a></p>
+      <ul class="flinks"><li><a href="https://github.com/abhaymin/prastara">GitHub</a></li><li><a href="https://github.com/abhaymin/prastara/releases/latest">Downloads</a></li>
+        <li><a href="https://github.com/abhaymin/prastara/issues">Report an issue</a></li><li><a href="https://github.com/sponsors/abhaymin">Sponsor</a></li></ul>
     </div>
     <div>
       <p>Includes code derived from <a href="https://github.com/Niko1221/Strata">Strata</a> and
         <a href="https://github.com/VecSzn/PolyStrata">PolyStrata</a> (MIT).</p>
       <p>Coding-agent setup inspired by <a href="https://github.com/unslothai/unsloth">Unsloth</a>'s <code>unsloth start</code>.</p>
-      <p>The background image was made with Prastara's media engine.</p>
+      <p>The background image was made with Prastara’s media engine.</p>
       <p class="adline" id="ad-foot" aria-label="Sponsored"></p>
     </div>
   </div>
@@ -769,18 +778,18 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
   <div class="vw-top">
     <div class="vw-cap" id="vw-cap"></div>
     <div style="display:flex;gap:8px">
-      <a class="vw-btn" id="vw-open" href="#" target="_blank" rel="noopener" title="Open the full-size image"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg><span>Full size</span><span class="sr"> (opens in a new tab)</span></a>
-      <a class="vw-btn" id="vw-dl" href="#" download title="Download"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span>Download</span></a>
-      <button class="vw-btn" id="vw-close" type="button" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <a class="vw-btn" id="vw-open" href="#" target="_blank" rel="noopener" title="Open the full-size image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg><span>Full size</span><span class="sr"> (opens in a new tab)</span></a>
+      <a class="vw-btn" id="vw-dl" href="#" download title="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span>Download</span></a>
+      <button class="vw-btn" id="vw-close" type="button" title="Close (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
   </div>
-  <button class="vw-btn vw-nav vw-prev" id="vw-prev" type="button" title="Previous (←)" aria-label="Previous image"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-  <div class="vw-stage" id="vw-stage"><img id="vw-img" alt="" draggable="false"></div>
-  <button class="vw-btn vw-nav vw-next" id="vw-next" type="button" title="Next (→)" aria-label="Next image"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+  <button class="vw-btn vw-nav vw-prev" id="vw-prev" type="button" title="Previous (←)" aria-label="Previous image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <div class="vw-stage" id="vw-stage"><img id="vw-img" src="assets/cluster.webp" alt="" draggable="false" loading="lazy"></div>
+  <button class="vw-btn vw-nav vw-next" id="vw-next" type="button" title="Next (→)" aria-label="Next image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
   <div class="vw-bot">
-    <button class="vw-btn" id="vw-out" type="button" title="Zoom out (−)" aria-label="Zoom out"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M8 11h6"/></svg></button>
+    <button class="vw-btn" id="vw-out" type="button" title="Zoom out (−)" aria-label="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M8 11h6"/></svg></button>
     <span class="vw-zoom" id="vw-zoom">100%</span>
-    <button class="vw-btn" id="vw-in" type="button" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M11 8v6M8 11h6"/></svg></button>
+    <button class="vw-btn" id="vw-in" type="button" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M11 8v6M8 11h6"/></svg></button>
     <button class="vw-btn" id="vw-fit" type="button" title="Fit (0)">Fit</button>
     <span class="vw-zoom" id="vw-pos"></span>
   </div>
@@ -938,7 +947,7 @@ dialog.viewer::backdrop { background: rgba(3, 7, 16, .7); backdrop-filter: blur(
   const showHouse = () => {
     main.classList.add("house"); main.querySelector(".adlbl").textContent = "From Prastara";
     const a = document.createElement("a"); a.className = "house"; a.href = pick.href; a.target = "_blank"; a.rel = "noopener";
-    a.innerHTML = '<span class="hico"><svg viewBox="0 0 24 24">' + pick.ico + '</svg></span><span class="htxt"><b></b><span></span></span><span class="hgo"></span>';
+    a.innerHTML = '<span class="hico"><svg viewBox="0 0 24 24" aria-hidden="true">' + pick.ico + '</svg></span><span class="htxt"><b></b><span></span></span><span class="hgo"></span>';
     a.querySelector("b").textContent = pick.b; a.querySelector(".htxt span").textContent = pick.s; a.querySelector(".hgo").textContent = pick.go + " →";
     for (const x of main.querySelectorAll("[data-ea-publisher]")) x.remove();
     main.append(a);
