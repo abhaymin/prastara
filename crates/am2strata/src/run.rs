@@ -1172,7 +1172,8 @@ pub fn start_loop(mgr: Arc<Manager>, gen: Arc<dyn Round>, first: Started, prep: 
                         .or_else(|| crate::web_tools::TOOL_NAMES.contains(&c.name.as_str()).then(|| "web".to_string()))
                         .or_else(|| crate::experts::TOOL_NAMES.contains(&c.name.as_str()).then(|| "experts".to_string()))
                         .or_else(|| crate::code_run::TOOL_NAMES.contains(&c.name.as_str()).then(|| "sandbox".to_string()))
-                        .or_else(|| crate::browser::TOOL_NAMES.contains(&c.name.as_str()).then(|| "browser".to_string())),
+                        .or_else(|| crate::browser::TOOL_NAMES.contains(&c.name.as_str()).then(|| "browser".to_string()))
+                        .or_else(|| crate::skill_tools::is_tool(&c.name).then(|| "skills".to_string())),
                     "tool": route.as_ref().map(|(_, _, t)| t["name"].clone()).unwrap_or(json!(c.name)),
                     "arguments": c.arguments, "round": rounds}))).await;
                 let args = Value::Object(c.arguments.clone());
@@ -1389,6 +1390,12 @@ pub fn start_loop(mgr: Arc<Manager>, gen: Arc<dyn Round>, first: Started, prep: 
                         &prep.messages.iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].clone()).unwrap_or(Value::Null));
                     tokio::select! {
                         r = e.call(&args, &original_request) => r,
+                        _ = tx.closed() => return,
+                    }
+                } else if let (true, None, Some(sk)) = (crate::skill_tools::is_tool(&c.name), &route, mgr.skills.get()) {
+                    // a skill tool: the pure ones run at once; research and the workflow drive the web and browser tools
+                    tokio::select! {
+                        r = sk.call(&mgr, &c.name, &args) => r,
                         _ = tx.closed() => return,
                     }
                 } else if let Some(h) = &hub {

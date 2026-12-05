@@ -153,6 +153,8 @@ pub struct Manager {
     pub media_jobs: std::sync::OnceLock<Arc<crate::media_jobs::Jobs>>,
     /// web_search / fetch_url (web_tools.rs; set from the run config at start)
     pub web: std::sync::OnceLock<Arc<crate::web_tools::WebTools>>,
+    /// the skills and their tools (skill_tools.rs; set from the run config at start)
+    pub skills: std::sync::OnceLock<Arc<crate::skill_tools::SkillServer>>,
     /// ask_expert / the specialist models (experts.rs; set from the run config at start)
     pub experts: std::sync::OnceLock<Arc<crate::experts::Experts>>,
     /// the client profiles, for their limits inside a turn (set at start)
@@ -326,6 +328,7 @@ impl Manager {
             snapshots: Arc::new(crate::snapshots::Snapshots::open(&memory_dir)),
              media_jobs: std::sync::OnceLock::new(),
              web: std::sync::OnceLock::new(),
+             skills: std::sync::OnceLock::new(),
              experts: std::sync::OnceLock::new(),
              clients: std::sync::OnceLock::new(),
             browser: std::sync::OnceLock::new(),

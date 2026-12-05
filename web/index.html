@@ -39,6 +39,8 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-eye"/></svg>Computer</button>
     <button class="st-tab" role="tab" id="tab-btn-browser" aria-controls="view-browser" aria-selected="false" data-tab="browser">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-globe"/></svg>Browser</button>
+    <button class="st-tab" role="tab" id="tab-btn-skills" aria-controls="view-skills" aria-selected="false" data-tab="skills">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-tool"/></svg>Skills</button>
     <button class="st-tab" role="tab" id="tab-btn-settings" aria-controls="view-settings" aria-selected="false" data-tab="settings">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-settings"/></svg>Settings</button>
     <button class="st-tab" role="tab" id="tab-btn-calls" aria-controls="view-calls" aria-selected="false" data-tab="calls">
@@ -1691,6 +1693,82 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
       </div>
     </section>
 
+  <!-- ============================ Skills ============================ -->
+  <section class="view view--skills" id="view-skills" role="tabpanel" aria-labelledby="tab-btn-skills" hidden>
+    <div class="sk">
+      <div class="st-tabs sk-tabs" role="tablist" aria-label="Skills tools">
+        <button class="st-tab" role="tab" aria-selected="true" data-sk="skills">Skills</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="writing">Writing lint</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="design">Design audit</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="diagram">Diagrams</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="fetch">Fetch</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="research">Research</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="workflow">Content workflow</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="connect">Connect</button>
+      </div>
+      <div class="sk-pane" data-pane="skills">
+        <p class="muted small">Skills are instructions the server attaches to a chat or an agent run, with their tools. A request picks them with
+          <code>"strata_skills": "humanizer"</code> (a name or a list) or <code>true</code> (by topic); a client key with the set <code>skills</code> gets them by topic.</p>
+        <div class="sk-split">
+          <div class="sk-list" id="sk-list" role="list"></div>
+          <div class="st-card sk-view"><div class="cv-bar"><strong id="sk-name">Pick a skill</strong><span class="cv-spacer"></span>
+            <select class="st-input" id="sk-part" aria-label="Part" style="width:auto" hidden></select></div>
+            <p class="muted small" id="sk-meta"></p><pre class="sk-text" id="sk-text"></pre></div>
+        </div>
+      </div>
+      <div class="sk-pane" data-pane="writing" hidden>
+        <p class="muted small">Scores a text for the signs of AI-generated writing (the humanizer skill's patterns) and lists each tell with its passage.</p>
+        <textarea class="st-input" id="sk-lint-in" rows="9" placeholder="Paste the text to check"></textarea>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-lint-run">Check the writing</button><span class="muted small" id="sk-lint-score" role="status"></span></div>
+        <div id="sk-lint-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="design" hidden>
+        <p class="muted small">Checks HTML or CSS source for generic-AI design patterns (impeccable's catalog) and the Hallmark floor rules. Source only: nothing is rendered.</p>
+        <textarea class="st-input bv-code" id="sk-audit-in" rows="10" spellcheck="false" placeholder="<!doctype html> ... or CSS"></textarea>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-audit-run">Audit</button><span class="muted small" id="sk-audit-score" role="status"></span></div>
+        <div id="sk-audit-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="diagram" hidden>
+        <div class="cv-bar"><label class="small">Type <select class="st-input" id="sk-dg-type" style="width:auto"></select></label>
+          <button type="button" class="st-btn st-btn--primary" id="sk-dg-run">Render</button>
+          <a class="st-btn st-btn--secondary" id="sk-dg-open" target="_blank" rel="noopener" hidden>Open the file</a>
+          <span class="muted small" id="sk-dg-msg" role="status"></span></div>
+        <p class="muted small" id="sk-dg-about"></p>
+        <div class="sk-split sk-split--even">
+          <textarea class="st-input bv-code" id="sk-dg-spec" rows="16" spellcheck="false" aria-label="Diagram spec (JSON)"></textarea>
+          <iframe class="sk-frame" id="sk-dg-frame" title="Diagram preview" sandbox=""></iframe>
+        </div>
+      </div>
+      <div class="sk-pane" data-pane="fetch" hidden>
+        <p class="muted small">Reads a page through the server's polite fetch path: robots.txt obeyed, requests to one site spaced, an honest User-Agent, answers cached. Sites that refuse automated access are reported, never worked around.</p>
+        <div class="cv-vm__grid">
+          <label class="small">Address<input class="st-input" id="sk-f-url" placeholder="https://example.com/page" autocomplete="off"></label>
+          <label class="small">Format<select class="st-input" id="sk-f-format"><option>markdown</option><option>text</option><option>links</option><option>html</option></select></label>
+          <label class="small">CSS selector (optional)<input class="st-input" id="sk-f-sel" placeholder="article h2"></label>
+          <label class="small sk-check"><input type="checkbox" id="sk-f-adaptive"> Find it again if the site changes</label>
+        </div>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-f-run">Fetch</button><span class="muted small" id="sk-f-msg" role="status"></span></div>
+        <pre class="sk-text" id="sk-f-out"></pre>
+      </div>
+      <div class="sk-pane" data-pane="research" hidden>
+        <p class="muted small">Gathers what was published about a topic in the last days: month-scoped web searches (Reddit, Hacker News, YouTube, GitHub, news),
+          Hacker News's public API, and YouTube's API when a key is set. Chats with the <code>last30days</code> skill write the cited summary from this.</p>
+        <div class="cv-bar"><input class="st-input" id="sk-r-topic" placeholder="Topic, e.g. local LLM servers" style="flex:1;min-width:14rem">
+          <label class="small">Days <input class="st-input" id="sk-r-days" type="number" min="1" max="90" value="30" style="width:5rem"></label>
+          <button type="button" class="st-btn st-btn--primary" id="sk-r-run">Research</button></div>
+        <p class="muted small" id="sk-r-keys"></p>
+        <div id="sk-r-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="workflow" hidden>
+        <div id="sk-wf"></div>
+      </div>
+      <div class="sk-pane" data-pane="connect" hidden>
+        <p class="small">Any MCP client or coding agent gets the skills (as MCP prompts) and their tools from this server, with nothing to set up on its side.</p>
+        <pre class="bv-code small sk-text" id="sk-mcp"></pre>
+      </div>
+    </div>
+  </section>
+
   <!-- ============================ API calls ============================ -->
   <section class="view view--browser" id="view-browser" role="tabpanel" aria-labelledby="tab-btn-browser" hidden>
     <div class="bv">
@@ -1896,5 +1974,6 @@ url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/.
 <script src="web/app.js"></script>
 <script src="web/api-keys.js"></script>
 <script src="web/browser.js"></script>
+<script src="web/skills.js"></script>
 </body>
 </html>

@@ -110,9 +110,9 @@ function refreshMedia() {
   try { if (health.image_generation) loadMediaModels(); } catch (e) { /* still starting */ }
 }
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"].includes(name) ? name : "chat";
+  tab = ["chat", "images", "monitor", "workshop", "computer", "browser", "skills", "settings", "calls"].includes(name) ? name : "chat";
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["chat", "images", "monitor", "workshop", "computer", "browser", "skills", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
   // after app.js has finished loading (the Computer code is further down the file)
   queueMicrotask(() => { if (tab === "computer") { vmShow(); cvConnect(); } else { cvDisconnect(); vmShow(); } });
   if (tab === "images") { $("img-prompt").focus(); refreshMedia(); }
@@ -122,6 +122,7 @@ function showTab(name) {
   if (tab === "calls") refreshCalls();
   if (tab === "workshop") loadWorkshop();
   if (window.browserTab) window.browserTab(tab === "browser");
+  if (window.skillsTab) window.skillsTab(tab === "skills");
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);

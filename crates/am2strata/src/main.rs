@@ -65,6 +65,9 @@ mod structured;
 mod unsloth;
 mod web;
 mod web_tools;
+mod skill_tools;
+mod skills_api;
+mod workflow_tools;
 
 use anyhow::{bail, Context, Result};
 use axum::http::{HeaderMap, StatusCode};
@@ -568,6 +571,7 @@ async fn main() -> Result<()> {
     state.media_jobs.resume(unfinished);
     let _ = mgr.media_jobs.set(state.media_jobs.clone());
     let _ = mgr.web.set(Arc::new(web_tools::WebTools::from_config(&first.cfg.rest)));
+    let _ = mgr.skills.set(Arc::new(skill_tools::SkillServer::from_config(&first.cfg.rest, expand(&args.data_dir))));
     // the specialist models the main model consults (ask_expert); a bad entry is skipped with a warning above. Our own listen
     // address lets call() refuse an expert whose url points back at us (it would wait for this chat's own GPU turn and hang).
     // The cluster lets a worker-form expert reach its paired worker over that worker's pinned mutual-TLS client at call time.
@@ -657,6 +661,12 @@ async fn main() -> Result<()> {
         .route("/api/datasets", get(browser_api::datasets_list).post(browser_api::datasets_post))
         .route("/api/datasets/{name}", get(browser_api::dataset_get).delete(browser_api::dataset_delete))
         .route("/v1/mcp/browser", post(browser_api::mcp))
+        .route("/api/skills", get(skills_api::list))
+        .route("/api/skills/call", post(skills_api::call))
+        .route("/api/skills/diagrams/{file}", get(skills_api::diagram))
+        .route("/api/skills/{name}", get(skills_api::get))
+        .route("/api/web/fetch", post(skills_api::web_fetch))
+        .route("/v1/mcp/skills", post(skills_api::mcp))
         .route("/api/cache/snapshots/clear", post(web::clear_snapshots))
         .route("/api/models/{id}", axum::routing::delete(model_remove::remove))
         .route("/api/models/{id}/removal", get(model_remove::removal))

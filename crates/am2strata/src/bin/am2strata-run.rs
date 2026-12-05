@@ -34,6 +34,8 @@ mod eval_run;
 mod bin_media;
 #[path = "../bin_ops.rs"]
 mod bin_ops;
+#[path = "../bin_skills.rs"]
+mod bin_skills;
 
 use clap::{Args, Parser, Subcommand};
 use std::io::{Read, Write};
@@ -543,6 +545,42 @@ enum Cmd {
         query: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// the skills from a terminal (the Skills tab): list | show <name> [--part p] | lint <file|-> | audit <page.html|.css>
+    /// | diagram <spec.json> --out f.html | types | call <tool> '<json>'. list..types run here with no server; call uses the server
+    Skills {
+        #[command(flatten)]
+        o: bin_skills::SkillsOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// read a page through the server's polite fetch path (robots.txt obeyed, rate-limited, cached):
+    /// fetch <url> [--format text|markdown|html|links] [--selector css] [--adaptive] [--max-chars N]
+    Fetch {
+        #[command(flatten)]
+        o: bin_skills::FetchOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// what was published about a topic in the last days, dated and linked (the last30days skill's tool, on the server):
+    /// research "topic" [--days 30] [--max-items 25] [--json]
+    Research {
+        #[command(flatten)]
+        o: bin_skills::ResearchOpts,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -1107,6 +1145,9 @@ fn main() -> ExitCode {
             bin_ops::clients_cmd(bin_ops::ClientsOpts { action, values, name, tools, expires, requests_per_day, tokens_per_day, models, json }, url, api_key, &models_dir),
         Cmd::Memory { action, values, query, json, url, api_key, models_dir } =>
             bin_ops::memory_cmd(bin_ops::MemoryOpts { action, values, query, json }, url, api_key, &models_dir),
+        Cmd::Skills { o, url, api_key, models_dir } => bin_skills::skills_cmd(o, url, api_key, &models_dir),
+        Cmd::Fetch { o, url, api_key, models_dir } => bin_skills::fetch_cmd(o, url, api_key, &models_dir),
+        Cmd::Research { o, url, api_key, models_dir } => bin_skills::research_cmd(o, url, api_key, &models_dir),
         Cmd::MediaPull { model, data_dir } => media_pull(&model, &expand_path(&data_dir)),
         Cmd::GgufStackExperts { input, out } => done(strata_pack::stack_experts::run(&strata_pack::stack_experts::Options {
             input: expand_path(&input), output: expand_path(&out) })),
