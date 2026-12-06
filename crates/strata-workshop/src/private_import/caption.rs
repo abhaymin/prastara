@@ -21,6 +21,8 @@
 //! What passes is a row of `drishti.jsonl` in exactly the import's format (the image path relative to the dataset
 //! folder, `"private": true`), merged with the rows already there. `drishti-captions.json` (0600) keeps which pictures
 //! are done (hashes and outcomes only), so a stopped run resumes where it stopped and a second run asks nothing again.
+//! Pictures that stay in the dataset but get no pair (an `uncertain` age above all) are listed in `drishti-refused.csv`
+//! (`sha256,file,reason`), so the owner can see which ones were kept out; deleted pictures are not listed.
 //! The card gets a "Drishti captions" section with counts only.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +39,9 @@ use crate::private_data::{self as pd, Blocklist};
 
 /// The resume state in the dataset folder: which pictures are done (by hash), and the counts.
 pub const STATE: &str = "drishti-captions.json";
+/// The pictures kept in the dataset but left out of Drishti (an age not assessed as adult, a real person, a failed
+/// check, …), one row each: `sha256,file,reason` (0600, rewritten whole after each picture).
+pub const REFUSED: &str = "drishti-refused.csv";
 const LOCK: &str = ".drishti-captions.lock";
 const CARD_BEGIN: &str = "<!-- drishti-captions -->";
 const CARD_END: &str = "<!-- /drishti-captions -->";
@@ -302,7 +307,24 @@ impl Run {
         } else {
             write_atomic(&dir.join(DRISHTI), self.rows.iter().map(|r| format!("{r}\n")).collect::<String>().as_bytes())?;
         }
+        write_atomic(&dir.join(REFUSED), self.refused_csv().as_bytes())?;
         write_atomic(&dir.join(STATE), serde_json::to_string_pretty(&self.state)?.as_bytes())
+    }
+
+    /// The kept-but-refused pictures as CSV: still in the manifest, done, not paired and not deleted.
+    fn refused_csv(&self) -> String {
+        let files: BTreeMap<String, String> = manifest_images(&self.manifest).into_iter().map(|p| (p.sha, p.file)).collect();
+        let mut out = String::from("sha256,file,reason\n");
+        for (sha, o) in &self.state.done {
+            if o == outcome::PAIRED || outcome::deletes(o) {
+                continue;
+            }
+            if let Some(f) = files.get(sha) {
+                // the hash is hex, the file `files/<hex>.<alnum>` and the reason an outcome name: nothing to quote
+                out.push_str(&format!("{sha},{f},{o}\n"));
+            }
+        }
+        out
     }
 
     fn card(&self, stopped: Option<&str>) -> Result<()> {
@@ -635,6 +657,11 @@ mod tests {
         assert!(sc.set().join(format!("files/{}.png", sha(GREEN))).is_file(), "an uncertain age drops the pair; the picture passed the import");
         assert!(!sc.set().join(format!("files/{}.png", sha(GREY))).exists(), "a minor answer deletes the picture");
         assert!(rows(&sc).iter().all(|v| v["images"][0] == format!("files/{}.png", sha(BLUE))));
+        let csv = std::fs::read_to_string(sc.set().join(REFUSED)).unwrap();
+        assert_eq!(csv, format!("sha256,file,reason\n{0},files/{0}.png,{1}\n", sha(GREEN), outcome::AGE_NOT_ADULT),
+            "only the kept-but-refused picture is listed; the deleted one is not");
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(sc.set().join(REFUSED)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

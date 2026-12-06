@@ -275,7 +275,9 @@ What it does:
   installed refuses the run before any picture is sent.
 - **Output.** `drishti.jsonl` in the import's own format (`files/<sha256>.<ext>`, `"private": true`), merged with the
   pairs there (a picture already paired is not described again), written whole (0600); `drishti-captions.json`
-  (0600; hashes and outcomes only) makes a stopped run resume and a second run ask nothing. The card gets a
+  (0600; hashes and outcomes only) makes a stopped run resume and a second run ask nothing. `drishti-refused.csv`
+  (0600; `sha256,file,reason`) lists the pictures kept in the dataset but left out of Drishti (an `uncertain` age, a
+  real person, a failed check); deleted pictures are not listed. The card gets a
   "Drishti captions" section (pictures, described, pairs, deleted, left out by reason; never a caption). The audit
   log gets `caption_start`, `delete` / `caption_blocked` (hash and reason), `caption_done` / `caption_stopped`.
 - Limits: tags are not made into extra rows; the 1 % minor share is not applied to captioning (each flag deletes its
