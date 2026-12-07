@@ -163,6 +163,10 @@ enum Cmd {
     /// | loop <hf-folder> 12..24x2 (a looped copy: blocks 12-23 run twice, behind gates that start closed)
     /// | upcycle <hf-folder> 10x1 (a mixture of 10 experts, top-1, that starts as its base; train it, then export-moe)
     /// | export-moe <upcycled-folder> [<adapter>] [--type q4_k] [--pack] (the real qwen3moe GGUF, quantized as it is written)
+    /// | branch <hf-folder> --data d.jsonl [--hours 2] [--gate-suite s.json] (Growing Mula: a native MXFP4 feed-forward LoRA on the root)
+    /// | heal <hf-folder> --data d.jsonl [--merged <folder>] (the root itself made native MXFP4)
+    /// | merge-branches <root> --branch a --branch b [--top-k 2] [--root-expert] (a qwen3moe GGUF, MXFP4 experts, router from centroids)
+    /// | grow <mula.gguf> --root <root> --branch c (one more expert; the others' bytes stay as they are)
     /// | abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto] [--check 8] (a private copy)
     /// | datagen [<doc>] --source <doc> --recipe qa|chat|instruct|code|indic|translate --count 100 | upload <file>
     /// | dataset <jsonl> | library [<search>] | library-init <recipe>
@@ -1646,6 +1650,50 @@ struct DatagenOpts {
     /// train: no adapters in the bottom N blocks (Soup's freeze_layers)
     #[arg(long)]
     freeze_bottom: Option<u64>,
+    /// branch, heal, train: train the feed-forward as it ships, mxfp4 (the default of branch and heal) or none
+    #[arg(long)]
+    native: Option<String>,
+    /// branch, heal, train: a time budget in hours; the steps are sized from a measured one and the run stops cleanly
+    #[arg(long)]
+    hours: Option<f64>,
+    /// branch, heal, train: a regress suite run on the root first, at --gate-at of the steps (0.05) and at the end; a
+    /// domain worse than the root's beyond its 95 % interval stops the run
+    #[arg(long)]
+    gate_suite: Option<String>,
+    #[arg(long)]
+    gate_at: Option<f64>,
+    /// branch: the expert's name in the merge (default: the output folder's name), and train attention too
+    #[arg(long)]
+    branch_name: Option<String>,
+    #[arg(long)]
+    attention: bool,
+    /// heal: the merged, native root folder
+    #[arg(long)]
+    merged: Option<String>,
+    /// merge-branches: a branch adapter folder (repeat it); grow: the new branch
+    #[arg(long = "branch")]
+    branches: Vec<String>,
+    /// merge-branches: each branch's data for its router centroid, in --branch order (default: what each recorded);
+    /// grow: the new branch's
+    #[arg(long)]
+    branch_data: Vec<String>,
+    /// grow: the dense root folder the branches trained on
+    #[arg(long)]
+    root: Option<String>,
+    /// merge-branches: keep the root as an expert too, its centroid from --root-data (default: the branches' mean)
+    #[arg(long)]
+    root_expert: bool,
+    #[arg(long)]
+    root_data: Option<String>,
+    /// merge-branches, grow: experts per token (2 by default)
+    #[arg(long)]
+    top_k: Option<u64>,
+    /// merge-branches: attention and embeddings as bf16 (default), f16 or f32
+    #[arg(long)]
+    dense_type: Option<String>,
+    /// merge-branches, grow: rows of each branch's data the router centroid is measured on (256)
+    #[arg(long)]
+    centroid_rows: Option<u64>,
 }
 
 /// `am2strata-run workshop ...`: the server's /v1/workshop API, as the Workshop tab uses it.
@@ -1707,6 +1755,45 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 const USE: &str = "export-moe <upcycled-folder> [<adapter-folder>] [--type q4_k|q8_0|f16|f32] [--pack]";
                 serde_json::json!({"kind": "export-moe", "input": abs(first.clone().ok_or(USE)?), "adapter": second.clone().map(abs),
                                    "type": ty.clone(), "pre_tokenizer": pre, "output": out.clone().map(abs), "pack": dg.pack})
+            }
+            "branch" | "heal" => {
+                const USE: &str = "branch|heal <hf-folder> --data train.jsonl [--hours 2] [--native mxfp4|none] [--gate-suite suite.json] \
+                                   [--gate-at 0.05] [--branch-name N] [--attention] [--merged <folder>] [--devices cuda:0] (and train's settings)";
+                let mut b = serde_json::json!({"kind": action, "model": abs(first.clone().ok_or(USE)?), "data": abs(dg.prompts.clone().ok_or(USE)?),
+                                   "devices": dg.devices.clone(), "rank": dg.rank, "epochs": dg.epochs, "lr": dg.lr, "max_steps": dg.max_steps,
+                                   "max_len": dg.max_len, "base_dtype": dg.base_dtype.clone(), "gradient_checkpointing": dg.gradient_checkpointing,
+                                   "stream_layers": dg.stream_layers.clone(), "stream_buffers": dg.stream_buffers,
+                                   "native": dg.native.clone(), "hours": dg.hours, "gate_suite": dg.gate_suite.clone().map(abs),
+                                   "gate_at": dg.gate_at, "output": out.clone().map(abs)});
+                if action == "branch" {
+                    b["branch_name"] = serde_json::json!(dg.branch_name.clone());
+                    if dg.attention { b["attention"] = serde_json::json!(true); }
+                } else {
+                    b["merged"] = serde_json::json!(dg.merged.clone().map(abs));
+                }
+                b
+            }
+            "merge-branches" => {
+                const USE: &str = "merge-branches <root-hf-folder> --branch <adapter> [--branch …] [--branch-data d.jsonl …] [--top-k 2] \
+                                   [--root-expert [--root-data d.jsonl]] [--dense-type bf16|f16|f32] [--centroid-rows 256] [--devices cuda:0]";
+                if dg.branches.is_empty() {
+                    return Err(USE.into());
+                }
+                let data = if dg.branch_data.is_empty() { serde_json::Value::Null } else {
+                    serde_json::json!(dg.branch_data.iter().cloned().map(abs).collect::<Vec<_>>())
+                };
+                serde_json::json!({"kind": "merge-branches", "root": abs(first.clone().ok_or(USE)?),
+                                   "branches": dg.branches.iter().cloned().map(abs).collect::<Vec<_>>(), "data": data,
+                                   "top_k": dg.top_k, "root_expert": dg.root_expert, "root_data": dg.root_data.clone().map(abs),
+                                   "dense_type": dg.dense_type.clone(), "pre_tokenizer": pre, "centroid_rows": dg.centroid_rows,
+                                   "devices": dg.devices.clone(), "output": out.clone().map(abs)})
+            }
+            "grow" => {
+                const USE: &str = "grow <mula.gguf> --root <root-hf-folder> --branch <adapter> [--branch-data d.jsonl] [--top-k 2] [--centroid-rows 256]";
+                let branch = match dg.branches.as_slice() { [b] => abs(b.clone()), _ => return Err(format!("grow adds one --branch\n{USE}")) };
+                serde_json::json!({"kind": "grow", "input": abs(first.clone().ok_or(USE)?), "root": abs(dg.root.clone().ok_or(USE)?),
+                                   "branch": branch, "data": dg.branch_data.first().cloned().map(abs), "top_k": dg.top_k,
+                                   "centroid_rows": dg.centroid_rows, "devices": dg.devices.clone(), "output": out.clone().map(abs)})
             }
             "pack" => {
                 const USE: &str = "pack <gguf> [--name N] [--display-name D] [--out m.kosha] [--mmproj p.gguf] [--profile f.strp] [--defaults d.json] [--no-install] [--overwrite]";
@@ -1926,7 +2013,7 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 for l in j["log"].as_array().into_iter().flatten() { println!("  {}", l.as_str().unwrap_or("")); }
                 return Ok(());
             }
-            other => return Err(format!("unknown action {other:?}: convert, quantize, merge, strata, pack, export-moe, datagen, clean, upload, dataset, jobs, job, cancel, files")),
+            other => return Err(format!("unknown action {other:?}: convert, quantize, merge, strata, pack, export-moe, branch, heal, merge-branches, grow, datagen, clean, upload, dataset, jobs, job, cancel, files")),
         };
         let mut body = body;
         if let Some(n) = &dg.node {
