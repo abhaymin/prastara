@@ -396,6 +396,14 @@ if [ "$1" = "--json" ] && { [ "$2" = "upcycle" ] || [ "$2" = "export-moe" ]; }; 
   fi
   exit 0
 fi
+if [ "$1" = "--json" ] && { [ "$2" = "branch" ] || [ "$2" = "heal" ] || [ "$2" = "merge-branches" ] || [ "$2" = "grow" ]; }; then
+  echo "$@" > "$here/$2-args.txt"
+  out=""; prev=""
+  for a in "$@"; do { [ "$prev" = "--out" ] || [ "$prev" = "--merged" ]; } && out="$a"; prev="$a"; done
+  mkdir -p "$(dirname "$out")"; echo x > "$out"
+  echo "{\"event\":\"done\",\"output\":\"$out\",\"kind\":\"gguf\",\"bytes\":2,\"seconds\":0.1}"
+  exit 0
+fi
 if [ "$1" = "--json" ] && { [ "$2" = "regress" ] || [ "$2" = "grade-train" ]; }; then
   echo "$@" > "$here/$2-args.txt"
   printf '%s\n%s\n' "$AM2STRATA_URL" "$AM2STRATA_API_KEY" > "$here/$2-env.txt"
@@ -1552,4 +1560,109 @@ fn private_imports_are_confirmed_and_their_quarantine_is_refused_everywhere() {
     assert_eq!(c, 200, "{d}");
     assert!(std::fs::read_to_string(tools.join("discard-args.txt")).unwrap().contains("--id set-1"));
     assert_eq!(s.post("/v1/workshop/private-imports/..%2Fx/discard", &json!({})).0, 400);
+}
+
+/// Growing Mula from the Workshop: branch and heal are train requests with their own fields (native, hours, the gate
+/// suite, the branch's name, attention), merge-branches takes the root and its branch adapters (each with its data),
+/// grow a merged file and one more branch; what the command would refuse is refused by the server first.
+#[cfg(unix)]
+#[test]
+fn growing_mula_jobs_check_their_inputs_and_reach_the_command() {
+    let tools = std::env::temp_dir().join(format!("am2-ws-mula-{}", std::process::id()));
+    let exe = fake_datagen(&tools);
+    let s = Server::start(&[Model::default()], &[ids("hi")], json!({"env": {"AM2STRATA_WORKSHOP_EXE": exe}}));
+    let ws = s.dir.join("workshop");
+    let root = ws.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("config.json"), r#"{"model_type": "qwen3", "num_hidden_layers": 4, "hidden_size": 32, "intermediate_size": 64}"#).unwrap();
+    let data = ws.join("datasets/code.jsonl");
+    std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+    std::fs::write(&data, "{}\n").unwrap();
+    let suite = ws.join("gate/suite.json");
+    std::fs::create_dir_all(suite.parent().unwrap()).unwrap();
+    std::fs::write(ws.join("gate/held.jsonl"), "{}\n").unwrap();
+    std::fs::write(&suite, r#"{"name": "gate", "tests": [{"kind": "loss", "data": "held.jsonl"}]}"#).unwrap();
+    let branch = |name: &str, extra: &str| {
+        let d = ws.join(format!("branches/{name}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("adapter_config.json"), format!(r#"{{"r": 8, "prastara_branch": {{"name": "{name}", "data": "{}"}}{extra}}}"#, data.display())).unwrap();
+        std::fs::write(d.join("adapter_model.safetensors"), "x").unwrap();
+        d
+    };
+    let (a, b) = (branch("code", ""), branch("maths", ""));
+    let moe = branch("moe", r#", "prastara_moe": {"experts": 4, "top_k": 2}"#);
+    let twin = ws.join("branches/twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::copy(a.join("adapter_config.json"), twin.join("adapter_config.json")).unwrap();
+    std::fs::write(twin.join("adapter_model.safetensors"), "x").unwrap();
+    let br = |extra: Value| { let mut v = json!({"kind": "branch", "model": root, "data": data}); for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); } v };
+    let mb = |extra: Value| { let mut v = json!({"kind": "merge-branches", "root": root, "branches": [a, b]}); for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); } v };
+    for (bad, why) in [
+        (br(json!({"hours": 0})), "no time"),
+        (br(json!({"hours": "six"})), "hours not a number"),
+        (br(json!({"native": "nvfp4"})), "an unknown native format"),
+        (br(json!({"gate_at": 0.1})), "a gate place without a suite"),
+        (br(json!({"gate_suite": suite, "gate_at": 1.5})), "a gate place past the end"),
+        (br(json!({"gate_suite": "/etc/suite.json"})), "a suite outside the Workshop"),
+        (br(json!({"branch_name": "a b"})), "a name with a space"),
+        (br(json!({"branch_name": "root"})), "the root expert's name"),
+        (br(json!({"attention": "yes"})), "attention not a bool"),
+        (json!({"kind": "heal", "model": root, "data": data, "branch_name": "x"}), "a branch's field on heal"),
+        (json!({"kind": "heal", "model": root, "data": data, "merged": "/tmp/healed"}), "a healed root outside"),
+        (mb(json!({"branches": []})), "no branches"),
+        (mb(json!({"top_k": 3})), "top-k above the experts"),
+        (mb(json!({"branches": [a, moe]})), "an upcycled model's adapter"),
+        (mb(json!({"branches": [a, twin]})), "two branches of one name"),
+        (mb(json!({"branches": [a, root]})), "not an adapter"),
+        (mb(json!({"data": [data]})), "one data file for two branches"),
+        (mb(json!({"data": [data, "/etc/x.jsonl"]})), "data outside the Workshop"),
+        (mb(json!({"root_data": data})), "root data without the root expert"),
+        (mb(json!({"dense_type": "q4_k"})), "an unknown dense type"),
+        (mb(json!({"output": ws.join("m.bin")})), "an output that is no .gguf"),
+        (mb(json!({"devices": "cuda:x"})), "bad devices"),
+        (mb(json!({"root": a})), "a root that is no model"),
+        (json!({"kind": "grow", "input": root, "root": root, "branch": b}), "an input that is no .gguf"),
+    ] {
+        let (code, e) = s.post("/v1/workshop/jobs", &bad);
+        assert_eq!(code, 400, "{why}: {e}");
+    }
+    // a branch: the train fields, the gate and the branch's own
+    let (code, j) = s.post("/v1/workshop/jobs", &br(json!({"hours": 6.5, "gate_suite": suite, "gate_at": 0.1, "branch_name": "code", "attention": true, "rank": 16})));
+    assert_eq!(code, 202, "{j}");
+    let done = wait_state(&s, j["id"].as_u64().unwrap(), "done");
+    let out = done["result"]["output"].as_str().unwrap().to_string();
+    assert!(out.ends_with("/workshop/branches/root-code"), "{out}");
+    let args = std::fs::read_to_string(tools.join("branch-args.txt")).unwrap();
+    for want in ["--rank 16", "--hours 6.5", &format!("--gate-suite {}", suite.display()), "--gate-at 0.1", "--branch-name code", "--attention", &format!("--out {out}")] {
+        assert!(args.contains(want), "{want}: {args}");
+    }
+    // heal: the adapter in adapters/, the healed root beside the models
+    let (code, j) = s.post("/v1/workshop/jobs", &json!({"kind": "heal", "model": root, "data": data, "native": "mxfp4"}));
+    assert_eq!(code, 202, "{j}");
+    let done = wait_state(&s, j["id"].as_u64().unwrap(), "done");
+    assert!(done["result"]["output"].as_str().unwrap().ends_with("/workshop/root-healed"), "{done}");
+    let args = std::fs::read_to_string(tools.join("heal-args.txt")).unwrap();
+    assert!(args.contains("--native mxfp4") && args.contains("--merged ") && args.contains("/workshop/adapters/root-heal-code"), "{args}");
+    // merge-branches: each branch with the data its config records
+    let (code, j) = s.post("/v1/workshop/jobs", &mb(json!({"root_expert": true, "top_k": 3, "dense_type": "f32", "centroid_rows": 64})));
+    assert_eq!(code, 202, "{j}");
+    let done = wait_state(&s, j["id"].as_u64().unwrap(), "done");
+    let merged = done["result"]["output"].as_str().unwrap().to_string();
+    assert!(merged.ends_with("/workshop/root-mula3.gguf"), "{merged}");
+    let args = std::fs::read_to_string(tools.join("merge-branches-args.txt")).unwrap();
+    for want in [format!("--branch {} --data {}", a.display(), data.display()), format!("--branch {} --data {}", b.display(), data.display()),
+                 "--top-k 3".into(), "--root-expert".into(), "--dense-type f32".into(), "--centroid-rows 64".into()] {
+        assert!(args.contains(&want), "{want}: {args}");
+    }
+    let (code, _) = s.post("/v1/workshop/jobs", &mb(json!({"root_expert": true, "top_k": 3})));
+    assert_eq!(code, 400, "the merged file exists: never written over");
+    // grow: the merged file, the root and one more branch
+    let c = branch("chem", "");
+    let (code, j) = s.post("/v1/workshop/jobs", &json!({"kind": "grow", "input": merged, "root": root, "branch": c, "top_k": 2}));
+    assert_eq!(code, 202, "{j}");
+    let done = wait_state(&s, j["id"].as_u64().unwrap(), "done");
+    assert!(done["result"]["output"].as_str().unwrap().ends_with("/workshop/root-mula3-grown.gguf"), "{done}");
+    let args = std::fs::read_to_string(tools.join("grow-args.txt")).unwrap();
+    assert!(args.contains(&format!("grow {merged} --root {} --branch {} --data {}", root.display(), c.display(), data.display())) && args.contains("--top-k 2"), "{args}");
+    let _ = std::fs::remove_dir_all(&tools);
 }

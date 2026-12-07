@@ -79,6 +79,17 @@
 //!     `"rank"`?, `"passes"`?, `"devices"`?, `"engine_gguf"`?, `"engine_args"`? (as for regress: the starting model's
 //!     samples), `"output"`? (a folder; default `grade-train/<model>-<data>`) — rounds of
 //!     sampling, grading, best-of-N fine-tuning and the suite, promoting an adapter only when nothing regressed
+//!   - Growing Mula (Branch-Train-MiX, natively MXFP4). train also takes `"native"`? ("mxfp4" | "none"), `"hours"`?
+//!     (a time budget, 0.01 to 1000), `"gate_suite"`? (a regress suite .json, its data inside the Workshop's folders)
+//!     and `"gate_at"`? (0 to 1). branch: a train request run as `branch` (the feed-forward, natively MXFP4 by
+//!     default; `"attention"`? true adds q/k/v/o; `"branch_name"`? names the expert; default output
+//!     `branches/<model>-<data>`). heal: a train request run as `heal`, with `"merged"`? (the healed root's folder;
+//!     default `<model>-healed`). merge-branches: `"root"` (the dense HF folder), `"branches"` (adapter folders, one per
+//!     expert), `"top_k"`?, `"root_expert"`?, `"root_data"`?, `"data"`? (one .jsonl per branch; default the data each
+//!     branch's config records), `"centroid_rows"`?, `"dense_type"`? (bf16 | f16 | f32), `"devices"`?,
+//!     `"pre_tokenizer"`?, `"output"`? (a .gguf; default `<root>-mula<K>.gguf`). grow: `"input"` (a merged Mula .gguf),
+//!     `"root"`, `"branch"`, `"data"`?, `"top_k"`?, `"devices"`?, `"output"`? (default `<input>-grown.gguf`). A branch,
+//!     heal or GPU merge takes the GPUs as training does
 //! - `POST /v1/workshop/uploads?name=notes.pdf` (the file as the body) saves a document into `<data>/workshop/uploads`.
 //! - `GET /v1/workshop/dataset?path=…&offset=&limit=` pages through a dataset's records (with its card);
 //!   `POST /v1/workshop/dataset` `{"path", "remove": [i, …], "replace": {"i": record}}` edits it in place.
@@ -112,8 +123,8 @@ mod private_import;
 pub use private_import::{discard_post as private_import_discard_post, in_quarantine, list_get as private_imports_get,
                          probe_post as private_import_probe_post};
 
-const KINDS: [&str; 15] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata", "pack", "datagen", "clean", "regress", "grade-train",
-                           "refusal-check"];
+const KINDS: [&str; 19] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata", "pack", "datagen", "clean", "regress", "grade-train",
+                           "refusal-check", "branch", "heal", "merge-branches", "grow"];
 
 /// The job kinds `POST /v1/workshop/estimate` estimates with their own command's `--estimate` (train uses `profile`).
 const ESTIMATED: [&str; 3] = ["abliterate", "upcycle", "export-moe"];
@@ -526,8 +537,98 @@ impl Workshop {
         }
         a.extend(Self::layer_args(req)?);
         a.extend(Self::run_args(req)?);
+        a.extend(self.mula_train_args(req)?);
         if let Some(r) = s("resume") {
             a.extend(["--resume".into(), self.allowed(r, true)?.display().to_string()]);
+        }
+        Ok(a)
+    }
+
+    /// Growing Mula's part of a training request: `native` ("mxfp4" or "none"), `hours` (a time budget), `gate_suite`
+    /// (a regress suite whose data files are inside the Workshop's folders) with `gate_at` (a share of the steps).
+    fn mula_train_args(&self, req: &Value) -> Result<Vec<String>, String> {
+        let mut a = Vec::new();
+        match &req["native"] {
+            Value::Null => {}
+            Value::String(n) if ["mxfp4", "none"].contains(&n.as_str()) => a.extend(["--native".into(), n.clone()]),
+            _ => return Err("\"native\" is mxfp4 or none".into()),
+        }
+        match &req["hours"] {
+            Value::Null => {}
+            v => {
+                let h = v.as_f64().filter(|h| (0.01..=1000.0).contains(h)).ok_or("\"hours\" is a number from 0.01 to 1000")?;
+                a.extend(["--hours".into(), h.to_string()]);
+            }
+        }
+        if let Some(g) = req["gate_suite"].as_str().filter(|g| !g.is_empty()) {
+            a.extend(["--gate-suite".into(), self.suite_path(g)?.display().to_string()]);
+        } else if !req["gate_suite"].is_null() && req["gate_suite"] != "" {
+            return Err("\"gate_suite\" is the path of a suite .json".into());
+        }
+        match &req["gate_at"] {
+            Value::Null => {}
+            v => {
+                if a.iter().all(|x| x != "--gate-suite") {
+                    return Err("\"gate_at\" needs \"gate_suite\"".into());
+                }
+                let g = v.as_f64().filter(|g| *g > 0.0 && *g < 1.0).ok_or("\"gate_at\" is a share of the steps between 0 and 1")?;
+                a.extend(["--gate-at".into(), g.to_string()]);
+            }
+        }
+        Ok(a)
+    }
+
+    /// A branch name as the merge records it: letters, digits, `-`, `_` and `.`, at most 64.
+    fn branch_name(n: &str) -> Result<String, String> {
+        if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || n == "root" {
+            return Err("\"branch_name\" is up to 64 letters, digits, '-', '_' or '.' (not \"root\")".into());
+        }
+        Ok(n.to_string())
+    }
+
+    /// A branch adapter folder for merge-branches and grow: an adapter_config.json of a plain LoRA on a dense root.
+    fn branch_adapter(&self, p: &str) -> Result<(PathBuf, Value), String> {
+        let a = self.allowed(p, true)?;
+        let ac: Value = std::fs::read_to_string(a.join("adapter_config.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or_else(|| format!("{} has no adapter_config.json: a branch is the folder a branch (or train) job wrote", a.display()))?;
+        if !ac["prastara_moe"].is_null() {
+            return Err(format!("{}: an upcycled model's adapter; a branch is a LoRA on the dense root", a.display()));
+        }
+        if !a.join("adapter_model.safetensors").exists() {
+            return Err(format!("{} has no adapter_model.safetensors", a.display()));
+        }
+        Ok((a, ac))
+    }
+
+    /// A branch's centroid data: the request's, else what its config records, inside the Workshop's folders.
+    fn branch_data(&self, given: Option<&str>, ac: &Value, dir: &Path) -> Result<PathBuf, String> {
+        let d = given.or_else(|| ac["prastara_branch"]["data"].as_str())
+            .ok_or_else(|| format!("{}: its config records no data; give \"data\" for it", dir.display()))?;
+        let d = self.dataset_path(d)?;
+        if !d.is_file() {
+            return Err(format!("{} does not exist", d.display()));
+        }
+        Ok(d)
+    }
+
+    /// The centroid pass's settings shared by merge-branches and grow: `devices`, `centroid_rows`, `top_k` is the
+    /// caller's.
+    fn centroid_args(req: &Value) -> Result<Vec<String>, String> {
+        let mut a = Vec::new();
+        let devices = req["devices"].as_str().filter(|d| !d.is_empty()).unwrap_or("cpu");
+        let ok = devices == "cpu" || devices.split(',').all(|d| d.strip_prefix("cuda:").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+        if !ok {
+            return Err(format!("\"devices\" is cpu, cuda:0 or cuda:0,cuda:1 (got {devices:?})"));
+        }
+        if devices != "cpu" {
+            a.extend(["--devices".into(), devices.into()]);
+        }
+        match &req["centroid_rows"] {
+            Value::Null => {}
+            v => {
+                let n = v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or("\"centroid_rows\" is a whole number from 1 to 100000")?;
+                a.extend(["--centroid-rows".into(), n.to_string()]);
+            }
         }
         Ok(a)
     }
@@ -1072,6 +1173,152 @@ impl Workshop {
                 if devices != "cpu" {
                     args.extend(["--devices".into(), devices.into()]);
                 }
+                Ok((kind.into(), args, output))
+            }
+            "branch" | "heal" => {
+                let mut args = vec![kind.to_string()];
+                args.extend(self.train_args(req)?);
+                if kind == "branch" {
+                    if let Some(n) = s("branch_name") {
+                        args.extend(["--branch-name".into(), Self::branch_name(n)?]);
+                    }
+                    match &req["attention"] {
+                        Value::Null | Value::Bool(false) => {}
+                        Value::Bool(true) => args.push("--attention".into()),
+                        _ => return Err("\"attention\" is true or false".into()),
+                    }
+                } else if s("branch_name").is_some() || !req["attention"].is_null() {
+                    return Err("heal makes the root native: \"branch_name\" and \"attention\" are a branch's".into());
+                }
+                let stem = |k: &str| s(k).map(|p| crate::workshop::stem_of(p)).unwrap_or_default();
+                let output = match s("output") {
+                    Some(o) => self.allowed(o, false)?,
+                    None if kind == "branch" => Self::fresh(&self.out_dir.join("branches"), &format!("{}-{}", stem("model"), stem("data")), ""),
+                    None => Self::fresh(&self.out_dir.join("adapters"), &format!("{}-heal-{}", stem("model"), stem("data")), ""),
+                };
+                if output.exists() {
+                    return Err(format!("{} already exists", output.display()));
+                }
+                args.extend(["--out".into(), output.display().to_string()]);
+                if kind == "heal" {
+                    let merged = match s("merged") {
+                        Some(m) => self.allowed(m, false)?,
+                        None => Self::fresh(&self.out_dir, &format!("{}-healed", stem("model")), ""),
+                    };
+                    if merged.exists() {
+                        return Err(format!("{} already exists", merged.display()));
+                    }
+                    args.extend(["--merged".into(), merged.display().to_string()]);
+                    return Ok((kind.into(), args, merged));
+                }
+                Ok((kind.into(), args, output))
+            }
+            "merge-branches" => {
+                let root = self.allowed(s("root").ok_or("merge-branches needs \"root\": the dense Hugging Face folder the branches trained on")?, true)?;
+                let cfg: Value = std::fs::read_to_string(root.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
+                    .ok_or_else(|| format!("{} has no config.json: \"root\" is a Hugging Face model folder", root.display()))?;
+                if !cfg["prastara_moe"].is_null() || !cfg["num_local_experts"].is_null() || !cfg["num_experts"].is_null() {
+                    return Err(format!("{}: a mixture already; the root of Mula is a dense model", root.display()));
+                }
+                let list = req["branches"].as_array().filter(|b| !b.is_empty()).ok_or("merge-branches needs \"branches\": a list of branch adapter folders")?;
+                if list.len() > 256 {
+                    return Err("\"branches\": at most 256".into());
+                }
+                let data: Vec<Option<&str>> = match &req["data"] {
+                    Value::Null => vec![None; list.len()],
+                    Value::Array(d) if d.len() == list.len() => d.iter().map(|x| x.as_str()).collect(),
+                    _ => return Err(format!("\"data\" is a list of {} .jsonl files, one per branch", list.len())),
+                };
+                let root_expert = match &req["root_expert"] {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    _ => return Err("\"root_expert\" is true or false".into()),
+                };
+                let mut args = vec!["merge-branches".to_string(), root.display().to_string()];
+                let mut names = std::collections::BTreeSet::new();
+                for (b, d) in list.iter().zip(&data) {
+                    let (dir, ac) = self.branch_adapter(b.as_str().ok_or("\"branches\" are paths")?)?;
+                    let name = ac["prastara_branch"]["name"].as_str().map(str::to_string)
+                        .unwrap_or_else(|| dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string());
+                    if !names.insert(name.clone()) {
+                        return Err(format!("two branches are named {name:?}"));
+                    }
+                    let d = self.branch_data(*d, &ac, &dir)?;
+                    args.extend(["--branch".into(), dir.display().to_string(), "--data".into(), d.display().to_string()]);
+                }
+                let n_exp = list.len() + root_expert as usize;
+                let top_k = match &req["top_k"] {
+                    Value::Null => 2.min(n_exp) as u64,
+                    v => v.as_u64().filter(|k| (1..=n_exp as u64).contains(k)).ok_or_else(|| format!("\"top_k\" is 1 to the {n_exp} experts"))?,
+                };
+                args.extend(["--top-k".into(), top_k.to_string()]);
+                if root_expert {
+                    args.push("--root-expert".into());
+                    if let Some(rd) = s("root_data") {
+                        let rd = self.dataset_path(rd)?;
+                        args.extend(["--root-data".into(), rd.display().to_string()]);
+                    }
+                } else if s("root_data").is_some() {
+                    return Err("\"root_data\" goes with \"root_expert\"".into());
+                }
+                if let Some(t) = s("dense_type") {
+                    if !["bf16", "f16", "f32"].contains(&t) {
+                        return Err("\"dense_type\" is bf16, f16 or f32".into());
+                    }
+                    args.extend(["--dense-type".into(), t.into()]);
+                }
+                if let Some(p) = s("pre_tokenizer") {
+                    if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+                        return Err("\"pre_tokenizer\" is a name like qwen2 or llama-bpe".into());
+                    }
+                    args.extend(["--pre-tokenizer".into(), p.into()]);
+                }
+                args.extend(Self::centroid_args(req)?);
+                let output = match s("output") {
+                    Some(o) => self.allowed(o, false)?,
+                    None => self.default_output(&root, &format!("-mula{n_exp}.gguf")),
+                };
+                if output.extension().and_then(|e| e.to_str()) != Some("gguf") {
+                    return Err("\"output\" is a .gguf file".into());
+                }
+                if output.exists() {
+                    return Err(format!("{} already exists", output.display()));
+                }
+                args.extend(["--out".into(), output.display().to_string()]);
+                Ok((kind.into(), args, output))
+            }
+            "grow" => {
+                let input = self.allowed(s("input").ok_or("grow needs \"input\": a merged Mula .gguf")?, true)?;
+                if input.extension().and_then(|e| e.to_str()) != Some("gguf") || !input.is_file() {
+                    return Err(format!("{}: \"input\" is a merged Mula .gguf", input.display()));
+                }
+                let root = self.allowed(s("root").ok_or("grow needs \"root\": the dense Hugging Face folder")?, true)?;
+                if !root.join("config.json").exists() {
+                    return Err(format!("{} has no config.json: \"root\" is a Hugging Face model folder", root.display()));
+                }
+                let (dir, ac) = self.branch_adapter(s("branch").ok_or("grow needs \"branch\": the new branch's adapter folder")?)?;
+                let d = self.branch_data(s("data"), &ac, &dir)?;
+                let mut args = vec!["grow".to_string(), input.display().to_string(), "--root".into(), root.display().to_string(),
+                                    "--branch".into(), dir.display().to_string(), "--data".into(), d.display().to_string()];
+                match &req["top_k"] {
+                    Value::Null => {}
+                    v => {
+                        let k = v.as_u64().filter(|k| (1..=257).contains(k)).ok_or("\"top_k\" is a whole number of experts")?;
+                        args.extend(["--top-k".into(), k.to_string()]);
+                    }
+                }
+                args.extend(Self::centroid_args(req)?);
+                let output = match s("output") {
+                    Some(o) => self.allowed(o, false)?,
+                    None => self.default_output(&input, "-grown.gguf"),
+                };
+                if output.extension().and_then(|e| e.to_str()) != Some("gguf") {
+                    return Err("\"output\" is a .gguf file".into());
+                }
+                if output.exists() || output == input {
+                    return Err(format!("{} already exists", output.display()));
+                }
+                args.extend(["--out".into(), output.display().to_string()]);
                 Ok((kind.into(), args, output))
             }
             "train" => {
@@ -1674,7 +1921,8 @@ impl Workshop {
             return;
         }
         let mut lease = None;
-        if matches!(job.kind.as_str(), "train" | "abliterate" | "regress" | "grade-train" | "refusal-check") && Self::train_on_gpu(&job.request) {
+        if matches!(job.kind.as_str(), "train" | "branch" | "heal" | "merge-branches" | "grow" | "abliterate" | "regress" | "grade-train" | "refusal-check")
+            && Self::train_on_gpu(&job.request) {
             let mgr = self.mgr.lock().unwrap().clone();
             if let Some(m) = mgr {
                 let before = m.queue.resident();

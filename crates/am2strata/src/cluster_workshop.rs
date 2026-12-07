@@ -45,8 +45,8 @@ const TRIES: u32 = 6;
 /// The kinds that run well on any machine's CPU; the rest want a GPU unless the request says `"devices": "cpu"`.
 pub const CPU_KINDS: [&str; 8] = ["clean", "convert", "quantize", "datagen", "regress", "strata", "merge", "loop"];
 /// The kinds a node can be sent at all (every Workshop kind).
-pub const ROUTABLE: [&str; 13] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata",
-                                  "datagen", "clean", "regress", "grade-train"];
+pub const ROUTABLE: [&str; 17] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata",
+                                  "datagen", "clean", "regress", "grade-train", "branch", "heal", "merge-branches", "grow"];
 
 /// What `"node"` may say for this machine.
 const HERE: [&str; 4] = ["", "local", "here", "this"];
@@ -73,6 +73,11 @@ fn fields(kind: &str) -> &'static [(&'static str, Role)] {
         "export-moe" => &[("input", In), ("adapter", In), ("output", Out)],
         "abliterate" => &[("input", In), ("harmful", In), ("harmless", In), ("output", Out)],
         "train" => &[("model", In), ("data", In), ("output", Out)],
+        "branch" => &[("model", In), ("data", In), ("gate_suite", Suite), ("output", Out)],
+        "heal" => &[("model", In), ("data", In), ("gate_suite", Suite), ("output", Out), ("merged", Out)],
+        // a branch's recorded data path is this machine's: a routed merge names each branch's "data" itself
+        "merge-branches" => &[("root", In), ("branches", InList), ("data", InList), ("root_data", In), ("output", Out)],
+        "grow" => &[("input", In), ("root", In), ("branch", In), ("data", In), ("output", Out)],
         "strata" => &[("input", In)],
         "datagen" => &[("sources", InList), ("seeds", In), ("output", Out)],
         "clean" => &[("inputs", InList), ("exclude", InList), ("cap_only", InList), ("model", In), ("output", Out), ("report", Out)],
