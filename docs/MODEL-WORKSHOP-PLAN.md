@@ -249,3 +249,81 @@ Three things learned while building it, kept here because each would have been a
 3. **Sweeps** (Soup's `sweep`): a grid or random search over rank, rate and trained blocks, each run a queued job, with
    the activation cache shared between runs that freeze the same blocks.
 4. **QLoRA proper**, then expert adapters for MoE models.
+
+## 5. Growing Mula (Branch-Train-MiX, natively MXFP4)
+
+A dense root grows into a mixture of experts one domain at a time. Each domain trains its own branch, and the
+branches merge into a `qwen3moe` GGUF whose experts are MXFP4. Training already sees that rounding, so the merge loses
+nothing. The code is `crates/strata-workshop/src/mula.rs` and `mxfp4.rs`, plus the native path in `model.rs` and
+`finetune.rs`.
+
+### The steps
+
+| step | command | what it does |
+|---|---|---|
+| branch | `am2strata-workshop branch --model <root> --data d.jsonl --out <dir> [--hours N] [--gate-suite s.json] [--attention]` | A LoRA on the root's FFN (gate, up, down), plus attention with `--attention`. `--native mxfp4` is the default, and dropout is 0. The adapter config records the branch's name, root, data and format for the merge. |
+| heal | `am2strata-workshop heal --model <root> --data general.jsonl --out <adapter> --merged <dir>` | Makes the root itself native: a run on general data, then a merge whose FFN is rounded to MXFP4. Later branches start from the healed root. |
+| merge-branches | `am2strata-workshop merge-branches <root> --branch a [--data a.jsonl] --branch b … --out m.gguf [--top-k 2] [--root-expert]` | Root plus K branches become a `qwen3moe` GGUF, written block by block. Each expert is the root's FFN plus its branch's `s·B·A`, rounded to MXFP4 exactly as training rounded it. Attention is averaged over the branches that trained it. The router comes from domain centroids. |
+| grow | `am2strata-workshop grow m.gguf --root <root> --branch c --out m2.gguf` | Adds one expert: `expert_count + 1` and one new router row per block. The bytes of the existing experts and router rows are copied unchanged. |
+
+All four steps are also `am2strata-run workshop branch|heal|merge-branches|grow …`. In the server they are job kinds
+of `/v1/workshop/jobs`, with their arguments validated. In the web app they are the Workshop's Build steps **Branch**,
+**Merge branches** and **Grow**. A run on a GPU goes through the same confirm dialog that training uses.
+
+### Native MXFP4 training
+
+- **Format.** The ggml `GGML_TYPE_MXFP4` (39) layout: blocks of 32 values in 17 bytes, with one E8M0 scale and E2M1
+  values. The scale is `floor(log2 amax) − 2`, read exactly from the float's exponent bits. Values above `12·d`
+  clamp, and ties go to the smaller magnitude.
+- **Forward and gradient.** With `--native mxfp4`, the forward pass fake-quantizes `W + s·B·A`. The gradient is the
+  straight-through estimator. The fake quantization is bit-identical to the byte codec, so the merged experts hold
+  exactly the values training saw.
+- **What stays BF16.** Attention, norms and embeddings.
+- **Refused combinations.** MoE bases, an f16 base, dropout, vision and the activation cache.
+- **Step-0 check.** Before the first step, the model with its untrained adapters must give the root's logits bit for
+  bit. It runs at the start of every native, branch or gated run, and it is a test too.
+- **`--hours N`.** Sizes the steps from one measured step. It keeps 0.9 of the budget left after the gates, never runs
+  more steps than the epochs give, stops cleanly at the deadline and saves the adapter.
+- **Gate.** A regress suite runs on the root first, at about 5 % of the steps (`--gate-at`) and at the end. If a
+  domain metric is worse than the root's beyond its 95 % interval, the run stops with "gate failed at step N". The
+  adapter is then saved to `gate-failed/`, not where the merge looks for branches.
+
+### Router and layout
+
+- **Centroids.** For each block, a branch's centroid is the mean of the unit FFN-input vectors over a few rows of its
+  data (`--centroid-rows`, 256 by default). They are measured through the root with its FFN rounded natively, then
+  unit-normalized. They are not centred, so growing never changes an existing router row. A root expert's centroid is
+  the mean of the branches' centroids, unless `--root-data` is given.
+- **Tensor types.** Experts are MXFP4. Attention and embeddings are BF16 by default (`--dense-type f16|f32`). Norms and
+  the router are F32. The file type is 38.
+- **Metadata.** As `export-moe` writes it, plus `prastara.mula.experts` (the expert names, in order) and
+  `prastara.mula.format = mxfp4`.
+
+### Tests (tiny generated models, CPU only)
+
+- `tests/mula_native.rs`:
+  - the step-0 check in f32 and bf16;
+  - the straight-through gradients;
+  - the f16 refusal;
+  - native training lowers the loss;
+  - hours sizing;
+  - the gate passes a branch that learns and fails one that forgets.
+- `tests/mula_merge.rs`:
+  - with untrained branches, the merge gives the root's logits (F32 < 1e-4, BF16 < 2e-2);
+  - the expert bytes equal training's rounding;
+  - grow keeps the existing bytes;
+  - heal;
+  - the strata-pack dequantization.
+- `tests/mula_cli.rs`: the commands end to end.
+- The server's `tests/workshop.rs`: the job kinds and their validation.
+
+### Not done yet
+
+- **Router-only tune (TODO).** The router is set from centroids only. A short run that trains only the routers on a
+  mix of the domains, with the experts frozen, should sharpen routing. It is the next step.
+- **HF safetensors form (skipped).** The merge writes only the GGUF. A Hugging Face `Qwen3MoE` folder of the same
+  mixture is not written, because MXFP4 experts have no standard safetensors form that the loaders here read.
+- **Grow and attention.** `grow` does not fold the new branch's attention into the averaged attention. Doing that
+  would change bytes that the existing experts were measured against.
+- **Bit-level differences.** CPU and GPU matrix products can round differently. Rarely, an MXFP4 value of a branch
+  trained on a GPU and merged on the CPU lands one step away. The step-0 and exactness tests run on the CPU.
