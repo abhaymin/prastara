@@ -375,6 +375,18 @@ const ROUTES: &[Row] = &[
     row("DELETE", "/api/datasets/{name}", Owner).at("/api/datasets/nope"),
     row("POST", "/v1/mcp/browser", Owner).json(r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#).malformed(200)
         .note("MCP over HTTP: a broken body is a JSON-RPC parse error (200); a client key needs the browser tools"),
+    // ------------------------------------------------------------------------------------- skills (skills_api.rs, workflow_tools.rs)
+    row("GET", "/api/skills", Owner).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")).note("the catalog; a client key needs the skills set"),
+    row("GET", "/api/skills/{name}", Owner).at("/api/skills/nope").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
+    row("POST", "/api/skills/call", Owner).json(r#"{"name": "use_skill", "args": {}}"#).note("a pure tool: nothing leaves this PC"),
+    row("GET", "/api/skills/diagrams/{file}", Owner).at("/api/skills/diagrams/nope.html").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
+    row("POST", "/api/web/fetch", Owner).json(r#"{"url": "ftp://x"}"#).note("not http(s): refused in the tool's answer, nothing is fetched"),
+    row("POST", "/v1/mcp/skills", Owner).json(r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#).malformed(200)
+        .note("MCP over HTTP: a broken body is a JSON-RPC parse error (200); a client key needs the skills set"),
+    row("GET", "/api/workflow", Owner).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")).note("no skills.workflow: {settings: {configured: false}}"),
+    row("POST", "/api/workflow/decide", Owner).json(r#"{"piece": "nope", "decision": "approve"}"#).ok(400).note("no such piece: nothing is recorded"),
+    row("POST", "/api/workflow/replies/{id}", Owner).at("/api/workflow/replies/nope").json(r#"{"status": "approved"}"#).ok(400),
+    row("GET", "/api/workflow/file", Owner).at("/api/workflow/file?piece=nope&name=x").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
     row("GET", "/api/vm", Owner).note("status only: nothing in this table ever starts the VM"),
     row("POST", "/api/vm", Owner).json(r#"{"action": "nope"}"#).ok(400).note("an unknown action: the VM is not started"),
     row("POST", "/api/vm/settings", Owner).json(r#"{"gpu": true}"#).ok(400).note("an unknown setting: nothing is changed"),

@@ -402,6 +402,14 @@ Vani, the voice studio tab, was inspired by the feature list of [VoiceStudio](ht
 Vani's Indic voice engine Maya 2 Native (Apache-2.0) speaks through the Mimi codec by
 [Kyutai](https://huggingface.co/kyutai/mimi), licensed CC-BY-4.0.
 
+The skills build on open-source work, each credited in [NOTICE](NOTICE) with its licence:
+- [Hallmark](https://github.com/Nutlope/hallmark) (MIT): the design skill against generic AI-looking pages.
+- [Humanizer](https://github.com/blader/humanizer) (MIT): the writing skill against AI-writing tells.
+- [Impeccable](https://github.com/pbakaus/impeccable) (Apache-2.0): the design vocabulary and its antipattern catalog.
+- [Diagram Design](https://github.com/cathrynlavery/diagram-design) (MIT): the editorial diagram skill and its style.
+- [last30days](https://github.com/mvanhorn/last30days-skill) (MIT): the idea of the last-30-days research skill.
+- [Scrapling](https://github.com/D4Vinci/Scrapling) (BSD-3-Clause): the ideas behind selector extraction and adaptive re-finding.
+
 The other third-party work that Prastara bundles, links or ports (Mermaid, the Outfit font, mold, the ggml
 quantizers, ACE-Step, Chatterbox, Parler-TTS and more) is listed with its licences in [NOTICE](NOTICE).
 

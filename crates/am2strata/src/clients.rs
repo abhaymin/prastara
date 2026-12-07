@@ -24,7 +24,7 @@
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-pub const SETS: [&str; 9] = ["memory", "web", "image", "video", "speech", "music", "browser", "code", "experts"];
+pub const SETS: [&str; 10] = ["memory", "web", "image", "video", "speech", "music", "browser", "code", "experts", "skills"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
