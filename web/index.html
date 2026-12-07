@@ -876,6 +876,9 @@ prompt = "Describe this image."    # the question each row asks</pre>
                 <input class="st-input mono" id="ws-t-model" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
               <div class="ws-field ws-field--wide"><label class="st-label" for="ws-t-data">Dataset</label>
                 <input class="st-input mono" id="ws-t-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/chats.jsonl"></div>
+              <div class="ws-field ws-field--wide" id="ws-t-vision-field" hidden><label class="st-label" for="ws-t-vision">Image encoder (SigLIP2 HF folder)</label>
+                <input class="st-input mono" id="ws-t-vision" data-ws-pick="hf" autocomplete="off" placeholder="~/models/siglip2-so400m-patch14-384">
+                <p class="muted small">Drishti pairs train the vision projector on this encoder; the text model stays frozen.</p></div>
               <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
                 <div class="seg ws-devs" id="ws-t-devs" role="radiogroup" aria-label="Devices">
                   <button type="button" role="radio" data-dev="cpu" aria-checked="false">CPU</button>

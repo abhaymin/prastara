@@ -465,7 +465,8 @@ impl Workshop {
     /// `train_layers`, `targets` (comma-separated projections), `devices` ("cpu", "cuda:0" or "cuda:0,cuda:1"),
     /// `gradient_checkpointing`, `base_dtype` (f32, f16, bf16; bf16 by default on GPUs), `val_split`, `max_steps`, and the
     /// layer-by-layer settings: `stream_layers` ("ram", "disk", "auto", or true for auto), `stream_buffers` (2 to 8),
-    /// `lisa_layers` with `lisa_interval` and `lisa_seed`, `freeze_bottom`.
+    /// `lisa_layers` with `lisa_interval` and `lisa_seed`, `freeze_bottom`; `vision` (Drishti: the image encoder's HF
+    /// folder, `train --vision`: the data's picture + caption pairs train the vision projector).
     pub fn train_args(&self, req: &Value) -> Result<Vec<String>, String> {
         let s = |k: &str| req[k].as_str().filter(|v| !v.is_empty());
         let model = self.allowed(s("model").ok_or("training needs \"model\": a Hugging Face model folder")?, true)?;
@@ -477,6 +478,14 @@ impl Workshop {
             return Err(format!("{} does not exist", data.display()));
         }
         let mut a: Vec<String> = vec!["--model".into(), model.display().to_string(), "--data".into(), data.display().to_string()];
+        // Drishti: picture + caption pairs train the vision projector on this image encoder (SigLIP2's HF folder)
+        if let Some(v) = s("vision") {
+            let v = self.allowed(v, true)?;
+            if !v.join("config.json").exists() {
+                return Err(format!("{} has no config.json: \"vision\" is the image encoder's Hugging Face folder (SigLIP2)", v.display()));
+            }
+            a.extend(["--vision".into(), v.display().to_string()]);
+        }
         let devices = s("devices").unwrap_or("cpu");
         let ok = devices == "cpu" || devices.split(',').all(|d| d.strip_prefix("cuda:").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
         if !ok {

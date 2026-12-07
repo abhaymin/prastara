@@ -5344,19 +5344,24 @@ async function wsPiRefresh(jobs) {
 
 // A released private dataset's drishti.jsonl into the Train step. The data field carries data-private (the job is sent
 // without "node": the server keeps a training on private data on this PC anyway) and data-drishti-vision (the pairs
-// are picture + caption rows for the vision projector).
-// TODO(drishti merge): workshop/drishti adds the Train step's vision fields (the SigLIP folder, sent as "vision");
-// once merged, switch the step to vision training here, e.g. $("ws-t-vision") shown and focused.
+// are picture + caption rows for the vision projector). The step switches to vision training: the image encoder's
+// field (sent as "vision", `train --vision`) shows and takes the focus.
 function wsUseForDrishti(path) {
   const data = $("ws-t-data");
   data.value = path;
   data.dataset.private = "1";
   data.dataset.drishtiVision = "1";
   wsStep("train");
+  $("ws-t-vision-field").hidden = false;
   data.dispatchEvent(new Event("change"));
-  toast("info", "Train step filled", "the Drishti pairs are private: this training runs on this PC only, and what it makes is marked private");
+  $("ws-t-vision").focus();
+  toast("info", "Train step filled", "the Drishti pairs are private: this training runs on this PC only, and what it makes is marked private; pick the image encoder (SigLIP2)");
 }
-$("ws-t-data").addEventListener("input", () => { delete $("ws-t-data").dataset.private; delete $("ws-t-data").dataset.drishtiVision; });
+$("ws-t-data").addEventListener("input", () => {
+  delete $("ws-t-data").dataset.private;
+  delete $("ws-t-data").dataset.drishtiVision;
+  $("ws-t-vision-field").hidden = true;
+});
 
 // ------------------------------------------------------------------ Workshop: cleaning a dataset
 const wsLines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);
@@ -5644,6 +5649,7 @@ function wsTrainReq() {
           targets: targets.length ? targets.join(",") : undefined, gradient_checkpointing: $("ws-t-ckpt").checked,
           stream_layers: stream || undefined, stream_buffers: stream ? num("ws-t-buffers") : undefined,
           lisa_layers: lisa, lisa_interval: lisa ? num("ws-t-lisa-every") : undefined,
+          vision: (!$("ws-t-vision-field").hidden && $("ws-t-vision").value.trim()) || undefined,
           output: $("ws-t-out").value.trim() || undefined};
 }
 // layer by layer: the buffers and the interval only mean something with streaming and LISA on
