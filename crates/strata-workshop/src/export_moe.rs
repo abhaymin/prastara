@@ -408,6 +408,23 @@ pub fn encode_par(v: &[f32], ty: &str, cols: usize) -> Vec<u8> {
     parts.concat()
 }
 
+/// The adapter's weight bytes for [`export_needs`]: a file's size, or for a folder its `adapter_model.safetensors`
+/// (else the `.safetensors` files at its top level). A training run's `checkpoint-*` subfolders and other files are not
+/// counted: a 600 MB adapter with 30 checkpoints beside it is 600 MB here, not the folder's 60-odd GB.
+pub fn adapter_bytes(path: &Path) -> u64 {
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    if !path.is_dir() {
+        return len(path);
+    }
+    let main = path.join("adapter_model.safetensors");
+    if main.is_file() {
+        return len(&main);
+    }
+    std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("safetensors"))
+        .map(|p| len(&p)).sum()
+}
+
 /// What an export needs, before it runs: the file, and the memory (one base matrix as f32, one expert's copy of it,
 /// their encoded bytes, the adapter's largest pair widened, and the threads' share).
 pub fn export_needs(cfg: &ModelConfig, ty: ExportType, adapter_bytes: u64) -> Result<(u64, u64)> {
@@ -431,4 +448,46 @@ pub fn export_bytes(cfg: &ModelConfig, ty: ExportType) -> Result<u64> {
     let emb = mat(cfg.vocab_size, h);
     let loop_gates = cfg.loop_.map_or(0, |l| (l.passes - 1) * h * 4) as u64;
     Ok(emb * if cfg.tie_word_embeddings { 1 } else { 2 } + cfg.num_hidden_layers as u64 * block + h as u64 * 4 + loop_gates)
+}
+
+#[cfg(test)]
+mod adapter_bytes_tests {
+    use super::adapter_bytes;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prastara-adapter-bytes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn counts_the_adapter_not_its_checkpoints() {
+        let d = scratch("ckpt");
+        std::fs::write(d.join("adapter_model.safetensors"), vec![0u8; 1000]).unwrap();
+        std::fs::write(d.join("adapter_config.json"), b"{}").unwrap();
+        std::fs::write(d.join("other.safetensors"), vec![0u8; 50]).unwrap();
+        for i in 0..3 {
+            let c = d.join(format!("checkpoint-{i}"));
+            std::fs::create_dir_all(&c).unwrap();
+            std::fs::write(c.join("adapter_model.safetensors"), vec![0u8; 1000]).unwrap();
+            std::fs::write(c.join("optimizer.safetensors"), vec![0u8; 2000]).unwrap();
+        }
+        assert_eq!(adapter_bytes(&d), 1000);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn without_adapter_model_sums_the_top_level_safetensors() {
+        let d = scratch("top");
+        std::fs::write(d.join("a.safetensors"), vec![0u8; 300]).unwrap();
+        std::fs::write(d.join("b.safetensors"), vec![0u8; 200]).unwrap();
+        std::fs::write(d.join("notes.txt"), vec![0u8; 999]).unwrap();
+        let c = d.join("checkpoint-10");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("a.safetensors"), vec![0u8; 5000]).unwrap();
+        assert_eq!(adapter_bytes(&d), 500);
+        assert_eq!(adapter_bytes(&d.join("a.safetensors")), 300);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

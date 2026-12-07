@@ -1953,11 +1953,11 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             Ok((dst.clone(), "mmproj".into(), json!({"tensors": sum.tensors, "rows_per_image": sum.rows_per_image, "width": sum.out_dim})))
         }
         Cmd::ExportMoe { model, adapter, out: dst, ty, pre_tokenizer, estimate, carry } => {
-            use strata_workshop::export_moe::{export_moe_carry, export_needs, ExportType};
+            use strata_workshop::export_moe::{adapter_bytes, export_moe_carry, export_needs, ExportType};
             let carry_opts = carry.plan(model, out)?;
             let t = ExportType::from_s(ty).map_err(|e| e.to_string())?;
             let cfg = ModelConfig::load(model).map_err(|e| format!("{e:#}"))?;
-            let (need, ram) = export_needs(&cfg, t, adapter.as_ref().map_or(0, |a| size_of(a))).map_err(|e| format!("{}: {e}", model.display()))?;
+            let (need, ram) = export_needs(&cfg, t, adapter.as_ref().map_or(0, |a| adapter_bytes(a))).map_err(|e| format!("{}: {e}", model.display()))?;
             let free = disk_free(dst);
             let mut lines = vec![format!("the file: about {} ({ty}), written one tensor at a time (no larger file first)", human(need)),
                                  format!("memory: about {} (the embeddings as f32 and encoded, or a feed-forward matrix, an expert's copy and its LoRA product; the adapter)", human(ram))];
