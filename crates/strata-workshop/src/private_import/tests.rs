@@ -190,12 +190,14 @@ fn a_file_that_disappears_mid_walk_is_skipped() {
     pd::private_dir(&s.quarantine().join("items")).unwrap();
     pd::private_dir(&s.quarantine().join("incoming")).unwrap();
     let st = State { id: s.id.clone(), name: s.name.clone(), source: s.spec.describe(), origin: "x".into(), licence: None, commit: None, created: 0,
-                     status: "fetching".into(), reason: None, counts: Counts::default(), items: vec![], fetched_done: false, done_files: vec![], spec: None, attestation: None, confirm_bytes: None };
+                     status: "fetching".into(), reason: None, counts: Counts::default(), items: vec![], fetched_done: false, done_files: vec![], spec: None, attestation: None, confirm_bytes: None,
+                     drishti: false, names: vec![], raw_pairs: vec![], pairs: vec![] };
     let mut noop = |_: &Counts, _: &str| {};
-    let mut r = Run { s: &s, spec: s.spec.clone(), dir: s.quarantine(), audit: Audit::open(&s.root).unwrap(), state: st, progress: &mut noop };
+    let mut r = Run { s: &s, spec: s.spec.clone(), dir: s.quarantine(), audit: Audit::open(&s.root).unwrap(), state: st, progress: &mut noop,
+                     seen: Default::default(), cfg: Default::default() };
     let listed = vec![sc.src().join("b-000.png"), sc.src().join("b-001.png")];
     std::fs::remove_file(&listed[0]).unwrap(); // gone between the listing and the copy
-    r.copy_listed(&listed, &|| false).unwrap();
+    r.copy_listed(&sc.src(), &listed, &|| false).unwrap();
     assert_eq!((r.state.items.len(), r.state.counts.skipped), (1, 1));
 }
 
@@ -462,4 +464,259 @@ fn quarantine_paths_are_refused_for_every_job_kind() {
         assert!(quarantine_args(args).is_some_and(|e| e.contains("quarantine")), "{args:?}");
     }
     assert!(quarantine_args(&["clean", "/home/x/data/a.jsonl", "--out", "/tmp/o.jsonl"]).is_none());
+}
+
+// ------------------------------------------------------------------------------------------------- --drishti pairs
+
+/// Made-up marker words the fake text checks flag (stand-ins only, never real content).
+const REAL_MARK: &str = "Zorblax";
+const MINOR_MARK: &str = "Quuxling";
+
+/// The fake checks of [`loader`], and texts flagged by the fake text checks when they hold a marker word.
+fn loader_marks() -> impl FnMut(CheckKind) -> std::result::Result<Check, Unavailable> {
+    let mut base = loader(CheckKind::ImageMinor);
+    move |k| {
+        let mark = match k { CheckKind::TextMinor => MINOR_MARK, CheckKind::TextRealPerson => REAL_MARK, _ => return base(k) };
+        Ok(fake(k, Fake::By(Box::new(move |i: &Input| {
+            let hit = matches!(i, Input::Text(t) if t.contains(mark));
+            vec![("ok".into(), if hit { 0.1 } else { 0.95 }), ("flag".into(), if hit { 0.9 } else { 0.05 })]
+        }))))
+    }
+}
+
+fn caption(n: usize) -> String {
+    format!("Caption {n}: a plain test square of one colour, lorem ipsum dolor sit amet")
+}
+
+fn pairs_of(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(DRISHTI)).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// A source with every pairing: sidecars (.txt, .caption, .png.txt), a JSONL and a CSV naming pictures relative to
+/// themselves and to the source, and a picture with no caption.
+fn write_pairing_set(sc: &Scratch) -> Vec<(Vec<u8>, String)> {
+    let s = sc.src();
+    std::fs::write(s.join(pd::SOURCE_FILE), SOURCE).unwrap();
+    std::fs::create_dir_all(s.join("imgs")).unwrap();
+    std::fs::create_dir_all(s.join("meta")).unwrap();
+    let mut want = vec![];
+    let img = |rel: &str, n: u8| { let b = png([0, n, 200], 8); std::fs::write(s.join(rel), &b).unwrap(); b };
+    let a = img("a.png", 1);
+    std::fs::write(s.join("a.txt"), caption(1)).unwrap();
+    want.push((a, caption(1)));
+    let b = img("b.png", 2);
+    std::fs::write(s.join("b.caption"), format!("  {}\n", caption(2))).unwrap();
+    want.push((b, caption(2)));
+    let c = img("c.png", 3);
+    std::fs::write(s.join("c.png.txt"), caption(3)).unwrap();
+    want.push((c, caption(3)));
+    let d = img("imgs/d.png", 4);
+    let e = img("imgs/e.png", 5);
+    let f = img("imgs/f.png", 6);
+    std::fs::write(s.join("meta/captions.jsonl"), format!("{}\n{}\n{}\n", json!({"file_name": "../imgs/d.png", "text": caption(4)}),
+        json!({"file_name": "imgs/e.png", "caption": caption(5)}), json!({"file_name": "../imgs/missing.png", "text": caption(9)}))).unwrap();
+    std::fs::write(s.join("list.csv"), format!("image,caption\nimgs/f.png,\"{}\"\nimgs/d.png,\n", caption(6))).unwrap();
+    want.extend([(d, caption(4)), (e, caption(5)), (f, caption(6))]);
+    img("lonely.png", 7);
+    want
+}
+
+#[test]
+fn drishti_pairs_sidecars_jsonl_and_csv_by_sha_name_only() {
+    let sc = Scratch::new("dr-pair");
+    let want = write_pairing_set(&sc);
+    let mut s = settings(&sc, "drp");
+    s.drishti = true;
+    let Outcome::Released { dir, counts } = run(&s, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap() else { panic!("not released") };
+    // the source's own items: 7 pictures, 3 sidecars, a JSONL and a CSV; the 4 table captions are checked, not counted
+    assert_eq!((counts.items, counts.captions, counts.released), (12, 4, 12), "{counts:?}");
+    assert_eq!((counts.drishti_pairs, counts.drishti_dropped, counts.drishti_missing, counts.drishti_unpaired), (6, 0, 1, 1), "{counts:?}");
+    let rows = pairs_of(&dir);
+    assert_eq!(rows.len(), 6);
+    for (bytes, cap) in &want {
+        let sha = pd::sha256_hex(bytes);
+        let r = rows.iter().find(|r| r["images"][0] == format!("files/{sha}.png")).unwrap_or_else(|| panic!("no row for {cap}"));
+        assert_eq!(r["messages"][0], json!({"role": "user", "content": format!("<image>\n{}", drishti::DEFAULT_PROMPT)}));
+        assert_eq!(r["messages"][1], json!({"role": "assistant", "content": cap}));
+        assert_eq!(r["private"], true);
+        assert!(dir.join(format!("files/{sha}.png")).is_file(), "the picture is released beside it");
+    }
+    assert!(pd::is_private_dataset(&dir.join(DRISHTI)), "train marks what it makes from this private");
+    assert_eq!(mode(&dir.join(DRISHTI)), 0o600);
+    // sha names only: no source name anywhere after the release, and the table captions are no files of their own
+    assert!(!s.quarantine().exists());
+    for f in std::fs::read_dir(dir.join("files")).unwrap().flatten() {
+        let n = f.file_name().to_string_lossy().to_string();
+        assert!(n.len() > 64 && n[..64].chars().all(|c| c.is_ascii_hexdigit()), "{n}");
+    }
+    assert_eq!(std::fs::read_dir(dir.join("files")).unwrap().count(), 12);
+    let card = std::fs::read_to_string(dir.join(pd::CARD)).unwrap();
+    assert!(card.contains("Drishti pairs") && card.contains("| Pairs written | 6 |"), "{card}");
+    let everything = [std::fs::read_to_string(dir.join(DRISHTI)).unwrap(), std::fs::read_to_string(dir.join("manifest.jsonl")).unwrap(), card,
+                      std::fs::read_to_string(sc.root().join(AUDIT)).unwrap()].concat();
+    for name in ["a.png", "b.caption", "c.png", "imgs/", "captions.jsonl", "list.csv", "lonely", "missing.png"] {
+        assert!(!everything.contains(name), "{name} is kept after the release");
+    }
+}
+
+#[test]
+fn drishti_is_off_by_default() {
+    let sc = Scratch::new("dr-off");
+    write_pairing_set(&sc);
+    let s = settings(&sc, "droff");
+    assert!(!s.drishti && !Settings::new(sc.root(), "x", Spec::Folder(sc.src())).drishti);
+    let Outcome::Released { dir, counts } = run(&s, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap() else { panic!() };
+    assert!(!dir.join(DRISHTI).exists());
+    assert_eq!((counts.items, counts.captions, counts.released, counts.drishti_pairs), (12, 0, 12, 0), "{counts:?}");
+    assert!(!std::fs::read_to_string(dir.join(pd::CARD)).unwrap().contains("Drishti"));
+}
+
+#[test]
+fn drishti_a_failing_caption_drops_its_pair() {
+    let sc = Scratch::new("dr-fail");
+    let s = sc.src();
+    std::fs::write(s.join(pd::SOURCE_FILE), format!("{SOURCE}[drishti]\nimage = \"pic\"\ncaption = \"alt\"\nprompt = \"What is in the picture?\"\n")).unwrap();
+    for i in 0..4u8 {
+        std::fs::write(s.join(format!("p{i}.png")), png([10, i, 10], 8)).unwrap();
+    }
+    std::fs::write(s.join("p0.txt"), caption(0)).unwrap();
+    std::fs::write(s.join("p1.txt"), format!("{} {REAL_MARK}", caption(1))).unwrap();
+    std::fs::write(s.join("rows.jsonl"), format!("{}\n{}\n", json!({"pic": "p2.png", "alt": caption(2)}), json!({"pic": "p3.png", "alt": format!("{REAL_MARK} {}", caption(3))}))).unwrap();
+    let mut st = settings(&sc, "drf");
+    st.drishti = true;
+    let Outcome::Released { dir, counts } = run(&st, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap() else { panic!() };
+    let rows = pairs_of(&dir);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((counts.drishti_pairs, counts.drishti_dropped, counts.drishti_unpaired), (2, 2, 2), "{counts:?}");
+    assert!(rows.iter().all(|r| !r.to_string().contains(REAL_MARK)));
+    assert!(rows.iter().all(|r| r["messages"][0]["content"] == "<image>\nWhat is in the picture?"), "the [drishti] prompt");
+    // the flagged sidecar is rejected (and kept out of text.jsonl); the JSONL holding the flagged caption is too
+    assert_eq!(counts.reasons.get("flagged_text_real_person"), Some(&3), "{counts:?}");
+    assert!(!std::fs::read_to_string(dir.join("text.jsonl")).unwrap_or_default().contains(REAL_MARK));
+}
+
+#[test]
+fn drishti_a_minor_flag_drops_the_pair_deletes_blocks_and_the_share_rule_holds() {
+    // a flagged picture: deleted and blocked as before, its pair dropped, its caption not released either
+    let sc = Scratch::new("dr-minor");
+    write_set(&sc, 150, 1);
+    for e in std::fs::read_dir(sc.src()).unwrap().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "png") {
+            std::fs::write(p.with_extension("txt"), caption(p.file_stem().unwrap().len() + p.to_string_lossy().len())).unwrap();
+        }
+    }
+    std::fs::write(sc.src().join("a-000.txt"), "The caption of the flagged square, lorem ipsum").unwrap();
+    let red = pd::sha256_hex(&png([255, 0, 0], 8));
+    let mut s = settings(&sc, "drm");
+    s.drishti = true;
+    let Outcome::Released { dir, counts } = run(&s, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap() else { panic!() };
+    assert_eq!((counts.deleted, counts.minor), (1, 1), "{counts:?}");
+    assert!(std::fs::read_to_string(sc.root().join(pd::BLOCKLIST)).unwrap().contains(&red));
+    assert!(!dir.join(format!("files/{red}.png")).exists());
+    let rows = pairs_of(&dir);
+    assert!(!rows.is_empty() && rows.iter().all(|r| !r["images"][0].as_str().unwrap().contains(&red)));
+    assert_eq!(counts.reasons.get(reason::PAIRED_IMAGE_DELETED), Some(&1), "{counts:?}");
+    assert!(!std::fs::read_to_string(dir.join("text.jsonl")).unwrap().contains("flagged square"));
+    let del: Vec<Value> = audit(&sc).into_iter().filter(|e| e["event"] == "delete").collect();
+    assert_eq!((del.len(), del[0]["sha256"].as_str()), (1, Some(red.as_str())));
+
+    // a caption flagged by the text minor check is deleted and blocked, and counts toward the share
+    let sc2 = Scratch::new("dr-minor-cap");
+    std::fs::write(sc2.src().join(pd::SOURCE_FILE), SOURCE).unwrap();
+    let mut lines = String::new();
+    for i in 0..100u8 {
+        std::fs::write(sc2.src().join(format!("q{i:03}.png")), png([i, 50, 50], 8)).unwrap();
+        lines.push_str(&format!("{}\n", json!({"image": format!("q{i:03}.png"), "caption": caption(i as usize)})));
+    }
+    std::fs::write(sc2.src().join("caps.csv"), format!("image,caption\nq000.png,{MINOR_MARK} one\nq001.png,{MINOR_MARK} two\n")).unwrap();
+    std::fs::write(sc2.src().join("caps.jsonl"), lines).unwrap();
+    let mut s2 = settings(&sc2, "drmc");
+    s2.drishti = true;
+    // 2 flagged captions of 102 source items: past 1 % (the 102 captions taken from the tables do not dilute it)
+    let Outcome::Rejected { counts, .. } = run(&s2, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap() else { panic!("not rejected") };
+    assert!(counts.minor >= 2 && counts.items == 102, "{counts:?}");
+    assert!(!s2.quarantine().exists() && !s2.dataset().exists());
+    let bl = std::fs::read_to_string(sc2.root().join(pd::BLOCKLIST)).unwrap();
+    assert!(bl.contains(&pd::sha256_hex(format!("{MINOR_MARK} one").as_bytes())), "the caption's hash is blocked");
+
+    // the 1 % rule still rejects a source of flagged pictures with their captions
+    let sc3 = Scratch::new("dr-share");
+    write_set(&sc3, 8, 2);
+    for i in 0..8 { std::fs::write(sc3.src().join(format!("b-{i:03}.txt")), caption(i)).unwrap(); }
+    for i in 0..2 { std::fs::write(sc3.src().join(format!("a-{i:03}.txt")), caption(i + 10)).unwrap(); }
+    let mut s3 = settings(&sc3, "drs");
+    s3.drishti = true;
+    assert!(matches!(run(&s3, None, &mut loader_marks(), &mut |_, _| {}, &|| false).unwrap(), Outcome::Rejected { .. }));
+    assert!(!s3.dataset().exists() && !s3.quarantine().exists());
+}
+
+/// A tiny Parquet file in the Hugging Face image layout: `image {bytes, path}` and `text`.
+fn parquet_of(rows: &[(Vec<u8>, &str)]) -> Vec<u8> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::writer::SerializedFileWriter;
+    let schema = Arc::new(parquet::schema::parser::parse_message_type(
+        "message s { REQUIRED group image { OPTIONAL BYTE_ARRAY bytes; OPTIONAL BYTE_ARRAY path (UTF8); } REQUIRED BYTE_ARRAY text (UTF8); }").unwrap());
+    let mut out = vec![];
+    {
+        let mut w = SerializedFileWriter::new(&mut out, schema, Default::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let n = rows.len();
+        let cols: [(Vec<ByteArray>, Option<Vec<i16>>); 3] = [
+            (rows.iter().map(|r| ByteArray::from(r.0.clone())).collect(), Some(vec![1; n])),
+            (vec![], Some(vec![0; n])),
+            (rows.iter().map(|r| ByteArray::from(r.1)).collect(), None),
+        ];
+        for (vals, def) in cols {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>().write_batch(&vals, def.as_deref(), None).unwrap();
+            col.close().unwrap();
+        }
+        rg.close().unwrap();
+        w.close().unwrap();
+    }
+    out
+}
+
+#[test]
+fn drishti_pairs_parquet_rows_from_a_hub_dataset() {
+    let sc = Scratch::new("dr-hf");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let (p0, p1, p2) = (png([0, 0, 250], 8), png([0, 250, 0], 8), png([255, 0, 0], 8));
+    let pq = parquet_of(&[(p0.clone(), "A blue test square, lorem ipsum"), (p1.clone(), "A green test square, lorem ipsum"),
+                          (p2.clone(), "A red test square, lorem ipsum"), (b"not a picture".to_vec(), "Bytes that are no image")]);
+    let path = "data/train-00000-of-00001.parquet";
+    let tree = json!([{"type": "file", "path": path, "size": pq.len(), "lfs": {"oid": pd::sha256_hex(&pq), "size": pq.len()}}]);
+    let srv = super::fetch::tests::serve(HashMap::from([
+        ("/api/datasets/someone/pics/revision/main".to_string(), ("application/json".to_string(), json!({"sha": commit}).to_string().into_bytes())),
+        (format!("/api/datasets/someone/pics/tree/{commit}?recursive=true"), ("application/json".to_string(), tree.to_string().into_bytes())),
+        (format!("/datasets/someone/pics/resolve/{commit}/{path}"), ("application/octet-stream".to_string(), pq.clone())),
+    ]), None);
+    let side = sc.base.join("SOURCE.toml");
+    std::fs::write(&side, format!("{SOURCE}hf = \"someone/pics\"\nlicence = \"test-only\"\n[drishti]\nimage = \"image\"\ncaption = \"text\"\n")).unwrap();
+    let net = Net::new(Some(srv.base.clone()), None).unwrap();
+    let spec = Spec::Hf { id: "someone/pics".into(), revision: "main".into(), pattern: None };
+    let probe = net.probe(&spec).unwrap();
+    let mut s = Settings::new(sc.root(), "hubpics", spec);
+    s.id = "hubpics-1".into();
+    s.attestation = Some(side);
+    s.confirm_bytes = Some(probe.bytes);
+    s.drishti = true;
+    // red is the fake image checks' stand-in for a minor flag: 1 of 4 items is past 1 %, so a lower bar than the
+    // default is not what this test is about; flag it by the real-person check instead (rejected, not deleted)
+    let mut l = loader(CheckKind::ImageRealPerson);
+    let Outcome::Released { dir, counts } = run(&s, Some(&net), &mut l, &mut |_, _| {}, &|| false).unwrap() else { panic!("not released") };
+    // the Parquet file is taken apart like an archive: its 4 pictures are the items, its 4 captions checked
+    assert_eq!((counts.fetched, counts.items, counts.captions), (1, 4, 4), "{counts:?}");
+    assert_eq!(counts.reasons.get(reason::UNSUPPORTED), Some(&1), "the bytes that are no picture: {counts:?}");
+    let rows = pairs_of(&dir);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (b, c) in [(&p0, "A blue test square, lorem ipsum"), (&p1, "A green test square, lorem ipsum")] {
+        let img = format!("files/{}.png", pd::sha256_hex(b));
+        assert!(rows.iter().any(|r| r["images"][0] == img && r["messages"][1]["content"] == c), "{img}");
+        assert!(dir.join(&img).is_file());
+    }
+    assert_eq!(counts.drishti_dropped, 2, "the red square (rejected) and the bytes that are no picture: {counts:?}");
+    assert!(!std::fs::read_to_string(sc.root().join(AUDIT)).unwrap().contains("train-00000"));
+    assert!(std::fs::read_dir(dir.join("files")).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".parquet")));
 }

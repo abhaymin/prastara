@@ -2061,8 +2061,14 @@ pub async fn jobs_post(State(s): State<AppState>, headers: HeaderMap, Json(req):
     if crate::foreign_origin(&s, &headers) {
         return crate::not_own_page("Workshop jobs can be started");
     }
-    // "node": another machine of the cluster, or "any" (cluster_workshop.rs)
+    // "node": another machine of the cluster, or "any" (cluster_workshop.rs); training on private data (a released
+    // private dataset or its drishti.jsonl) never leaves this PC, not even for a named worker
     if crate::cluster_workshop::routed(&req) {
+        let (w2, r2) = (w.clone(), req.clone());
+        if let Some(why) = tokio::task::spawn_blocking(move || w2.train_local_only(&r2)).await.unwrap_or(None) {
+            return error(StatusCode::BAD_REQUEST, "private_data",
+                         format!("{why}: training on private data runs on this machine only; leave out \"node\""));
+        }
         return crate::cluster_workshop::submit(&s, &w, req).await;
     }
     let mut req = req;
@@ -2461,7 +2467,12 @@ impl Workshop {
     /// Workshop's folders, each with its SOURCE.toml), `"model"`? (a local model marked private, uncensored or
     /// abliterated; a `<provider>/<model>` name is refused), `"text_count"`?, `"per_chunk"`?, `"chunk_chars"`?,
     /// `"temperature"`?, `"every_s"`?, `"max_frames"`? -> `<data>/private/<name>/`.
+    /// With `"from_import"` (a released private import's name) instead of `"name"` and `"sources"`: its pictures
+    /// captioned for Drishti into its `drishti.jsonl` (`"model"`?, `"prompt"`?, `"temperature"`?; see `plan_caption`).
     fn plan_private(&self, req: &Value) -> Result<(String, Vec<String>, PathBuf), String> {
+        if !req["from_import"].is_null() {
+            return self.plan_caption(req);
+        }
         let name = req["name"].as_str().filter(|n| !n.is_empty()).ok_or("private-data needs \"name\": the dataset's name")?;
         let ok = name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
         if !ok {

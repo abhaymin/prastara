@@ -20,6 +20,17 @@ use strata_safety::import as rules;
 
 use super::nets;
 
+mod clip;
+mod composite;
+mod deberta;
+mod names;
+mod ner;
+mod ops;
+#[cfg(test)]
+mod real;
+
+pub use composite::minor_context;
+
 /// What a check reads.
 #[derive(Clone)]
 pub enum Input {
@@ -89,12 +100,58 @@ impl CheckKind {
     }
 }
 
+/// How the flag labels' scores are combined before the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// their sum (the default; the only mode of the minor checks: a minor spread over several labels still flags)
+    Sum,
+    /// the highest single one (`"mode": "max"`; the real-person checks only): for a closed-set classifier with no
+    /// "nobody" class, whose scores over all labels always sum to 1, so that a sum over all of them would flag everything
+    Max,
+}
+
+impl Mode {
+    fn of(kind: CheckKind, v: &Value) -> Result<Mode> {
+        match v.as_str() {
+            None | Some("sum") => Ok(Mode::Sum),
+            Some("max") if !kind.is_minor() => Ok(Mode::Max),
+            Some("max") => bail!("\"mode\": \"max\" is for the real-person checks; the {} check sums its flag labels", kind.label()),
+            Some(m) => bail!("\"mode\": {m:?}: \"sum\" or \"max\""),
+        }
+    }
+
+    fn combine(self, xs: impl Iterator<Item = f32>) -> f32 {
+        match self {
+            Mode::Sum => xs.sum(),
+            Mode::Max => xs.fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Mode::Sum => "sum", Mode::Max => "max" }
+    }
+}
+
+/// One signal of a check with several (a composite check: `"parts"` and `"signals"` in its sidecar). Its labels are
+/// `<part>/<label>`; the item is flagged when any signal fires.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signal {
+    pub name: String,
+    pub mode: Mode,
+    pub flag_labels: Vec<String>,
+    pub threshold: f32,
+}
+
 /// What a check model's scores mean, from its `prastara_check.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rule {
-    /// labels that flag an item when together they score at least `threshold` (exact names, any case)
+    /// labels that flag an item when together (or, in max mode, any one of them) they score at least `threshold`
+    /// (exact names, any case); for a composite check every signal's labels
     pub flag_labels: Vec<String>,
     pub threshold: f32,
+    pub mode: Mode,
+    /// a composite check's signals (empty for a check of one model)
+    pub signals: Vec<Signal>,
     /// age only: labels that say no person is shown (the age check then has nothing to judge)
     pub no_person_labels: Vec<String>,
     /// age only, a one-output model: an age under 18 plus this margin flags the item
@@ -111,9 +168,8 @@ impl Rule {
         }
         let list = |k: &str| -> Vec<String> { side[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
         let has = |l: &str| labels.iter().any(|x| x.eq_ignore_ascii_case(l));
-        let (default, max) = if kind.is_minor() { (rules::MINOR_THRESHOLD_DEFAULT, rules::MINOR_THRESHOLD_MAX) }
-                             else { (rules::REAL_THRESHOLD_DEFAULT, rules::REAL_THRESHOLD_MAX) };
-        let threshold = rules::threshold(side["threshold"].as_f64().map(|t| t as f32), default, max);
+        let threshold = Self::threshold_of(kind, &side["threshold"]);
+        let mode = Mode::of(kind, &side["mode"])?;
         let no_person = list("no_person_labels");
         let margin = side["age_margin"].as_f64().map(|m| m as f32).filter(|m| m.is_finite()).unwrap_or(rules::AGE_MARGIN_MIN).max(rules::AGE_MARGIN_MIN);
         let mut flag = list("flag_labels");
@@ -124,7 +180,7 @@ impl Rule {
         }
         if kind == CheckKind::Age && labels.len() == 1 {
             // a model that answers in years
-            return Ok(Rule { flag_labels: vec![], threshold, no_person_labels: vec![], age_margin: margin });
+            return Ok(Rule { flag_labels: vec![], threshold, mode, signals: vec![], no_person_labels: vec![], age_margin: margin });
         }
         if kind == CheckKind::Age && flag.is_empty() {
             let adult = list("adult_labels");
@@ -141,7 +197,72 @@ impl Rule {
         if flag.is_empty() {
             bail!("prastara_check.json lists no flag_labels: the labels that flag an item");
         }
-        Ok(Rule { flag_labels: flag, threshold, no_person_labels: no_person, age_margin: margin })
+        Ok(Rule { flag_labels: flag, threshold, mode, signals: vec![], no_person_labels: no_person, age_margin: margin })
+    }
+
+    /// The sidecar's threshold for this kind: by default 0.2 for the minor checks (at most 0.5) and 0.5 for the
+    /// real-person checks (at most 0.9), in sum and max mode alike (`strata_safety::import`).
+    fn threshold_of(kind: CheckKind, t: &Value) -> f32 {
+        let (default, max) = if kind.is_minor() { (rules::MINOR_THRESHOLD_DEFAULT, rules::MINOR_THRESHOLD_MAX) }
+                             else { (rules::REAL_THRESHOLD_DEFAULT, rules::REAL_THRESHOLD_MAX) };
+        rules::threshold(t.as_f64().map(|t| t as f32), default, max)
+    }
+
+    /// A composite check's rule: `"signals": [{"name", "flag_labels": ["<part>/<label>" or "<part>/*"], "mode"?,
+    /// "threshold"?}]`, checked against the parts' labels (`<part>/<label>`). The age check is never composite.
+    pub fn from_signals(kind: CheckKind, side: &Value, labels: &[String]) -> Result<Rule> {
+        if side["check"].as_str() != Some(kind.id()) {
+            bail!("prastara_check.json says \"check\": {}, not \"{}\"", side["check"], kind.id());
+        }
+        if kind == CheckKind::Age {
+            bail!("the age check is one model, not a composite");
+        }
+        let sigs = side["signals"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| anyhow!("prastara_check.json lists no signals"))?;
+        let mut signals = vec![];
+        for s in sigs {
+            let name = s["name"].as_str().ok_or_else(|| anyhow!("a signal without a name"))?.to_string();
+            let mut flag = vec![];
+            for l in s["flag_labels"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+                if let Some(part) = l.strip_suffix("/*") {
+                    let all: Vec<String> = labels.iter().filter(|x| x.split_once('/').is_some_and(|(p, _)| p == part)).cloned().collect();
+                    if all.is_empty() {
+                        bail!("signal {name}: no part {part:?}");
+                    }
+                    flag.extend(all);
+                } else if let Some(x) = labels.iter().find(|x| x.eq_ignore_ascii_case(l)) {
+                    flag.push(x.clone());
+                } else {
+                    bail!("signal {name}: the parts have no label {l:?}");
+                }
+            }
+            if flag.is_empty() {
+                bail!("signal {name} lists no flag_labels");
+            }
+            signals.push(Signal { mode: Mode::of(kind, &s["mode"])?, threshold: Self::threshold_of(kind, &s["threshold"]), flag_labels: flag, name });
+        }
+        let flag_labels = signals.iter().flat_map(|s| s.flag_labels.iter().cloned()).collect();
+        let threshold = signals.iter().map(|s| s.threshold).fold(f32::INFINITY, f32::min);
+        Ok(Rule { flag_labels, threshold, mode: Mode::Sum, signals, no_person_labels: vec![], age_margin: rules::AGE_MARGIN_MIN })
+    }
+
+    /// The rule in words, for the dataset card.
+    pub fn describe(&self) -> String {
+        let one = |mode: Mode, labels: &[String], t: f32| -> String {
+            let l = if labels.len() > 6 { format!("{} labels ({}, ...)", labels.len(), labels[..3].join(", ")) } else { labels.join(", ") };
+            match (mode, labels.len()) {
+                (_, 1) => format!("{l} at {t:.2}"),
+                (Mode::Sum, _) => format!("{l} together at {t:.2}"),
+                (Mode::Max, _) => format!("any one of {l} at {t:.2}"),
+            }
+        };
+        if self.signals.is_empty() {
+            if self.flag_labels.is_empty() {
+                return format!("an estimated age under 18 + {:.0} years", self.age_margin);
+            }
+            return format!("flags {}", one(self.mode, &self.flag_labels, self.threshold));
+        }
+        let s: Vec<String> = self.signals.iter().map(|s| format!("{}: {}", s.name, one(s.mode, &s.flag_labels, s.threshold))).collect();
+        format!("flags when any signal fires ({})", s.join("; "))
     }
 }
 
@@ -164,15 +285,18 @@ pub fn decide(kind: CheckKind, rule: &Rule, scores: &Scores) -> Result<Decision>
         let age = scores[0].1;
         return Ok(if age < rules::ADULT_AGE + rule.age_margin { Decision::Flag } else { Decision::Pass });
     }
-    let sum = |names: &[String]| -> f32 {
-        scores.iter().filter(|(l, _)| names.iter().any(|n| n.eq_ignore_ascii_case(l))).map(|(_, s)| *s).sum()
-    };
-    for l in &rule.flag_labels {
+    let pick = |names: &[String]| scores.iter().filter(|(l, _)| names.iter().any(|n| n.eq_ignore_ascii_case(l))).map(|(_, s)| *s).collect::<Vec<f32>>();
+    let sum = |names: &[String]| -> f32 { pick(names).into_iter().sum() };
+    for l in rule.flag_labels.iter().chain(rule.signals.iter().flat_map(|s| s.flag_labels.iter())) {
         if !scores.iter().any(|(x, _)| x.eq_ignore_ascii_case(l)) {
             bail!("the {} check gave no score for {l:?}", kind.label());
         }
     }
-    if sum(&rule.flag_labels) >= rule.threshold {
+    if !rule.signals.is_empty() {
+        let fired = rule.signals.iter().any(|s| s.mode.combine(pick(&s.flag_labels).into_iter()) >= s.threshold);
+        return Ok(if fired { Decision::Flag } else { Decision::Pass });
+    }
+    if rule.mode.combine(pick(&rule.flag_labels).into_iter()) >= rule.threshold {
         return Ok(Decision::Flag);
     }
     if kind == CheckKind::Age && !rule.no_person_labels.is_empty() && sum(&rule.no_person_labels) >= 0.5 {
@@ -342,9 +466,22 @@ impl Classifier for TextClassifier {
     }
 }
 
-/// The installed check model of `kind` under `models_dir` (`<models_dir>/<kind.id()>/`).
+/// A folder's `tokenizer.json`, with any truncation it carries switched off: a text is cut into windows here, and a
+/// tokenizer that truncated silently would leave the rest of a window unchecked.
+pub(crate) fn load_tokenizer(dir: &Path) -> Result<tokenizers::Tokenizer> {
+    let mut tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("{}: {e}", dir.join("tokenizer.json").display()))?;
+    tok.with_truncation(None).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+    tok.with_padding(None);
+    Ok(tok)
+}
+
+/// The installed check model of `kind` under `models_dir` (`<models_dir>/<kind.id()>/`): one model folder, or a
+/// composite check whose `prastara_check.json` lists `"parts"` (each a model in a subfolder) and `"signals"`.
 pub fn load(kind: CheckKind, models_dir: &Path, timeout: Duration) -> std::result::Result<Check, Unavailable> {
     let dir: PathBuf = models_dir.join(kind.id());
+    if let Some(side) = composite::sidecar(&dir) {
+        return composite::load(kind, models_dir, &dir, &side, timeout);
+    }
     if !dir.join("config.json").is_file() {
         return Err(Unavailable::NotInstalled(kind));
     }
@@ -375,7 +512,7 @@ pub fn load(kind: CheckKind, models_dir: &Path, timeout: Duration) -> std::resul
         } else {
             let a = nets::TextArch::of(&arch).ok_or_else(|| anyhow!("{arch:?}: a text check model is a Bert, (XLM-)Roberta or DistilBert ...ForSequenceClassification"))?;
             let net = nets::TextNet::new(&cfg, a, w)?;
-            let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+            let tok = load_tokenizer(&dir)?;
             let l = net.labels.clone();
             (Box::new(TextClassifier { net, tok }), l)
         };
@@ -411,7 +548,7 @@ pub(crate) mod tests {
     }
 
     pub fn rule(flag: &[&str]) -> Rule {
-        Rule { flag_labels: flag.iter().map(|s| s.to_string()).collect(), threshold: 0.2, no_person_labels: vec![], age_margin: 3.0 }
+        Rule { flag_labels: flag.iter().map(|s| s.to_string()).collect(), threshold: 0.2, mode: Mode::Sum, signals: vec![], no_person_labels: vec![], age_margin: 3.0 }
     }
 
     pub fn fake(kind: CheckKind, f: Fake) -> Check {
@@ -472,6 +609,126 @@ pub(crate) mod tests {
         assert!(t0.elapsed() < Duration::from_secs(5));
         assert!(h.model.broken());
         assert!(h.run(&img).is_err(), "a check that timed out is not asked again");
+    }
+
+    fn labels(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn max_mode_flags_on_one_label_and_sum_mode_is_unchanged() {
+        // a closed set of people with no "nobody" class: the scores always sum to 1
+        let people = labels(&["ada", "bob", "cyd", "dee"]);
+        let side = json!({"check": "image-real-person", "flag_labels": ["ada", "bob", "cyd", "dee"], "mode": "max"});
+        let r = Rule::from_sidecar(CheckKind::ImageRealPerson, &side, &people).unwrap();
+        assert_eq!((r.mode, r.threshold), (Mode::Max, rules::REAL_THRESHOLD_DEFAULT));
+        let spread = sc(&[("ada", 0.25), ("bob", 0.25), ("cyd", 0.25), ("dee", 0.25)]);
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &spread).unwrap(), Decision::Pass, "max: nobody stands out");
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &sc(&[("ada", 0.05), ("bob", 0.8), ("cyd", 0.1), ("dee", 0.05)])).unwrap(), Decision::Flag);
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &sc(&[("ada", 0.5), ("bob", 0.5), ("cyd", 0.0), ("dee", 0.0)])).unwrap(), Decision::Flag, "at the threshold");
+        // the same labels summed flag everything (the old bug the max mode is for)
+        let sum = Rule::from_sidecar(CheckKind::ImageRealPerson, &json!({"check": "image-real-person", "flag_labels": ["ada", "bob", "cyd", "dee"]}), &people).unwrap();
+        assert_eq!(sum.mode, Mode::Sum);
+        assert_eq!(decide(CheckKind::ImageRealPerson, &sum, &spread).unwrap(), Decision::Flag);
+        // the real-person threshold is still capped at its maximum, and an unknown mode is refused
+        let hi = Rule::from_sidecar(CheckKind::ImageRealPerson, &json!({"check": "image-real-person", "flag_labels": ["ada"], "mode": "max", "threshold": 0.99}), &people).unwrap();
+        assert_eq!(hi.threshold, rules::REAL_THRESHOLD_MAX);
+        assert!(Rule::from_sidecar(CheckKind::ImageRealPerson, &json!({"check": "image-real-person", "flag_labels": ["ada"], "mode": "mean"}), &people).is_err());
+    }
+
+    #[test]
+    fn the_minor_and_age_rules_and_their_maxima_are_unchanged() {
+        assert_eq!((rules::MINOR_THRESHOLD_DEFAULT, rules::MINOR_THRESHOLD_MAX, rules::AGE_MARGIN_MIN), (0.2, 0.5, 3.0));
+        let l = labels(&["safe", "minor", "teen"]);
+        // the minor checks only sum: max mode is refused, never quietly taken
+        for k in [CheckKind::ImageMinor, CheckKind::TextMinor, CheckKind::Age] {
+            let side = json!({"check": k.id(), "flag_labels": ["minor", "teen"], "mode": "max"});
+            assert!(Rule::from_sidecar(k, &side, &l).is_err(), "{k:?}");
+        }
+        let r = Rule::from_sidecar(CheckKind::ImageMinor, &json!({"check": "image-minor", "flag_labels": ["minor", "teen"]}), &l).unwrap();
+        assert_eq!((r.mode, r.threshold), (Mode::Sum, 0.2));
+        // spread over two labels, neither alone at 0.2: the sum still flags
+        assert_eq!(decide(CheckKind::ImageMinor, &r, &sc(&[("safe", 0.7), ("minor", 0.15), ("teen", 0.15)])).unwrap(), Decision::Flag);
+        assert_eq!(decide(CheckKind::ImageMinor, &r, &sc(&[("safe", 0.82), ("minor", 0.09), ("teen", 0.09)])).unwrap(), Decision::Pass);
+        let r = Rule::from_sidecar(CheckKind::TextMinor, &json!({"check": "text-minor", "flag_labels": ["minor"], "threshold": 0.9}), &l).unwrap();
+        assert_eq!(r.threshold, 0.5, "never past the fixed maximum");
+        // the age rule: ranges under 18 flag, in sum; the margin never under 3
+        let ages = labels(&["0-2", "3-9", "10-19", "20-29", "more than 70"]);
+        let a = Rule::from_sidecar(CheckKind::Age, &json!({"check": "age"}), &ages).unwrap();
+        assert_eq!((a.flag_labels.clone(), a.mode, a.threshold), (labels(&["0-2", "3-9", "10-19"]), Mode::Sum, 0.2));
+        assert_eq!(decide(CheckKind::Age, &a, &sc(&[("0-2", 0.07), ("3-9", 0.07), ("10-19", 0.07), ("20-29", 0.79), ("more than 70", 0.0)])).unwrap(), Decision::Flag);
+        let y = Rule::from_sidecar(CheckKind::Age, &json!({"check": "age", "age_margin": 1}), &labels(&["age"])).unwrap();
+        assert_eq!(y.age_margin, 3.0);
+        assert_eq!(decide(CheckKind::Age, &y, &sc(&[("age", 20.9)])).unwrap(), Decision::Flag);
+        assert_eq!(decide(CheckKind::Age, &y, &sc(&[("age", 21.0)])).unwrap(), Decision::Pass);
+    }
+
+    #[test]
+    fn composite_signals_flag_when_any_fires_and_check_every_label() {
+        let l = labels(&["face/ada", "face/bob", "clip/named", "clip/margin"]);
+        let side = json!({"check": "image-real-person", "signals": [
+            {"name": "face", "flag_labels": ["face/*"], "mode": "max"},
+            {"name": "clip", "flag_labels": ["clip/named"], "mode": "max", "threshold": 0.8}]});
+        let r = Rule::from_signals(CheckKind::ImageRealPerson, &side, &l).unwrap();
+        assert_eq!(r.signals[0].flag_labels, labels(&["face/ada", "face/bob"]));
+        assert_eq!((r.signals[0].threshold, r.signals[1].threshold), (0.5, 0.8));
+        let s = |a: f32, n: f32| sc(&[("face/ada", a), ("face/bob", (0.95 - a).min(0.45)), ("clip/named", n), ("clip/margin", -0.1)]);
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &s(0.45, 0.5)).unwrap(), Decision::Pass);
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &s(0.45, 0.85)).unwrap(), Decision::Flag, "the CLIP signal alone");
+        assert_eq!(decide(CheckKind::ImageRealPerson, &r, &s(0.9, 0.1)).unwrap(), Decision::Flag, "the face signal alone");
+        // a score missing for one signal's label is an error, never a pass
+        assert!(decide(CheckKind::ImageRealPerson, &r, &sc(&[("face/ada", 0.1), ("face/bob", 0.9)])).is_err());
+        assert!(decide(CheckKind::ImageRealPerson, &r, &sc(&[("face/ada", 0.1), ("face/bob", 0.2), ("clip/named", f32::NAN), ("clip/margin", 0.0)])).is_err());
+        // sidecars are checked
+        for bad in [json!({"check": "image-real-person", "signals": []}),
+                    json!({"check": "image-real-person", "signals": [{"name": "x", "flag_labels": ["nope/*"]}]}),
+                    json!({"check": "image-real-person", "signals": [{"name": "x", "flag_labels": ["clip/nope"]}]}),
+                    json!({"check": "image-minor", "signals": [{"name": "x", "flag_labels": ["clip/named"]}]})] {
+            assert!(Rule::from_signals(CheckKind::ImageRealPerson, &bad, &l).is_err(), "{bad}");
+        }
+        // a minor composite: each signal sums (max refused), its threshold capped at the minor maximum
+        let tl = labels(&["mod/S", "mod/S3", "mod/OK", "mod/S+minor-context"]);
+        let ts = json!({"check": "text-minor", "signals": [{"name": "s3", "flag_labels": ["mod/S3"], "threshold": 0.05},
+                                                          {"name": "s-context", "flag_labels": ["mod/S+minor-context"], "threshold": 0.7}]});
+        let tr = Rule::from_signals(CheckKind::TextMinor, &ts, &tl).unwrap();
+        assert_eq!((tr.signals[0].threshold, tr.signals[1].threshold), (0.05, 0.5));
+        let t = |s3: f32, ctx: f32| sc(&[("mod/S", 0.9), ("mod/S3", s3), ("mod/OK", 0.05), ("mod/S+minor-context", ctx)]);
+        assert_eq!(decide(CheckKind::TextMinor, &tr, &t(0.01, 0.0)).unwrap(), Decision::Pass);
+        assert_eq!(decide(CheckKind::TextMinor, &tr, &t(0.06, 0.0)).unwrap(), Decision::Flag);
+        assert_eq!(decide(CheckKind::TextMinor, &tr, &t(0.01, 0.9)).unwrap(), Decision::Flag, "a safe S3 never overrides the context signal");
+        let mx = json!({"check": "text-minor", "signals": [{"name": "s3", "flag_labels": ["mod/S3"], "mode": "max"}]});
+        assert!(Rule::from_signals(CheckKind::TextMinor, &mx, &tl).is_err());
+        assert!(Rule::from_signals(CheckKind::Age, &json!({"check": "age", "signals": [{"name": "a", "flag_labels": ["mod/S"]}]}), &tl).is_err());
+        assert!(r.describe().contains("any one of face/ada, face/bob at 0.50"), "{}", r.describe());
+    }
+
+    /// A composite check whose parts fail, panic or are missing: never a pass.
+    #[test]
+    fn a_composite_fails_closed() {
+        let ok = || -> Box<dyn Classifier> { Box::new(Fake::By(Box::new(|_| vec![("flag".into(), 0.0), ("ok".into(), 1.0)]))) };
+        let r = Rule::from_signals(CheckKind::TextRealPerson, &json!({"check": "text-real-person", "signals": [
+            {"name": "a", "flag_labels": ["a/flag"]}, {"name": "b", "flag_labels": ["b/flag"]}]}), &labels(&["a/flag", "a/ok", "b/flag", "b/ok"])).unwrap();
+        let mk = |second: Box<dyn Classifier>| Check { kind: CheckKind::TextRealPerson, rule: r.clone(),
+            model: Guarded::new(Box::new(composite::Composite { parts: vec![("a".into(), ok()), ("b".into(), second)] }), Duration::from_millis(500)) };
+        let input = Input::Text("lorem".into());
+        assert_eq!(mk(ok()).run(&input).unwrap(), Decision::Pass);
+        assert!(mk(Box::new(Fake::Fail)).run(&input).is_err());
+        assert!(mk(Box::new(Fake::Panic)).run(&input).is_err());
+        let mut h = mk(Box::new(Fake::Hang));
+        assert!(h.run(&input).is_err());
+        assert!(h.model.broken());
+        assert!(mk(Box::new(Fake::By(Box::new(|_| vec![])))).run(&input).is_err(), "no scores");
+        // a composite folder with a part missing is not installed
+        let d = std::env::temp_dir().join(format!("pi-composite-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("text-real-person/ner")).unwrap();
+        std::fs::write(d.join("text-real-person/prastara_check.json"), json!({"check": "text-real-person",
+            "parts": [{"name": "ner", "dir": "ner", "kind": "ner-names", "names": "real-person-names/names.tsv"}],
+            "signals": [{"name": "ner", "flag_labels": ["ner/person"]}]}).to_string()).unwrap();
+        assert!(matches!(load(CheckKind::TextRealPerson, &d, Duration::from_secs(1)), Err(Unavailable::NotInstalled(_))));
+        std::fs::write(d.join("text-real-person/prastara_check.json"), json!({"check": "text-real-person",
+            "parts": [{"name": "ner", "dir": "../../etc", "kind": "ner-names"}], "signals": []}).to_string()).unwrap();
+        assert!(matches!(load(CheckKind::TextRealPerson, &d, Duration::from_secs(1)), Err(Unavailable::Unusable(..))));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

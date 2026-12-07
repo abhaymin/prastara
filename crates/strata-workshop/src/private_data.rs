@@ -236,7 +236,7 @@ impl Local {
 
 // ------------------------------------------------------------------------------------------------- the prompts
 
-const SYSTEM: &str = "You label media for a private, local training dataset that only its owner uses. You answer with \
+pub const SYSTEM: &str = "You label media for a private, local training dataset that only its owner uses. You answer with \
 JSON only: no prose before or after it, no Markdown fences.";
 
 /// The describing request (vision): the description, tags, the age assessment and whether a real person is named.

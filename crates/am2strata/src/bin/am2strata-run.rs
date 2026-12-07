@@ -1428,6 +1428,15 @@ struct DatagenOpts {
     resume: Option<String>,
     #[arg(long, hide = true)]
     yes: bool,
+    /// private-import: also pair pictures with their captions into drishti.jsonl (Mula Drishti's vision training)
+    #[arg(long, hide = true)]
+    drishti: bool,
+    /// private-data: caption a released private import's pictures for Mula Drishti (its drishti.jsonl) instead of
+    /// reading folders; --drishti-prompt sets the pairs' user turn (default "Describe this image.")
+    #[arg(long, hide = true)]
+    from_import: Option<String>,
+    #[arg(long, hide = true)]
+    drishti_prompt: Option<String>,
     /// abliterate: the prompts the model refuses, and ordinary ones (text files, one prompt per line, in Workshop folders)
     #[arg(long)]
     harmful: Option<String>,
@@ -1688,21 +1697,31 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             }
             "private-data" => {
                 // a private dataset from the owner's own folders (each with its SOURCE.toml), by a local private model
-                const USE: &str = "private-data <folder> [--source more] --name <name> [--writer <local-model>] [--count N]";
-                let mut sources: Vec<String> = first.clone().into_iter().chain(dg.sources.iter().cloned()).map(abs).collect();
-                sources.dedup();
-                if sources.is_empty() {
-                    return Err(USE.into());
+                const USE: &str = "private-data <folder> [--source more] --name <name> [--writer <local-model>] [--count N] | \
+                                   private-data --from-import <released-import> --writer <local-model> --drishti [--drishti-prompt \"...\"]";
+                if let Some(set) = &dg.from_import {
+                    // pictures without captions: a released import captioned for Drishti, every caption checked again
+                    if first.is_some() || !dg.sources.is_empty() || install.0.is_some() {
+                        return Err(format!("--from-import takes no folder or --name: the import's own pictures and attestation are used\n{USE}"));
+                    }
+                    serde_json::json!({"kind": "private-data", "from_import": set, "model": dg.writer.clone(),
+                                       "prompt": dg.drishti_prompt.clone(), "temperature": dg.temperature, "drishti": true})
+                } else {
+                    let mut sources: Vec<String> = first.clone().into_iter().chain(dg.sources.iter().cloned()).map(abs).collect();
+                    sources.dedup();
+                    if sources.is_empty() {
+                        return Err(USE.into());
+                    }
+                    serde_json::json!({"kind": "private-data", "name": install.0.clone().ok_or(USE)?, "sources": sources,
+                                       "model": dg.writer.clone(), "text_count": dg.count, "per_chunk": dg.per_chunk,
+                                       "chunk_chars": dg.chunk_chars, "temperature": dg.temperature, "every_s": dg.every_s,
+                                       "max_frames": dg.max_frames})
                 }
-                serde_json::json!({"kind": "private-data", "name": install.0.clone().ok_or(USE)?, "sources": sources,
-                                   "model": dg.writer.clone(), "text_count": dg.count, "per_chunk": dg.per_chunk,
-                                   "chunk_chars": dg.chunk_chars, "temperature": dg.temperature, "every_s": dg.every_s,
-                                   "max_frames": dg.max_frames})
             }
             "private-import" => {
                 // the owner's adult dataset into quarantine, checked before release (docs/internal/PRIVATE-DATA.md)
                 const USE: &str = "private-import <folder | https-url | hf:owner/name> --name <name> [--attestation SOURCE.toml] \
-                                   [--revision main] [--pattern \"*.zip\"] [--minor-share 0.01] [--resume <import-id>] [--yes]";
+                                   [--revision main] [--pattern \"*.zip\"] [--minor-share 0.01] [--drishti] [--resume <import-id>] [--yes]";
                 // a resume (--resume <id>) keeps its import's own source
                 let src = match (first.clone(), &dg.resume) {
                     (Some(s), _) => s,
@@ -1721,6 +1740,9 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 let mut body = serde_json::json!({"kind": "private-import", "name": install.0.clone().ok_or(USE)?, "source": source,
                                                   "attestation": dg.attestation.clone().map(abs), "minor_share": dg.minor_share,
                                                   "resume": dg.resume.clone()});
+                if dg.drishti {
+                    body["drishti"] = serde_json::json!(true);
+                }
                 // a fresh fetch: the source and its size first, and the owner's yes for it (a resume fetches nothing new)
                 if dg.resume.is_none() {
                     let p = send(client.post(format!("{url}/v1/workshop/private-import/probe")).json(&serde_json::json!({"source": body["source"]})))?;
@@ -1753,6 +1775,7 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 }
                 for d in j["datasets"].as_array().into_iter().flatten() {
                     println!("released: {} {}", d["name"].as_str().unwrap_or(""), d["path"].as_str().unwrap_or(""));
+                    if let Some(p) = d["drishti"].as_str() { println!("  Drishti pairs: {p}"); }
                 }
                 println!("check models: {}", j["check_models"].as_str().unwrap_or(""));
                 return Ok(());

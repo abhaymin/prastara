@@ -20,15 +20,21 @@
 //!    lower it), the whole import is rejected and its quarantine deleted.
 //! 5. **Release.** The items that passed are copied to `<private>/datasets/<name>/` with the private mark and a card;
 //!    then the quarantine is deleted.
+//!    With `--drishti` (off by default) the release also writes `drishti.jsonl`: each picture paired with its caption
+//!    when both passed every check, for Mula Drishti's vision-projector training ([`drishti`]).
+//!    A released import of pictures without captions is captioned for Drishti afterwards by a local private model,
+//!    every caption checked again ([`caption`]).
 //! 6. **Audit.** `<private>/audit.jsonl` (0600, append only): every fetch, walk, rejection, deletion and release, with
 //!    hashes, counts, reasons and times; never content, names or thumbnails.
 
 pub mod archive;
+pub mod caption;
 pub mod checks;
+pub mod drishti;
 pub mod fetch;
 pub mod nets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -222,6 +228,22 @@ pub struct Counts {
     pub archives_rejected: usize,
     /// rejections per reason
     pub reasons: BTreeMap<String, usize>,
+    /// --drishti: caption items taken from tables and Parquet rows (each checked like any text; never released as
+    /// files, and not counted in `items`, the minor share's denominator)
+    #[serde(default)]
+    pub captions: usize,
+    /// --drishti: rows written to drishti.jsonl (a picture and its caption that both passed)
+    #[serde(default)]
+    pub drishti_pairs: usize,
+    /// --drishti: pairs left out because the picture, the caption or its question did not pass (or its table was deleted)
+    #[serde(default)]
+    pub drishti_dropped: usize,
+    /// --drishti: table or Parquet rows naming a picture the source does not hold
+    #[serde(default)]
+    pub drishti_missing: usize,
+    /// --drishti: released pictures without a caption (no row)
+    #[serde(default)]
+    pub drishti_unpaired: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -233,6 +255,49 @@ pub struct Item {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// --drishti: a caption taken from a table or a Parquet row (checked, used for drishti.jsonl, never a file)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caption: bool,
+}
+
+/// --drishti, in quarantine only: a source file by its hashed name (never the name itself).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NameRec {
+    /// [`drishti::name_hash`] of its relative name
+    pub path: String,
+    /// of its name without the extension
+    pub stem: String,
+    pub ext: String,
+    /// the item: `<sha256>.<ext>`
+    pub key: String,
+}
+
+/// --drishti, in quarantine only: a table or Parquet row before its picture is found among the source's files.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RawPair {
+    /// the picture's item when the row held its bytes
+    #[serde(default)]
+    pub image: Option<String>,
+    /// else the hashed names it may be under
+    #[serde(default)]
+    pub names: Vec<String>,
+    pub caption: String,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub table: Option<String>,
+}
+
+/// --drishti: a picture and its caption, by item key; a row of drishti.jsonl when every part passed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Pair {
+    pub image: String,
+    pub caption: String,
+    #[serde(default)]
+    pub question: Option<String>,
+    /// the table the caption came from (a table deleted as involving a minor drops it)
+    #[serde(default)]
+    pub table: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -265,6 +330,15 @@ pub struct State {
     /// the size the owner confirmed (a resumed fetch holds to it)
     #[serde(default)]
     pub confirm_bytes: Option<u64>,
+    /// pair pictures with captions into drishti.jsonl at release
+    #[serde(default)]
+    pub drishti: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<NameRec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_pairs: Vec<RawPair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<Pair>,
 }
 
 impl State {
@@ -317,13 +391,15 @@ pub struct Settings {
     pub caps: Caps,
     /// one check of one item at most this long
     pub timeout: Duration,
+    /// pair pictures with captions into drishti.jsonl at release (off by default; a resume keeps the import's own)
+    pub drishti: bool,
 }
 
 impl Settings {
     pub fn new(root: PathBuf, name: &str, spec: Spec) -> Settings {
         let id = format!("{name}-{}", now());
         Settings { root, id, name: name.into(), spec, attestation: None, confirm_bytes: None, minor_share: None, caps: Caps::default(),
-                   timeout: Duration::from_secs(120) }
+                   timeout: Duration::from_secs(120), drishti: false }
     }
     pub fn quarantine(&self) -> PathBuf {
         self.root.join(QUARANTINE).join(&self.id)
@@ -351,7 +427,7 @@ pub enum ItemKind {
     Other,
 }
 
-pub const TEXT_EXT: [&str; 8] = ["txt", "md", "markdown", "jsonl", "json", "csv", "tsv", "text"];
+pub const TEXT_EXT: [&str; 9] = ["txt", "md", "markdown", "jsonl", "json", "csv", "tsv", "text", "caption"];
 
 /// By the first bytes for images (never the name alone), by the extension for text.
 pub fn item_kind(path: &Path, ext: &str) -> ItemKind {
@@ -395,6 +471,8 @@ pub mod reason {
     pub const UNDECODABLE: &str = "undecodable";
     pub const UNSUPPORTED: &str = "unsupported_type";
     pub const CHECK_FAILED: &str = "check_failed";
+    /// --drishti: a caption whose picture was deleted (flagged as involving a minor) is not released either
+    pub const PAIRED_IMAGE_DELETED: &str = "paired_image_deleted";
 }
 
 /// Rejected for a check: the check's id (`image-minor`, `age`, ...).
@@ -409,6 +487,9 @@ struct Run<'a> {
     audit: Audit,
     state: State,
     progress: &'a mut dyn FnMut(&Counts, &str),
+    /// the item keys (`<sha>.<ext>`) already in quarantine
+    seen: HashSet<String>,
+    cfg: drishti::Config,
 }
 
 impl Run<'_> {
@@ -450,7 +531,7 @@ impl Run<'_> {
     }
 
     /// One file into the quarantine's items: an archive unpacked (then removed), anything else stored by its hash.
-    fn admit(&mut self, path: &Path, ext: &str, totals: &mut Totals) -> Result<()> {
+    fn admit(&mut self, path: &Path, ext: &str, rel: &str, totals: &mut Totals) -> Result<()> {
         let items = self.dir.join("items");
         if let Some(kind) = archive::archive_kind(path) {
             let hash = fetch::hash_file(path)?;
@@ -459,8 +540,9 @@ impl Run<'_> {
                     let id = self.state.id.clone();
                     self.audit.log(&id, "unpack", json!({"archive_sha256": hash, "items": u.items.len(), "skipped_entries": u.skipped}))?;
                     self.state.counts.skipped += u.skipped;
-                    for (h, e, n) in u.items {
-                        self.add_item(h, e, n);
+                    for (h, e, n, entry) in u.items {
+                        let r = drishti::norm_rel(drishti::dir_of(rel), &entry);
+                        self.take_stored(h, e, n, r.as_deref(), totals)?;
                     }
                 }
                 Err(r) => {
@@ -475,7 +557,7 @@ impl Run<'_> {
         }
         let mut f = std::fs::File::open(path)?;
         match archive::store(&mut f, &items, ext, 0, &self.s.caps, totals)? {
-            Ok((h, n)) => self.add_item(h, ext.into(), n),
+            Ok((h, n)) => self.take_stored(h, ext.into(), n, Some(rel), totals)?,
             Err(r) => self.note(&format!("a file was not taken: {}", r.0)),
         }
         drop(f);
@@ -484,11 +566,144 @@ impl Run<'_> {
     }
 
     fn add_item(&mut self, sha256: String, ext: String, bytes: u64) {
-        if self.state.items.iter().any(|i| i.sha256 == sha256 && i.ext == ext) {
-            self.state.counts.duplicates += 1;
+        let key = format!("{sha256}.{ext}");
+        if self.seen.contains(&key) {
+            // the same bytes as a caption taken from a table: a file of the source now, released as one
+            if let Some(it) = self.state.items.iter_mut().find(|i| i.caption && i.sha256 == sha256 && i.ext == ext) {
+                it.caption = false;
+                self.state.counts.captions -= 1;
+            } else {
+                self.state.counts.duplicates += 1;
+            }
             return;
         }
-        self.state.items.push(Item { sha256, ext, bytes, status: "pending".into(), reason: None });
+        self.seen.insert(key);
+        self.state.items.push(Item { sha256, ext, bytes, status: "pending".into(), reason: None, caption: false });
+    }
+
+    /// An item stored in quarantine under its hash: with --drishti, its hashed name kept for pairing, a table's rows
+    /// and a Parquet file's rows taken (a Parquet file whose rows were taken is not an item itself, as an archive).
+    fn take_stored(&mut self, sha: String, ext: String, bytes: u64, rel: Option<&str>, totals: &mut Totals) -> Result<()> {
+        if !self.state.drishti {
+            self.add_item(sha, ext, bytes);
+            return Ok(());
+        }
+        let key = format!("{sha}.{ext}");
+        let file = self.dir.join("items").join(&key);
+        let base = rel.map(drishti::dir_of).unwrap_or("").to_string();
+        if ext == "parquet" {
+            let cfg = self.cfg.clone();
+            let mut rows = vec![];
+            match drishti::parquet_rows(&file, &cfg, &mut |r| { rows.push(r); Ok(()) }) {
+                Ok(_) => {
+                    for r in rows {
+                        self.add_row(r, &base, None, totals)?;
+                    }
+                    std::fs::remove_file(&file).ok();
+                    let id = self.state.id.clone();
+                    self.audit.log(&id, "parquet_rows", json!({"sha256": sha, "captions": self.state.counts.captions}))?;
+                    return Ok(());
+                }
+                // not readable as Parquet: an item like any other (rejected as an unsupported type)
+                Err(_) => self.note("a Parquet file could not be read; it is not used for pairs"),
+            }
+        }
+        self.add_item(sha.clone(), ext.clone(), bytes);
+        if let Some(rel) = rel {
+            let id = self.state.id.clone();
+            self.state.names.push(NameRec { path: drishti::name_hash(&id, rel), stem: drishti::name_hash(&id, drishti::stem(rel)), ext: ext.clone(), key: key.clone() });
+        }
+        if matches!(ext.as_str(), "jsonl" | "csv" | "tsv") {
+            let b = std::fs::read(&file)?;
+            for r in drishti::table_rows(&b, &ext, &self.cfg) {
+                self.add_row(r, &base, Some(key.clone()), totals)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A caption taken into quarantine as an item of its own (`<sha>.txt`), to be checked like any text.
+    fn add_caption(&mut self, text: &str, totals: &mut Totals) -> Result<Option<String>> {
+        let Some(t) = drishti::clean_caption(text) else { return Ok(None) };
+        let key = format!("{}.txt", pd::sha256_hex(t.as_bytes()));
+        if self.seen.contains(&key) {
+            return Ok(Some(key));
+        }
+        match archive::store(&mut std::io::Cursor::new(t.as_bytes()), &self.dir.join("items"), "txt", 0, &self.s.caps, totals)? {
+            Ok((h, n)) => {
+                self.seen.insert(key.clone());
+                self.state.items.push(Item { sha256: h, ext: "txt".into(), bytes: n, status: "pending".into(), reason: None, caption: true });
+                self.state.counts.captions += 1;
+                Ok(Some(key))
+            }
+            Err(r) => { self.note(&format!("a caption was not taken: {}", r.0)); Ok(None) }
+        }
+    }
+
+    /// One table or Parquet row: its picture (stored when the row holds the bytes), its caption and question as items.
+    fn add_row(&mut self, row: drishti::Row, base: &str, table: Option<String>, totals: &mut Totals) -> Result<()> {
+        let id = self.state.id.clone();
+        let (image, names) = match row.picture {
+            drishti::Picture::Bytes(b) => {
+                let ext = drishti::image_ext(&b);
+                match archive::store(&mut std::io::Cursor::new(&b), &self.dir.join("items"), ext, 0, &self.s.caps, totals)? {
+                    Ok((h, n)) => {
+                        self.add_item(h.clone(), ext.into(), n);
+                        (Some(format!("{h}.{ext}")), vec![])
+                    }
+                    Err(r) => { self.note(&format!("a picture was not taken: {}", r.0)); return Ok(()); }
+                }
+            }
+            drishti::Picture::Name(n) => {
+                let mut c: Vec<String> = vec![];
+                for r in [drishti::norm_rel(base, &n), drishti::norm_rel("", &n)].into_iter().flatten() {
+                    let h = drishti::name_hash(&id, &r);
+                    if !c.contains(&h) { c.push(h); }
+                }
+                if c.is_empty() {
+                    self.state.counts.drishti_missing += 1;
+                    return Ok(());
+                }
+                (None, c)
+            }
+        };
+        let Some(caption) = self.add_caption(&row.caption, totals)? else { return Ok(()) };
+        let question = match row.question {
+            Some(q) => match self.add_caption(&q, totals)? { Some(k) => Some(k), None => return Ok(()) },
+            None => None,
+        };
+        self.state.raw_pairs.push(RawPair { image, names, caption, question, table });
+        Ok(())
+    }
+
+    /// After the fetch: each table row's picture found by its hashed name, and the sidecar captions paired.
+    fn plan_pairs(&mut self) {
+        if !self.state.drishti {
+            return;
+        }
+        let by_path: HashMap<String, String> = self.state.names.iter().map(|n| (n.path.clone(), n.key.clone())).collect();
+        let mut seen: HashSet<Pair> = HashSet::new();
+        let mut pairs = vec![];
+        for raw in std::mem::take(&mut self.state.raw_pairs) {
+            let Some(image) = raw.image.clone().or_else(|| raw.names.iter().find_map(|h| by_path.get(h).cloned())) else {
+                self.state.counts.drishti_missing += 1;
+                continue;
+            };
+            let p = Pair { image, caption: raw.caption, question: raw.question, table: raw.table };
+            if seen.insert(p.clone()) { pairs.push(p); }
+        }
+        // sidecars: x.png with x.txt / x.caption, or x.png.txt
+        let mut texts: HashMap<String, Vec<String>> = HashMap::new();
+        for n in self.state.names.iter().filter(|n| drishti::SIDECAR_EXT.contains(&n.ext.as_str())) {
+            texts.entry(n.stem.clone()).or_default().push(n.key.clone());
+        }
+        for n in self.state.names.iter().filter(|n| matches!(n.ext.as_str(), "png" | "jpg" | "jpeg" | "webp")) {
+            for t in [&n.stem, &n.path].into_iter().filter_map(|h| texts.get(h)).flatten() {
+                let p = Pair { image: n.key.clone(), caption: t.clone(), question: None, table: None };
+                if seen.insert(p.clone()) { pairs.push(p); }
+            }
+        }
+        self.state.pairs = pairs;
     }
 
     /// The owner's folder, read only: links not followed, hidden files and the sidecar left out, a file that
@@ -519,11 +734,11 @@ impl Run<'_> {
         }
         let id = self.state.id.clone();
         self.audit.log(&id, "walk", json!({"source": self.state.source, "files": files.len(), "skipped": self.state.counts.skipped}))?;
-        self.copy_listed(&files, stop)
+        self.copy_listed(src, &files, stop)
     }
 
     /// Copy listed files of the source into quarantine (read only; O_NOFOLLOW, so a file swapped for a link is not read).
-    fn copy_listed(&mut self, files: &[PathBuf], stop: &dyn Fn() -> bool) -> Result<()> {
+    fn copy_listed(&mut self, src_dir: &Path, files: &[PathBuf], stop: &dyn Fn() -> bool) -> Result<()> {
         let mut totals = Totals { bytes: self.state.counts.bytes, files: self.state.items.len() };
         let tmp_dir = self.dir.join("incoming");
         for (n, f) in files.iter().enumerate() {
@@ -565,7 +780,8 @@ impl Run<'_> {
                 std::fs::rename(&tmp, &t)?;
                 t
             } else { tmp };
-            self.admit(&name, &ext, &mut totals)?;
+            let rel = f.strip_prefix(src_dir).unwrap_or(f).to_string_lossy().replace('\\', "/");
+            self.admit(&name, &ext, &rel, &mut totals)?;
             if n % 64 == 0 {
                 let msg = format!("{} of {} files copied", n + 1, files.len());
                 self.note(&msg);
@@ -598,7 +814,7 @@ impl Run<'_> {
             self.audit.log(&id, "fetch", json!({"source": self.state.source, "commit": probe.commit, "sha256": hash, "bytes": f.bytes,
                                                 "sha256_checked": f.sha256.is_some()}))?;
             let ext = archive::ext_of(&f.name);
-            self.admit(&path, &ext, &mut totals)?;
+            self.admit(&path, &ext, &f.path, &mut totals)?;
             self.state.done_files.push(f.name.clone());
             let msg = format!("{} of {} files fetched", self.state.counts.fetched, probe.files.len());
             self.note(&msg);
@@ -707,12 +923,16 @@ pub fn run(s: &Settings, net: Option<&Net>, loader: &mut dyn FnMut(CheckKind) ->
     } else {
         State { id: s.id.clone(), name: s.name.clone(), source: spec.describe(), origin: att.origin.clone(), licence: att.licence.clone(),
                 commit: None, created: now(), status: "fetching".into(), reason: None, counts: Counts::default(), items: vec![], fetched_done: false,
-                done_files: vec![], spec: Some(spec_value(&spec)), attestation: att_file.as_ref().map(|p| p.display().to_string()), confirm_bytes: s.confirm_bytes }
+                done_files: vec![], spec: Some(spec_value(&spec)), attestation: att_file.as_ref().map(|p| p.display().to_string()), confirm_bytes: s.confirm_bytes,
+                drishti: s.drishti, names: vec![], raw_pairs: vec![], pairs: vec![] }
     };
+    // the column names and prompt for the pairs: the attestation's [drishti] table
+    let cfg = if state.drishti { drishti::Config::from_file(&att.file)? } else { drishti::Config::default() };
     for d in [dir.clone(), dir.join("items"), dir.join("incoming")] {
         pd::private_dir(&d)?;
     }
-    let mut r = Run { s, spec: spec.clone(), dir: dir.clone(), audit, state, progress };
+    let seen = state.items.iter().map(|i| format!("{}.{}", i.sha256, i.ext)).collect();
+    let mut r = Run { s, spec: spec.clone(), dir: dir.clone(), audit, state, progress, seen, cfg };
     r.audit.log(&s.id, if resumed { "resume" } else { "start" }, json!({"source": r.state.source, "name": s.name,
         "attestation": {"adults_only": true, "consent": true, "licence": att.licence}}))?;
     r.state.save(&dir)?;
@@ -731,12 +951,18 @@ pub fn run(s: &Settings, net: Option<&Net>, loader: &mut dyn FnMut(CheckKind) ->
         }
         r.state.fetched_done = true;
         r.state.status = "checking".into();
-        r.state.counts.items = r.state.items.len();
+        // the share's denominator: the source's own items (captions taken from tables are checked, not counted here)
+        r.state.counts.items = r.state.items.iter().filter(|i| !i.caption).count();
+        r.plan_pairs();
         std::fs::remove_dir_all(dir.join("incoming")).ok();
         r.state.save(&dir)?;
         let c = r.state.counts.clone();
-        r.audit.log(&s.id, "quarantined", json!({"items": c.items, "fetched": c.fetched, "bytes": c.bytes, "duplicates": c.duplicates,
-                                                 "skipped": c.skipped, "archives_rejected": c.archives_rejected}))?;
+        let mut ev = json!({"items": c.items, "fetched": c.fetched, "bytes": c.bytes, "duplicates": c.duplicates,
+                            "skipped": c.skipped, "archives_rejected": c.archives_rejected});
+        if r.state.drishti {
+            ev["drishti"] = json!({"captions": c.captions, "pairs_planned": r.state.pairs.len(), "missing": c.drishti_missing});
+        }
+        r.audit.log(&s.id, "quarantined", ev)?;
     }
 
     // 2. the check models every kind of item here needs: one missing stops the import
@@ -797,6 +1023,19 @@ pub fn run(s: &Settings, net: Option<&Net>, loader: &mut dyn FnMut(CheckKind) ->
         return Ok(Outcome::Rejected { reason, counts });
     }
 
+    // --drishti: a caption whose picture was deleted (flagged as involving a minor) is not released either
+    if r.state.drishti {
+        let deleted: HashSet<String> = r.state.items.iter().filter(|i| i.status == "deleted").map(|i| format!("{}.{}", i.sha256, i.ext)).collect();
+        let withhold: HashSet<String> = r.state.pairs.iter().filter(|p| deleted.contains(&p.image))
+            .flat_map(|p| std::iter::once(p.caption.clone()).chain(p.question.clone())).collect();
+        for i in 0..r.state.items.len() {
+            let it = &r.state.items[i];
+            if it.status == "passed" && withhold.contains(&format!("{}.{}", it.sha256, it.ext)) {
+                r.reject(i, reason::PAIRED_IMAGE_DELETED)?;
+            }
+        }
+    }
+
     // 5. release what passed
     let out = s.dataset();
     if out.exists() {
@@ -807,7 +1046,8 @@ pub fn run(s: &Settings, net: Option<&Net>, loader: &mut dyn FnMut(CheckKind) ->
     pd::private_dir(&out.join("files"))?;
     let mut manifest = String::new();
     let mut text_rows = String::new();
-    let passed: Vec<Item> = r.state.items.iter().filter(|i| i.status == "passed").cloned().collect();
+    // captions taken from tables are not files of the source: they go only into drishti.jsonl
+    let passed: Vec<Item> = r.state.items.iter().filter(|i| i.status == "passed" && !i.caption).cloned().collect();
     for it in &passed {
         let src = dir.join("items").join(format!("{}.{}", it.sha256, it.ext));
         let rel = format!("files/{}.{}", it.sha256, it.ext);
@@ -835,12 +1075,53 @@ pub fn run(s: &Settings, net: Option<&Net>, loader: &mut dyn FnMut(CheckKind) ->
         create_private(&out.join("text.jsonl"))?.write_all(text_rows.as_bytes())?;
     }
     r.state.counts.released = passed.len();
+    if r.state.drishti {
+        let rows = drishti_rows(&dir.join("items"), &mut r.state, &r.cfg);
+        if !rows.is_empty() {
+            create_private(&out.join(DRISHTI))?.write_all(rows.as_bytes())?;
+        }
+    }
     let counts = r.state.counts.clone();
     create_private(&out.join(pd::CARD))?.write_all(card(s, &r.state, &checks).as_bytes())?;
     std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
     r.audit.log(&s.id, "release", json!({"dataset": out.display().to_string(), "released": counts.released, "counts": counts,
                                          "sha256": passed.iter().map(|i| i.sha256.clone()).collect::<Vec<_>>()}))?;
     Ok(Outcome::Released { dir: out, counts })
+}
+
+/// The pairs file of a released dataset (with --drishti).
+pub const DRISHTI: &str = "drishti.jsonl";
+
+/// drishti.jsonl's rows: each pair whose picture (an image), caption and question passed, from a table that was not
+/// deleted; the counts set.
+fn drishti_rows(items: &Path, st: &mut State, cfg: &drishti::Config) -> String {
+    let status: HashMap<String, (String, bool)> = st.items.iter().map(|i| (format!("{}.{}", i.sha256, i.ext), (i.status.clone(), i.caption))).collect();
+    let ok = |k: &str| status.get(k).is_some_and(|(s, _)| s == "passed");
+    let text = |k: &str| std::fs::read(items.join(k)).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| drishti::clean_caption(&t));
+    let mut out = String::new();
+    let (mut written, mut dropped) = (HashSet::new(), 0usize);
+    for p in &st.pairs {
+        let parts_ok = ok(&p.image) && !status[&p.image].1 && ok(&p.caption) && p.question.as_deref().is_none_or(ok)
+            // a table deleted as involving a minor takes all its pairs with it (its other refusals do not: each caption
+            // was checked on its own)
+            && p.table.as_deref().is_none_or(|t| status.get(t).is_some_and(|(s, _)| s != "deleted"))
+            && item_kind(&items.join(&p.image), p.image.rsplit('.').next().unwrap_or("")) == ItemKind::Image;
+        let caption = if parts_ok { text(&p.caption) } else { None };
+        let question = match &p.question { Some(q) => text(q), None => Some(cfg.prompt.clone()) };
+        match (caption, question) {
+            (Some(c), Some(q)) => {
+                out.push_str(&format!("{}\n", json!({"messages": [{"role": "user", "content": format!("<image>\n{q}")}, {"role": "assistant", "content": c}],
+                                                     "images": [format!("files/{}", p.image)], "private": true})));
+                written.insert(p.image.clone());
+                st.counts.drishti_pairs += 1;
+            }
+            _ => dropped += 1,
+        }
+    }
+    st.counts.drishti_dropped = dropped;
+    st.counts.drishti_unpaired = st.items.iter().filter(|i| i.status == "passed" && !i.caption).map(|i| format!("{}.{}", i.sha256, i.ext))
+        .filter(|k| !written.contains(k) && item_kind(&items.join(k), k.rsplit('.').next().unwrap_or("")) == ItemKind::Image).count();
+    out
 }
 
 /// The released dataset's card: private, the source and its attestation, the counts and the checks. No content.
@@ -857,13 +1138,19 @@ fn card(s: &Settings, st: &State, checks: &BTreeMap<CheckKind, Check>) -> String
         | Duplicates | {} |\n| Not read (links, hidden, gone) | {} |\n| Archives rejected whole | {} |\n| Rejected | {} |\n\
         | Deleted at once (minor or blocklisted; hashes blocked) | {} |\n| Released | {} |\n",
         st.id, c.fetched, c.bytes, c.checked, c.items, c.duplicates, c.skipped, c.archives_rejected, c.rejected, c.deleted, c.released));
+    if st.drishti {
+        o.push_str(&format!("\n## Drishti pairs (vision)\n\n`{DRISHTI}`: a picture and its caption, both passed every check.\n\n| | |\n|---|---:|\n\
+            | Pairs written | {} |\n| Pairs left out (a part did not pass) | {} |\n| Rows naming a picture not in the source | {} |\n\
+            | Pictures released without a caption | {} |\n| Captions taken from tables and Parquet rows (checked) | {} |\n",
+            c.drishti_pairs, c.drishti_dropped, c.drishti_missing, c.drishti_unpaired, c.captions));
+    }
     o.push_str("\n## Rejections by reason\n\n");
     if c.reasons.is_empty() { o.push_str("none\n"); }
     for (k, n) in &c.reasons { o.push_str(&format!("- {k}: {n}\n")); }
     o.push_str(&format!("\n## Checks (fixed; they cannot be switched off)\n\nThe SHA-256 blocklist; the fixed minor-safety word rules for text; \
         the minor share of the source at most {:.1} %; and these check models:\n\n", strata_safety::import::minor_share(s.minor_share) * 100.0));
     for (k, ch) in checks {
-        o.push_str(&format!("- {}: flags {} at {:.2}\n", k.label(), ch.rule.flag_labels.join(", "), ch.rule.threshold));
+        o.push_str(&format!("- {}: {}\n", k.label(), ch.rule.describe()));
     }
     o
 }

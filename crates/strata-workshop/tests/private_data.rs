@@ -353,3 +353,42 @@ fn video_frames_come_through_the_media_engine() {
     assert!(vision.iter().all(|v| v["meta"]["video"].as_str().unwrap().ends_with("clip.mp4")));
     assert!(vision.iter().all(|v| Path::new(v["image"].as_str().unwrap()).starts_with(t.join("private/set/frames"))));
 }
+
+/// `private-data --from-import`: refused for anything but a released private import, and (with no check models
+/// installed) before the model is asked anything; the server is asked only for its model list.
+#[test]
+fn captioning_an_import_is_refused_for_other_sources_and_without_check_models() {
+    let t = common::temp_dir("pd-from-import");
+    let data = t.join("data");
+    let (url, seen) = mock(models(), |_| describe("a flat grey square", &["grey"], "adult", false));
+    let run = |name: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_am2strata-workshop"))
+            .args(["--json", "private-data", "--from-import", name, "--drishti", "--writer", "mula-abliterated", "--data-dir"]).arg(&data)
+            .env("AM2STRATA_URL", &url).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
+    };
+    // no such import, and a private-data output (not an import) of the same name
+    let (ok, out) = run("set");
+    assert!(!ok && out.contains("not a released private import"), "{out}");
+    let own = data.join("private/datasets/set");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join(pd::CARD), format!("{}\n# Private dataset card: set\n\n**Private.** Built by Prastara's Workshop\n", pd::CARD_MARK)).unwrap();
+    let (ok, out) = run("set");
+    assert!(!ok && out.contains("not a released private import"), "{out}");
+    // a release as the import records it, but no text check models in <private>/check-models
+    std::fs::write(own.join(pd::CARD), format!("{}\n# Private dataset card: set\n\n**Private.** Imported by Prastara's Workshop on this PC\n\n\
+        ## Source\n\n- folder x\n- origin (the owner's words): test placeholders\n- adults only: attested\n- consent: attested\n- import: `set-1`\n", pd::CARD_MARK)).unwrap();
+    std::fs::create_dir_all(own.join("files")).unwrap();
+    let sha = pd::sha256_hex(&png([3, 3, 3]));
+    std::fs::write(own.join(format!("files/{sha}.png")), png([3, 3, 3])).unwrap();
+    std::fs::write(own.join("manifest.jsonl"), format!("{}\n", json!({"file": format!("files/{sha}.png"), "sha256": sha, "kind": "image", "import": "set-1", "private": true}))).unwrap();
+    std::fs::write(data.join("private/audit.jsonl"), format!("{}\n", json!({"event": "release", "import": "set-1"}))).unwrap();
+    let (ok, out) = run("set");
+    assert!(!ok && out.contains("check model is not installed") && out.contains("nothing is captioned"), "{out}");
+    assert!(seen.lock().unwrap().is_empty(), "no picture was sent to the model");
+    assert!(!own.join("drishti.jsonl").exists());
+    // --drishti only with --from-import
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_am2strata-workshop"))
+        .args(["--json", "private-data", "--name", "x", "--source"]).arg(t.join("src")).arg("--drishti").output().unwrap();
+    assert!(!o.status.success());
+}

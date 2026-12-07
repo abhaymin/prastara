@@ -66,10 +66,11 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// What unpacking gave: the new items (hash, extension, bytes) and the entries refused.
+/// What unpacking gave: the new items (hash, extension, bytes, the entry's name inside the archive) and the entries
+/// refused. The entry names are only for pairing pictures with captions in quarantine (hashed there, never kept).
 #[derive(Debug, Default)]
 pub struct Unpacked {
-    pub items: Vec<(String, String, u64)>,
+    pub items: Vec<(String, String, u64, String)>,
     /// links, devices and other entries that are not plain files
     pub skipped: usize,
 }
@@ -205,7 +206,7 @@ fn unzip(path: &Path, dir: &Path, caps: &Caps, totals: &mut Totals) -> Result<st
         let compressed = e.compressed_size().max(1);
         let ext = ext_of(&name);
         match store(&mut e, dir, &ext, compressed, caps, totals)? {
-            Ok((h, n)) => out.items.push((h, ext, n)),
+            Ok((h, n)) => out.items.push((h, ext, n, name.replace('\\', "/"))),
             Err(r) => return Ok(Err(r)),
         }
     }
@@ -307,7 +308,7 @@ fn untar(mut r: impl Read, dir: &Path, caps: &Caps, totals: &mut Totals) -> Resu
                         if k != size {
                             return Ok(Err(Rejected("the tar ends in the middle of an entry".into())));
                         }
-                        out.items.push((hsh, ext, k));
+                        out.items.push((hsh, ext, k, name.replace('\\', "/")));
                     }
                     Err(rj) => return Ok(Err(rj)),
                 }

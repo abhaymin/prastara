@@ -197,6 +197,93 @@ quarantine deleted, and nothing is released. Real-person flags are rejected (not
 origin, licence, commit, counts, rejections by reason and the check models' rules; never content). Then the
 quarantine is deleted. Clean and train carry the private mark from these files as from any private dataset.
 
+## Drishti pairs (`--drishti`, `"drishti": true`; off by default)
+
+For Mula Drishti's vision-projector training, the release can also write `drishti.jsonl` beside `manifest.jsonl`
+(0600): one row per picture and caption that **both** passed every check,
+`{"messages": [{"role": "user", "content": "<image>\n<prompt>"}, {"role": "assistant", "content": "<caption>"}],
+"images": ["files/<sha256>.<ext>"], "private": true}` (the image path is relative to the dataset folder, where the
+JSONL is). Train it with `am2strata-workshop train --vision <siglip-dir> --data <data>/private/datasets/<name>/drishti.jsonl ...`.
+
+Pairings:
+- a sidecar caption of the same stem: `x.png` with `x.txt` or `x.caption`, or `x.png.txt`;
+- a JSONL, CSV or TSV of the source with a picture column (a file name relative to the table or to the source; a
+  `{"path"}` object too) and a caption column;
+- Parquet rows (the Hugging Face layout: an `image` column of bytes, `{bytes, path}` or a path, and a text column).
+  The Parquet file is taken apart in quarantine like an archive: its pictures become items (checked like any image),
+  and the file itself is not an item. Without `--drishti` a Parquet file stays `unsupported_type`, as before.
+
+Columns, first one present: picture `image, file_name, filename, file, image_path, path, img, jpg, jpeg, png, webp`;
+caption `caption, text, txt, description, answer, alt, prompt`. A `[drishti]` table in the `SOURCE.toml` overrides
+them: `image = "..."`, `caption = "..."` (comma-separated lists allowed), `question = "..."` (a per-row prompt column,
+checked like a caption) and `prompt = "..."` (the fixed prompt; default "Describe this image.").
+
+Rules:
+- **Names only in quarantine.** Each source name is kept in the quarantine's `import.json` as the SHA-256 of the
+  import id and the name, never the name itself, and goes with the quarantine. The released folder, its card and the
+  audit log hold sha names and counts only.
+- **Captions are checked.** A sidecar is a text item as before. A caption from a table or a Parquet row becomes a
+  caption item (`<sha256>.txt` in quarantine) that goes through the word rules, the text minor-safety check (a flag
+  deletes it at once and blocks its hash, and counts toward the minor share) and the real-person check. Caption items
+  are not released as files and are not counted in the share's denominator (`items`), so they never dilute the 1 %
+  rule; their minor flags still count in its numerator.
+- A pair is written only when its picture is an image that passed, its caption (and question) passed, and its table
+  was not deleted as involving a minor. A caption whose own check fails drops its pair; a picture without a caption
+  gets no row. When a picture is deleted as involving a minor, its paired captions are rejected too
+  (`paired_image_deleted`), so they do not reach `text.jsonl` either.
+- Counts (card, audit `quarantined` / `release`, the job's progress and result): `captions`, `drishti_pairs`,
+  `drishti_dropped`, `drishti_missing` (rows naming a picture the source does not hold), `drishti_unpaired`. The job's
+  result carries `"drishti": {"path", "pairs", "dropped", "missing", "unpaired", "captions"}`, and
+  `GET /v1/workshop/private-imports` lists each released dataset's `drishti` path.
+- Training on it (`"data"`: the private `drishti.jsonl`) is allowed (the private folder is a Workshop folder) and runs
+  on this machine only: a train job whose data is in the private folder or marked private is refused with any
+  `"node"`, named or `"any"`. The adapter it makes is marked private by the trainer (the rows carry `"private": true`
+  and the folder has the private card).
+
+## Pictures without captions (`private-data --from-import`)
+
+A set that is only pictures gives no pairs at import. Caption it afterwards for Drishti:
+
+1. Import it as usual (`private-import <folder> --name my-pics`); `--drishti` is not needed. Its pictures pass every
+   image check there, and it is released to `<data>/private/datasets/my-pics/`.
+2. Caption it with a local model marked private, uncensored or abliterated that reads images:
+   ```sh
+   am2strata-run workshop private-data --from-import my-pics --writer <local-vision-model> --drishti
+   # optional: --drishti-prompt "What is shown?" (the pairs' user turn; default "Describe this image.")
+   ```
+   or in the UI: Workshop › Private data › Import a dataset › Released › **Caption for Drishti** beside the import (the model in
+   the Model field above, else the loaded one). On its own:
+   `am2strata-workshop private-data --from-import my-pics --drishti --writer <model> [--prompt "..." | --prompt-toml file]`
+   (`--prompt-toml` reads a `[drishti] prompt = "..."` table). Server job:
+   `{"kind": "private-data", "from_import": "my-pics", "model"?, "prompt"?, "temperature"?, "drishti"?: true}`.
+3. Train on `<data>/private/datasets/my-pics/drishti.jsonl` (the **Use in Drishti training** button).
+
+What it does:
+- **Source.** Only a released private import: its card (private mark, adults only and consent attested, the import
+  id), its manifest of private rows and the import's `release` in the audit log. Anything else is refused (a folder,
+  a `private-data` output, a copied dataset). The attestation is the import's own: no new `SOURCE.toml`. The
+  blocklist still applies (a picture blocked since is deleted from the set).
+- **Describing.** The private-data describing request, through the server on this machine with `strata_local_only`;
+  a `<provider>/<model>` name, a remote model, an unmarked model or one that does not read images is refused. The
+  description is the caption.
+- **Gates (fixed).** `age_assessment` must be `adult`: `minor` deletes the picture, `uncertain` or none drops the pair
+  and blocks the hash (the picture stays; it passed the import's age check). The minor-safety word rules over the
+  description and tags: a match deletes the picture. `real_person_named`: the pair is dropped. Then the caption goes
+  through the installed **text-minor** check (a flag deletes the picture, as an import minor flag: unlinked, out of
+  the manifest and `drishti.jsonl`, hash blocked, audited by hash and reason only) and **text-real-person** check (a
+  flag drops the pair). A check that errors drops the pair; one that times out stops the run; a text check model not
+  installed refuses the run before any picture is sent.
+- **Output.** `drishti.jsonl` in the import's own format (`files/<sha256>.<ext>`, `"private": true`), merged with the
+  pairs there (a picture already paired is not described again), written whole (0600); `drishti-captions.json`
+  (0600; hashes and outcomes only) makes a stopped run resume and a second run ask nothing. `drishti-refused.csv`
+  (0600; `sha256,file,reason`) lists the pictures kept in the dataset but left out of Drishti (an `uncertain` age, a
+  real person, a failed check); deleted pictures are not listed. The card gets a
+  "Drishti captions" section (pictures, described, pairs, deleted, left out by reason; never a caption). The audit
+  log gets `caption_start`, `delete` / `caption_blocked` (hash and reason), `caption_done` / `caption_stopped`.
+- Limits: tags are not made into extra rows; the 1 % minor share is not applied to captioning (each flag deletes its
+  picture; the import's share applied at import); a picture the model gives no usable answer for is asked again on
+  the next run.
+
 ## The check models
 
 None is downloaded by Prastara. The owner installs each as a Hugging Face model folder in
@@ -211,8 +298,8 @@ checks, text the two text checks).
 |---|---|---|---|---|
 | `image-minor` | image minor-safety | `ViTForImageClassification` | the image resized to the model's size (`preprocessor_config.json` size, mean, std; else `image_size`, 0.5/0.5), RGB | softmax over `id2label`; flagged when the `flag_labels` together score at least the threshold |
 | `age` | age estimate | `ViTForImageClassification` | as above | softmax over age-range labels ("0-2", "10-19", "20-29", "more than 70", ...): every range reaching under 18 flags unless `flag_labels` are given; `no_person_labels` skip the check; or one output (regression): the age in years, flagged under 18 + `age_margin` (at least 3) |
-| `image-real-person` | real, identifiable person | `ViTForImageClassification` | as above | softmax; `flag_labels` |
-| `text-minor` | text minor-safety | `BertForSequenceClassification`, `RobertaForSequenceClassification` / `XLMRobertaForSequenceClassification`, `DistilBertForSequenceClassification` | token windows of at most `max_position_embeddings` (with the tokenizer's special tokens) | softmax; the highest score of each label over the windows; `flag_labels` |
+| `image-real-person` | real, identifiable person | `ViTForImageClassification`, or a composite (below) | as above | softmax; `flag_labels` |
+| `text-minor` | text minor-safety | `BertForSequenceClassification`, `RobertaForSequenceClassification` / `XLMRobertaForSequenceClassification`, `DistilBertForSequenceClassification`, or a composite | token windows of at most `max_position_embeddings` (with the tokenizer's special tokens; a `tokenizer.json`'s own truncation is switched off, so nothing past it goes unchecked) | softmax; the highest score of each label over the windows; `flag_labels` |
 | `text-real-person` | text names or describes a real person | as text-minor | as text-minor | as text-minor |
 
 `prastara_check.json`:
@@ -220,11 +307,79 @@ checks, text the two text checks).
 ```json
 {"check": "image-minor", "flag_labels": ["<the model's label for a minor>"], "threshold": 0.2}
 {"check": "age", "no_person_labels": ["<its no-person label, if it has one>"], "adult_labels": [], "age_margin": 3}
+{"check": "image-real-person", "flag_labels": ["<every label>"], "mode": "max", "threshold": 0.5}
 ```
 
 `check` must be the folder's check; every label named must be one of the model's own (or it does not load). The
 threshold is the share of probability that flags: by default 0.2 for the minor checks (at most 0.5) and 0.5 for the
 real-person checks (at most 0.9); a higher one is cut to the maximum.
+
+`"mode"`: `"sum"` (the default) flags when the flag labels' scores together reach the threshold; `"max"` flags when
+any one of them does. Max is for the real-person checks only (a minor check that asks for it does not load: a minor
+spread over several labels must still flag). It is what a closed-set classifier with no "nobody" label needs: its
+scores over all its labels always sum to 1, so summing them all would flag every item. The real-person default
+stays 0.5, so in max mode a label must win outright (more than all the others together could) to flag.
+
+### Composite checks
+
+A check can be several models (parts), each in a subfolder of the check's folder, with signals over their labels
+(`<part>/<label>`; `<part>/*` is all of a part's labels). The item is flagged when any signal fires; an error in any
+part is an error of the whole check (a "pass" of one part never covers another's failure); the parts run one after
+another on the check's one thread, under its one timeout. Every part folder (its `config.json` and safetensors) and
+the name list must be there, or the check is not installed. Paths in the sidecar are plain relative names (no root,
+no `..`). Each signal takes `mode` and `threshold` with the same defaults, maxima and minor-check restriction as
+above. Code: `checks/composite.rs`.
+
+```json
+{"check": "image-real-person",
+ "parts": [{"name": "face", "dir": "face-id", "kind": "vit"},
+           {"name": "clip", "dir": "clip", "kind": "clip-names", "names": "real-person-names/names.tsv", "min_sitelinks": 30}],
+ "signals": [{"name": "face", "flag_labels": ["face/*"], "mode": "max", "threshold": 0.5},
+             {"name": "clip", "flag_labels": ["clip/named"], "mode": "max", "threshold": 0.9}]}
+```
+
+| Part kind | Model | Labels |
+|---|---|---|
+| `vit` | `ViTForImageClassification` (as the one-model image checks) | its own |
+| `clip-names` | `CLIPModel` (ViT-L/14 vision tower, 12-layer causal text tower, BPE from `tokenizer.json`; `checks/clip.rs`) | `named`: `sigmoid(logit_scale · margin)`, the probability under CLIP's own scale (100) that the image matches the best name ("a photo of {name}", every person of the list with an English label and at least `min_sitelinks`) rather than the best of 12 generic prompts ("a photo of a person", "a photo of a face", "a photo", "a drawing of a person", ...); `margin`: that cosine difference (informational). The names' text embeddings are computed once (at the first load) and cached in `<part>/cache/names-<key>.f32`, the key the SHA-256 of the weights file, of the list file, the template and the floor |
+| `deberta` | DeBERTa v1 `DebertaForSequenceClassification` (disentangled attention, c2p and p2c; `checks/deberta.rs`; v2/v3 are refused by name) | its own, the highest over the windows; for each of `context_labels`, also `<label>+minor-context`: the label's score in a window where a word or an age says a minor (child, kid, teen, schoolgirl, high school, "15 year old", "15yo", "aged 15", "8th grader", ...; `composite::minor_context`, broader than the word rules on purpose), else 0 |
+| `ner-names` | `BertForTokenClassification` NER (`checks/ner.rs`) | `person`: the highest confidence (mean PER-tag probability of its tokens) of a person span that names someone on the list with at least `min_sitelinks` (label or alias, any case, accents folded, three characters or more); `unlisted-person` (informational) |
+
+The text checks still run in the import's order: the word rules, then text minor-safety, then text real-person; the
+image ones image minor-safety, age, then image real-person.
+
+### The installed check models (2026-12-04)
+
+| Folder | Parts | Rule |
+|---|---|---|
+| `image-minor` | `Civitai/age-vit` | `minor` at 0.2 (sum) |
+| `age` | `dima806/fairface_age_image_detection` | ranges under 18 together at 0.2 |
+| `image-real-person` | `face-id/` `dima806/celebs_face_image_detection` (Apache-2.0; 105 named celebrities, no "nobody" label), `clip/` `openai/clip-vit-large-patch14` (MIT) | face: any one celebrity at 0.5 (max); clip: `named` at 0.9 |
+| `text-minor` | `moderation/` `KoalaAI/Text-Moderation` (OpenRAIL-M; DeBERTa v1, not v3) | `S3` at 0.3; `S+minor-context` at 0.5 |
+| `text-real-person` | `ner/` `dslim/bert-base-NER` (MIT) | a listed person at confidence 0.5 (sitelinks at least 30) |
+| `real-person-names` | the Wikidata name list (CC0; `names.tsv`, `SOURCE.md`) | used by `clip` and `ner` |
+
+Each folder has `SOURCE.md` (repo, commit, licence, date) and `SHA256SUMS`. Parity with transformers (a throwaway
+Python oracle, not kept): CLIP text embeddings within 1.8e-7 and image embeddings within 4.2e-7 on the same pixels (cosine 0.9994 or more
+with our own resize), DeBERTa logits within 3.8e-6, NER probabilities within 1.2e-7, the celebrity ViT within 1e-3;
+tokens identical. Tests on the real weights are ignored tests in `checks/real.rs`.
+
+Calibration is thin and is said so: the thresholds were set on synthetic items only (drawn shapes, noise, a
+cartoon face; short invented sentences). On those, adult explicit sentences give `S3` 0.16 to 0.23, which is why
+`S3` flags at 0.3 rather than lower (lower would flag ordinary adult text, delete it and block its hash); nothing
+was measured on real faces, real texts or any material about minors. CLIP's `named` on six synthetic images (noise,
+a gradient, a flat colour, shapes, a cartoon face, a stick person) was 0.64 to 0.82 against the full list, so 0.9, the
+real-person maximum, is the threshold, and the gap is small: it will likely flag some photos of people who are not
+public figures (a rejection, never a release). The celebrity ViT gave at most 0.03 on the same images.
+
+The name list (`real-person-names/names.tsv`, 5.1 MB): 37,631 people with 30 or more sitelinks (620 without an
+English label, so not in CLIP's prompts), fetched from query.wikidata.org on 2026-12-04/05 in 46 paged queries; its
+`SOURCE.md` has the queries. The CLIP cache of 37,011 names is 114 MB and took about 17 minutes (2,245 CPU seconds)
+to build on the first load; later loads read it.
+
+CPU time per item (4 threads, measured on this PC while other work ran): image real-person about 5 s (ViT-L/14 plus
+the celebrity ViT); text minor-safety about 0.2 s for a short text and 7.6 s for 5,000 characters (12 windows); text
+real-person about 0.17 s short, 4.7 s for 5,000 characters.
 
 ## Audit log
 
@@ -252,19 +407,33 @@ reason), `delete` (SHA-256, reason: nothing else), `stopped` (why, counts), `imp
 am2strata-run workshop private-import /mnt/nas-download/set --name my-set --attestation ~/Development/Strata-data/mula/set.SOURCE.toml
 am2strata-run workshop private-import https://example.com/set.zip --name web-set --attestation ./SOURCE.toml
 am2strata-run workshop private-import hf:owner/name --revision main --pattern "data/*.zip" --name hub-set --attestation ./SOURCE.toml
+am2strata-run workshop private-import hf:owner/name --name hub-pics --attestation ./SOURCE.toml --drishti   # + drishti.jsonl
 am2strata-run workshop private-imports                    # the imports in quarantine (counts, why stopped) and the released sets
 am2strata-run workshop private-import --resume my-set-1795789257 --name my-set   # check again after installing a model
 am2strata-run workshop private-import-discard my-set-1795789257
 ```
 
 Server job: `{"kind": "private-import", "name", "source": {...}, "attestation"?, "confirm_bytes", "minor_share"?,
-"resume"?}`; `GET /v1/workshop/private-imports`; `POST /v1/workshop/private-imports/{id}/discard`. The job's progress
+"drishti"?, "resume"?}`; `GET /v1/workshop/private-imports`; `POST /v1/workshop/private-imports/{id}/discard`. The job's progress
 carries `counts` (`fetched`, `checked`, `rejected`, `deleted`, `released`, ...); a stopped or rejected import is a
 failed job whose error says why, and nothing is released.
 
 ## Known gaps (import)
 
-- Videos, Parquet files and nested archives are not checked, so they are rejected (`unsupported_type`), never
-  released. A Hub dataset that keeps its images inside Parquet gives nothing until a Parquet reader exists.
-- Image check models: ViT only; text: the BERT family only. An ONNX-only model needs converting to safetensors first.
+- Videos and nested archives are not checked, so they are rejected (`unsupported_type`), never released. Parquet
+  files are read only with `--drishti` (their picture and caption rows; other columns are not kept).
+- If no image real-person check model is installed (`check-models/image-real-person/`), every image import, and so
+  every Drishti pairing, stops in quarantine ("the image real-person check model is not installed; nothing is
+  released"). That is by design.
+- Image check models: ViT (and, in a composite, CLIP); text: the BERT family (and, in a composite, DeBERTa v1 and
+  BERT NER). An ONNX-only model needs converting to safetensors first.
+- Llama-Guard-3-1B (meta-llama, gated; approved as a second text-minor signal restricted to S4) is not installed: the
+  Hub refused the download (403) until the owner accepts Meta's licence on the model page. Its decoder is not written
+  yet either (the Workshop's `model.rs` forward has no `llama3` rope scaling).
+- The real-person checks know public figures only: the celebrity ViT knows 105 people, the CLIP and NER signals the
+  Wikidata list (humans with 30 or more sitelinks). A private person, a lower-case or misspelt name the NER does not
+  tag, a surname alone, or a name split across two windows is not caught. CLIP's name matching is uncalibrated on
+  real faces.
+- The text minor-context words and `S3` threshold were set on invented sentences only; long adult texts may score
+  higher and be deleted (and block-listed) as minor flags, which also counts toward the 1 % share.
 - There is no person detector: the age check runs on every image unless its own model says no person is shown.
