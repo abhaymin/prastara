@@ -520,6 +520,9 @@
           <p class="ws-rail__group">Build</p>
           <button type="button" role="tab" data-ws-step="loop" aria-selected="false"><span>Loop a model</span><i class="ws-dot" data-ws-dot="loop" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="upcycle" aria-selected="false"><span>Upcycle to MoE</span><i class="ws-dot" data-ws-dot="upcycle" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="branch" aria-selected="false"><span>Branch</span><i class="ws-dot" data-ws-dot="branch" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="merge-branches" aria-selected="false"><span>Merge branches</span><i class="ws-dot" data-ws-dot="merge-branches" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="grow" aria-selected="false"><span>Grow</span><i class="ws-dot" data-ws-dot="grow" aria-hidden="true"></i></button>
           <p class="ws-rail__group">Train</p>
           <button type="button" role="tab" data-ws-step="train" aria-selected="false"><span>Train an adapter</span><i class="ws-dot" data-ws-dot="train" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="test" aria-selected="false"><span>Test</span><i class="ws-dot" data-ws-dot="test" aria-hidden="true"></i></button>
@@ -864,6 +867,116 @@ prompt = "Describe this image."    # the question each row asks</pre>
               <div class="ws-est" id="ws-x-est" aria-live="polite"></div>
               <div class="ws-est" id="ws-x-srv-est" aria-live="polite"></div>
               <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-export-moe">Export the qwen3moe GGUF</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="branch" hidden>
+          <header class="ws-panel__head"><h3>Branch a model (Growing Mula)</h3><p class="muted">Trains a LoRA on one domain's data over a dense root's feed-forward (and attention, if you choose). With native MXFP4 the forward pass sees the feed-forward rounded exactly as the merged mixture ships it, so nothing is lost at the merge. Before the first step the run checks that it gives the root's own logits. With a time budget the steps are sized from a measured one, and the run stops cleanly and saves the adapter. A gate suite runs on the root first, at about 5 % of the steps and at the end: a domain worse than the root's beyond its 95 % interval stops the run with "gate failed".</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">1 · Train a branch</h4>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-b-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-data">Domain data</label>
+                  <input class="st-input mono" id="ws-b-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/code.jsonl"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-hours">Time budget (hours) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-hours" type="number" min="0.01" max="1000" step="0.25" placeholder="the epochs decide"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-native">Native format</label>
+                  <select class="st-input" id="ws-b-native"><option value="mxfp4" selected>MXFP4 (as it ships)</option><option value="none">None (rounded at the merge)</option></select></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-rank">LoRA rank <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-rank" type="number" min="1" max="256" placeholder="16"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-name">Branch name <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-name" autocomplete="off" placeholder="the output folder's name"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-gate">Gate suite <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-gate" data-ws-pick="suites" autocomplete="off" placeholder="~/workshop/suites/code.json"></div>
+                <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-b-attn"> Train attention too (the merge averages it over the branches that trained it)</label>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-b-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-out">Output folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-out" placeholder="branches/ in the Workshop folder"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-branch">Train the branch</button></div>
+          </div>
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">2 · Heal the root <output class="muted small">optional</output></h4>
+              <p class="muted small">A short run on general data that makes the root itself native MXFP4: the adapter learns to make up for the rounding, and the merged result is a root whose feed-forward is MXFP4 already. Branch from the healed root afterwards.</p>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-h-data">General data</label>
+                  <input class="st-input mono" id="ws-h-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/general.jsonl"></div>
+                <div class="ws-field"><label class="st-label" for="ws-h-hours">Time budget (hours) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-h-hours" type="number" min="0.01" max="1000" step="0.25" placeholder="the epochs decide"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-h-merged">Healed root folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-h-merged" placeholder="&lt;root&gt;-healed in the Workshop folder"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="ws-heal">Heal the root (uses the root, devices and gate above)</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="merge-branches" hidden>
+          <header class="ws-panel__head"><h3>Merge branches into a mixture</h3><p class="muted">The root plus K branch adapters become a <code>qwen3moe</code> GGUF, written block by block. Each branch's feed-forward becomes an expert in MXFP4, rounded exactly as its training saw it; the root can be an expert too. Attention is the average over the branches that trained it. Each block's router comes from the domains' centroids, measured on a few rows of each branch's data. With every branch untrained the mixture answers as the root does.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-mb-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-branches">Branch adapters <output>one folder per line</output></label>
+                  <textarea class="st-input mono" id="ws-mb-branches" rows="4" placeholder="~/workshop/branches/code&#10;~/workshop/branches/maths"></textarea></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-data">Their data <output>optional, one per line in the same order</output></label>
+                  <textarea class="st-input mono" id="ws-mb-data" rows="3" placeholder="what each branch recorded"></textarea></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-topk">Experts per token (top-k)</label>
+                  <input class="st-input mono" id="ws-mb-topk" type="number" min="1" max="257" value="2"></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-dense">Attention and embeddings</label>
+                  <select class="st-input" id="ws-mb-dense"><option value="bf16" selected>BF16</option><option value="f16">F16</option><option value="f32">F32</option></select></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-rows">Centroid rows per branch</label>
+                  <input class="st-input mono" id="ws-mb-rows" type="number" min="1" max="100000" placeholder="256"></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-pre">Pre-tokenizer <output>only if asked for</output></label>
+                  <input class="st-input mono" id="ws-mb-pre" placeholder="e.g. qwen2"></div>
+                <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-mb-rootx"> Keep the root as an expert too</label>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-rootdata">Root expert's data <output>optional; default the branches' mean</output></label>
+                  <input class="st-input mono" id="ws-mb-rootdata" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/general.jsonl"></div>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-mb-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-out">Output file <output>optional</output></label>
+                  <input class="st-input mono" id="ws-mb-out" placeholder="&lt;root&gt;-mula&lt;K&gt;.gguf in the Workshop folder"></div>
+              </div>
+              <div class="ws-est" id="ws-mb-est" aria-live="polite"></div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-merge-branches">Merge into a qwen3moe GGUF</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="grow" hidden>
+          <header class="ws-panel__head"><h3>Grow a mixture by one expert</h3><p class="muted">Adds one more branch to a merged Mula GGUF: one more expert in each block and one more router row. The existing experts' bytes and router rows are copied as they are, so the mixture keeps everything it already knew. The new branch's attention is not folded in.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-in">Mixture (.gguf)</label>
+                  <input class="st-input mono" id="ws-gr-in" data-ws-pick="gguf" autocomplete="off" placeholder="~/workshop/Qwen3-8B-mula2.gguf"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-gr-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-branch">New branch adapter</label>
+                  <input class="st-input mono" id="ws-gr-branch" data-ws-pick="adapters" autocomplete="off" placeholder="~/workshop/branches/indic"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-data">Its data <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-data" data-ws-pick="datasets" autocomplete="off" placeholder="what the branch recorded"></div>
+                <div class="ws-field"><label class="st-label" for="ws-gr-topk">Experts per token (top-k) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-topk" type="number" min="1" max="257" placeholder="as it was"></div>
+                <div class="ws-field"><label class="st-label" for="ws-gr-rows">Centroid rows</label>
+                  <input class="st-input mono" id="ws-gr-rows" type="number" min="1" max="100000" placeholder="256"></div>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-gr-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-out">Output file <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-out" placeholder="&lt;mixture&gt;-grown.gguf"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-grow">Grow by one expert</button></div>
           </div>
           </div>
         </section>

@@ -4845,7 +4845,7 @@ async function wsFiles() {
 function wsError(m) { $("ws-error").textContent = m || ""; $("ws-error").hidden = !m; if (m) $("ws-work").scrollTo({top: 0, behavior: "smooth"}); }
 
 // which rail step a job belongs to, and what a job read and wrote
-const WS_STEP_OF = {datagen: "data", "private-data": "private", "private-import": "private", clean: "clean", loop: "loop", upcycle: "upcycle", "export-moe": "upcycle", abliterate: "abliterate", train: "train", merge: "merge", convert: "convert", quantize: "quantize", strata: "install", pack: "pack", regress: "test", "grade-train": "grade"};
+const WS_STEP_OF = {datagen: "data", "private-data": "private", "private-import": "private", clean: "clean", loop: "loop", upcycle: "upcycle", "export-moe": "upcycle", branch: "branch", heal: "branch", "merge-branches": "merge-branches", grow: "grow", abliterate: "abliterate", train: "train", merge: "merge", convert: "convert", quantize: "quantize", strata: "install", pack: "pack", regress: "test", "grade-train": "grade"};
 const wsJobIn = (x) => { const r = x.request || {}; return r.input || r.base || r.model || r.seeds || (r.sources || [])[0] || (r.inputs || [])[0] || ""; };
 const wsJobOut = (x) => x.result?.output || x.output || "";
 function wsJobCard(x) {
@@ -4868,7 +4868,7 @@ function wsJobCard(x) {
   const size = x.result?.bytes ? fmtBytes(x.result.bytes) : "";
   const acts = [];
   if (x.state === "queued" || running) acts.push(`<button class="st-btn st-btn--danger" data-ws-cancel="${x.id}">Cancel</button>`);
-  if (x.state === "done" && ["merge", "convert", "quantize", "loop", "upcycle", "export-moe", "abliterate", "train"].includes(x.kind) && x.result) acts.push(`<button class="st-btn st-btn--secondary" data-ws-next="${x.id}">Use next</button>`);
+  if (x.state === "done" && ["merge", "convert", "quantize", "loop", "upcycle", "export-moe", "abliterate", "train", "branch", "heal", "merge-branches", "grow"].includes(x.kind) && x.result) acts.push(`<button class="st-btn st-btn--secondary" data-ws-next="${x.id}">Use next</button>`);
   if ((x.kind === "datagen" && ["done", "cancelled"].includes(x.state)) || (x.kind === "clean" && x.state === "done")) acts.push(`<button class="st-btn st-btn--secondary" data-ws-review="${esc(x.output)}">Review</button>`);
   if (x.state === "done" && (x.kind === "strata" || (x.kind === "pack" && x.result?.model))) acts.push(`<button class="st-btn st-btn--secondary" data-ws-load="${esc(x.result?.model || "")}">Load it</button>`);
   const rows = [["Input", inp], ["Output", out], ["Node", x.node || ""], ["On the node", x.result?.remote_output || ""],
@@ -4926,6 +4926,14 @@ async function refreshJobs(pushed = null) {
       if (["loop", "merge", "abliterate"].includes(x.kind)) wsUse("convert", "ws-c-in", o); // a model folder → convert
       if (x.kind === "upcycle") wsUse("train", "ws-t-model", o);                    // an upcycled folder → train it
       if (x.kind === "export-moe") wsUse("install", "ws-s-in", o);                  // the qwen3moe GGUF → install
+      if (x.kind === "branch") {                                                    // a branch → the merge's list
+        const ta = $("ws-mb-branches"), have = ta.value.split("\n").map((l) => l.trim()).filter(Boolean);
+        if (!have.includes(x.output || o)) ta.value = [...have, x.output || o].join("\n");
+        if (!$("ws-mb-root").value.trim()) $("ws-mb-root").value = x.request?.model || "";
+        wsUse("merge-branches", "ws-mb-branches", ta.value); wsMbEst();
+      }
+      if (x.kind === "heal") wsUse("branch", "ws-b-root", o);                       // the healed root → branch from it
+      if (x.kind === "merge-branches" || x.kind === "grow") wsUse("install", "ws-s-in", o); // the mixture → install
       if (x.kind === "convert") wsUse("quantize", "ws-q-in", o);                    // GGUF → quantize
       if (x.kind === "train") { $("ws-m-base").value = x.request?.model || ""; wsUse("merge", "ws-m-adapter", x.output || o); } // adapter → merge
       if (x.kind === "quantize") wsUse("install", "ws-s-in", o);                    // quantized GGUF → install
@@ -5804,6 +5812,53 @@ $("ws-gt-start").onclick = (e) => {
                passes: $("ws-gt-passes").value.trim(), devices: wsSegDev("ws-gt-devs"), output: $("ws-gt-out").value.trim()};
   const rounds = req.rounds || 1;
   if (wsGpuYes(req.devices, `Grade and train (${rounds} round${rounds > 1 ? "s" : ""}: sampling, training and the tests in each)`)) wsSubmit(req, e.currentTarget);
+};
+// ------------------------------------------------------------------ Workshop: Build › Branch, Merge branches, Grow
+// Growing Mula (docs/MODEL-WORKSHOP-PLAN.md): a branch or heal on the GPUs takes them from the chat model, as training
+// does, so it goes through the same confirm; so does a merge or grow whose centroid pass runs on a GPU.
+for (const id of ["ws-b-devs", "ws-mb-devs", "ws-gr-devs"]) $(id).addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dev]");
+  if (b) for (const x of $(id).children) x.setAttribute("aria-checked", String(x === b));
+});
+const wsNum = (id) => { const v = $(id).value.trim(); return v === "" ? undefined : Number(v); };
+function wsBranchReq(kind) {
+  const r = {kind, model: $("ws-b-root").value.trim(), native: $("ws-b-native").value, rank: wsNum("ws-b-rank"),
+             gate_suite: $("ws-b-gate").value.trim(), devices: wsSegDev("ws-b-devs")};
+  if (kind === "branch") {
+    Object.assign(r, {data: $("ws-b-data").value.trim(), hours: wsNum("ws-b-hours"), branch_name: $("ws-b-name").value.trim(),
+                      output: $("ws-b-out").value.trim()});
+    if ($("ws-b-attn").checked) r.attention = true;
+  } else Object.assign(r, {data: $("ws-h-data").value.trim(), hours: wsNum("ws-h-hours"), merged: $("ws-h-merged").value.trim()});
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  return r;
+}
+$("ws-branch").onclick = (e) => { const r = wsBranchReq("branch"); if (wsGpuYes(r.devices, "This branch training")) wsSubmit(r, e.currentTarget); };
+$("ws-heal").onclick = (e) => { const r = wsBranchReq("heal"); if (wsGpuYes(r.devices, "Healing the root")) wsSubmit(r, e.currentTarget); };
+function wsMbEst() {
+  const k = wsLines("ws-mb-branches").length + ($("ws-mb-rootx").checked ? 1 : 0);
+  const top = Number($("ws-mb-topk").value) || 2;
+  $("ws-mb-est").innerHTML = k ? `<p class="small">K = <b>${k}</b> expert${k > 1 ? "s" : ""} per block, ${Math.min(top, k)} per token${top > k ? ` <span class="msg-error">(top-k is above the ${k} experts)</span>` : ""}.</p>`
+                               : '<p class="muted small">List the branch adapters to merge.</p>';
+}
+for (const id of ["ws-mb-branches", "ws-mb-topk", "ws-mb-rootx"]) $(id).addEventListener("input", wsMbEst);
+$("ws-mb-rootx").addEventListener("change", wsMbEst);
+wsMbEst();
+$("ws-merge-branches").onclick = (e) => {
+  const data = wsLines("ws-mb-data");
+  const r = {kind: "merge-branches", root: $("ws-mb-root").value.trim(), branches: wsLines("ws-mb-branches"), top_k: wsNum("ws-mb-topk"),
+             dense_type: $("ws-mb-dense").value, centroid_rows: wsNum("ws-mb-rows"), pre_tokenizer: $("ws-mb-pre").value.trim(),
+             devices: wsSegDev("ws-mb-devs"), output: $("ws-mb-out").value.trim()};
+  if (data.length) r.data = data;
+  if ($("ws-mb-rootx").checked) { r.root_expert = true; r.root_data = $("ws-mb-rootdata").value.trim(); }
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  if (wsGpuYes(r.devices, "The merge's centroid pass")) wsSubmit(r, e.currentTarget);
+};
+$("ws-grow").onclick = (e) => {
+  const r = {kind: "grow", input: $("ws-gr-in").value.trim(), root: $("ws-gr-root").value.trim(), branch: $("ws-gr-branch").value.trim(),
+             data: $("ws-gr-data").value.trim(), top_k: wsNum("ws-gr-topk"), centroid_rows: wsNum("ws-gr-rows"),
+             devices: wsSegDev("ws-gr-devs"), output: $("ws-gr-out").value.trim()};
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  if (wsGpuYes(r.devices, "Growing the mixture")) wsSubmit(r, e.currentTarget);
 };
 // the report card: one row per test and pass count, a regression marked (and listed above the table)
 function wsReportTable(r) {
