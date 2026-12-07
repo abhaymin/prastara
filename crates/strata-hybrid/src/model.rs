@@ -25,6 +25,8 @@ use crate::kvcache::{KvStore, KvType};
 pub(crate) mod inkling;
 #[cfg(test)]
 pub(crate) mod loop_tests;
+#[cfg(test)]
+mod drishti_tests;
 pub(crate) use inkling::InkSlot;
 
 /// One weight matrix in the GGUF: `rows` output features of `cols` inputs, in its stored encoding.
@@ -1330,16 +1332,19 @@ impl Model {
         }
     }
 
-    /// Whether `forward_embd` takes input rows (GENI's pictures): Inkling 2.
+    /// Whether `forward_embd` takes input rows (GENI's pictures): Inkling 2, and Drishti's qwen3 / qwen3moe (Mula,
+    /// the loop included), whose embedding rows enter the blocks as they are (no scale, no token norm).
     pub fn takes_rows(&self) -> bool {
-        self.ink.is_some()
+        self.ink.is_some() || self.hc == 0 && matches!(self.arch.as_str(), "qwen3" | "qwen3moe")
     }
 
-    /// One input row (an image row from the encoder, `n_embd` wide) through the model in place of a token: it skips
-    /// the token norm, as llama.cpp's inkling2 graph does for embeddings (`if (ubatch.token)`).
+    /// One input row (an image row from the encoder, `n_embd` wide) through the model in place of a token: Inkling's
+    /// skips the token norm, as llama.cpp's inkling2 graph does for embeddings (`if (ubatch.token)`); a qwen3's goes
+    /// where the token's embedding row would, at the next position (Drishti's projector rows).
     pub fn forward_embd(&self, st: &mut State, row: Vec<f32>) -> Vec<f32> {
-        let ink = self.ink.as_ref().expect("forward_embd: a model that takes rows");
-        debug_assert_eq!(row.len(), self.n_embd);
+        assert!(self.takes_rows(), "forward_embd: a model that takes rows");
+        assert_eq!(row.len(), self.n_embd, "an input row is n_embd wide");
+        let Some(ink) = self.ink.as_ref() else { return self.forward_x(st, row) };
         let logits = ink.forward(self, &mut st.ink, st.pos, row);
         st.pos += 1;
         logits
@@ -1355,7 +1360,12 @@ impl Model {
         if self.hc > 0 {
             return self.forward_hc(st, token);
         }
-        let mut x = self.embd.row(token as usize);
+        self.forward_x(st, self.embd.row(token as usize))
+    }
+
+    /// An input row (a token's embedding, or a picture's row) through the blocks at the next position.
+    fn forward_x(&self, st: &mut State, x: Vec<f32>) -> Vec<f32> {
+        let mut x = x;
         // AM2_DEBUG_LAYERS=1: a checksum of the hidden state after each block, to compare devices (CPU vs a GPU)
         let dbg = std::env::var_os("AM2_DEBUG_LAYERS").is_some();
         let n_layers = self.layers.len();

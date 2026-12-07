@@ -354,3 +354,23 @@ contexts, and Mula refining itself on Prastara's own tasks.
     the start is 2.208 (+1.29 nats, perplexity x3.65). The first epoch has to win that back.
   - `profile` at 512 tokens on two cards (rank 16 on the attention, experts rank 4 with A shared): 3,158 steps of 4
     conversations, about 15.1 h an epoch, 15.47 GB on the busiest card.
+- 2026-12-04, **M7 (Drishti) code, on the CPU** (branch `workshop/drishti`; no GPU run yet):
+  - the encoder: SigLIP2 so400m/14 at 384 (`Strata-data/models/siglip2-so400m-patch14-384`, Apache-2.0) in Rust,
+    `crates/strata-hybrid/src/siglip.rs` (`am2strata-vision --siglip <dir>`): [729, 1152] features, max abs diff
+    2.2e-4 against a float64 reference of the same math, 3.9 s a picture on 4 threads;
+  - the projector: `am2strata-workshop train --vision <encoder> [--projector new|DIR] [--pool 2] [--adapter DIR]
+    [--train-lora]` (`crates/strata-workshop/src/drishti.rs`): rows `{"messages": [...], "images": [...]}` with
+    `<image>` markers, 196 rows a picture at pool 2, the features cached once per picture, packed and streamed runs;
+  - `am2strata-workshop export-mmproj` writes the encoder and projector as one mmproj GGUF (projector type
+    `drishti`), which `am2strata-vision --mmproj` reads and a Kosha pack carries; the Rust engine takes the rows in
+    GENI on qwen3 / qwen3moe with the loop (CPU path).
+  - the feature cache keeps each picture after the fixed 2 x 2 pooling in f16 (`<sha256>.p2.f16`, 1.8 MB a picture,
+    was 3.4 MB raw f32; the pooling is a space-to-depth, so it keeps every value: a quarter-size cache would need an
+    averaging pool, a different projector); `--feature-prepool` / `--feature-dtype f32` keep the other layouts, and
+    `am2strata-workshop drishti-encode --data <jsonl> --vision <dir>` fills it ahead (resumable, 5.9 s a picture here);
+  - OCR pages: `am2strata-workshop render-pages` (`crates/strata-workshop/src/render_pages.rs`), Indian-script text
+    shaped by rustybuzz and drawn by ab_glyph in the Noto Sans/Serif fonts (`Strata-data/workshop/downloads/drishti/
+    fonts-noto`, OFL-1.1), rows with the exact text drawn; a first set in `Strata-data/workshop/datasets/drishti-v1/render`: 1,000 pages each
+    for hi, bn, ta, te, ml, kn, gu, pa, mr from the IndicCorp v2 and Aya parts (63 s on 4 threads, 5.6 GB of PNG).
+  - open: the projector's real training run (GPU), the device graph taking rows, Mula's chat template writing
+    `<|vision_start|><|image_pad|><|vision_end|>` for the server, OCR data.

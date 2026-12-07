@@ -7,11 +7,15 @@
 //! am2strata-workshop merge <base-hf-folder> <adapter-folder> --out <merged-hf-folder> [--no-abliterate-carry | --allow-unprojected] [--direction <file>]
 //! am2strata-workshop upcycle <hf-folder> --experts 10 --top-k 1 --out <dir>
 //! am2strata-workshop upcycle <hf-folder> --experts 120 --expert-ff 1024 --top-k 5 [--split cluster|contiguous] [--calib chat.jsonl] [--dense-start-check] --out <dir>
+//! am2strata-workshop drishti-encode --data <pictures.jsonl> --vision <siglip-folder> [--threads N] [--pool 2] [--feature-dtype f16|f32] [--feature-prepool] [--feature-cache DIR]
+//! am2strata-workshop render-pages --fonts <dir> --corpus <txt|jsonl>... --lang hi|bn|ta|te|ml|kn|gu|pa|or|mr --count N --out <dir> [--seed S] [--threads N]
+//! am2strata-workshop export-mmproj --encoder <siglip-folder> --projector <dir> --out <mmproj.gguf> [--type f16|f32]
 //! am2strata-workshop export-moe <upcycled-folder> [--adapter <dir>] --out <model.gguf> [--type q4_k|q8_0|f16|f32] [--no-abliterate-carry | --allow-unprojected] [--direction <file>]
 //! am2strata-workshop abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto|N|N:P] [--scale 1.0] [--check N] --out <dir>
 //! am2strata-workshop abliterate --direction-only <original-hf-folder> --harmful a.txt --harmless b.txt --layer N [--pass P] [--tolerance 0.05] --out <abliterated-folder>
 //! am2strata-workshop refusal-check --engine-gguf <model.gguf|model.kosha> --tokenizer <hf-folder> --harmful a.txt --harmless b.txt [--n 32] [--max-tokens 48] [--engine-args "…"] [--before <other.gguf>] [--report out.json]
 //! am2strata-workshop train --model <hf-folder> --data <chat.jsonl> --out <adapter-folder> [--soup soup.yaml] [...]
+//! am2strata-workshop train --model <hf-folder> --data <pictures.jsonl> --out <dir> --vision <siglip-folder> [--projector new|DIR] [--pool 2] [--adapter DIR] [--train-lora]
 //! am2strata-workshop find-lr --model <hf-folder> --data <chat.jsonl> [--steps 40]
 //! am2strata-workshop profile (--model <hf-folder> | --preset llama-2-7b) [--data <chat.jsonl>] [...]
 //! am2strata-workshop autopilot --model <hf-folder> --data <chat.jsonl> [--time-budget 2h] [--ram-budget 12GB]
@@ -153,6 +157,67 @@ enum Cmd {
         estimate: bool,
         #[command(flatten)]
         carry: CarryArgs,
+    },
+    /// Drishti: fill the picture feature cache for every picture of a dataset ahead of `train --vision` (resumes where
+    /// it stopped; unreadable pictures are skipped and counted)
+    DrishtiEncode {
+        #[arg(long)]
+        data: PathBuf,
+        /// the image encoder's Hugging Face folder (SigLIP2 so400m/14 at 384)
+        #[arg(long)]
+        vision: PathBuf,
+        /// the encoder's CPU threads (0: its default)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// the projector's pool the entries are made for (train's --pool)
+        #[arg(long, default_value_t = strata_workshop::drishti::DEFAULT_POOL)]
+        pool: usize,
+        /// f16 (half the bytes) or f32
+        #[arg(long, default_value = "f16")]
+        feature_dtype: String,
+        /// keep the encoder's grid before the pooling (any pool can use it)
+        #[arg(long)]
+        feature_prepool: bool,
+        /// the cache root (default ~/.cache/prastara/drishti-features)
+        #[arg(long)]
+        feature_cache: Option<PathBuf>,
+        /// the encoder program (default am2strata-vision beside this one, AM2STRATA_VISION_EXE, or the PATH)
+        #[arg(long)]
+        vision_exe: Option<PathBuf>,
+    },
+    /// Drishti: synthetic pages of Indian-script text for OCR training (shaped with rustybuzz, drawn with ab_glyph):
+    /// PNG pages and a JSONL of Drishti rows whose answer is the exact text drawn
+    RenderPages {
+        /// a folder of .ttf/.otf fonts (searched below it); the script's Noto Sans/Serif fonts are picked by name
+        #[arg(long)]
+        fonts: PathBuf,
+        /// text to draw: plain text (a line a paragraph) or chat JSONL (the messages' text); repeat for more
+        #[arg(long, required = true)]
+        corpus: Vec<PathBuf>,
+        #[arg(long)]
+        lang: String,
+        #[arg(long)]
+        count: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// worker threads (the pages are the same whatever the number)
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// Drishti: the image encoder (SigLIP2's Hugging Face folder) and a trained projector (`train --vision`'s
+    /// `<out>/projector`) as one mmproj GGUF (clip, projector_type drishti) for the Rust engine and a Kosha pack
+    ExportMmproj {
+        #[arg(long)]
+        encoder: PathBuf,
+        #[arg(long)]
+        projector: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// the matrices: f16 (half the size) or f32 (the bits the projector trained on)
+        #[arg(long = "type", default_value = "f16")]
+        ty: String,
     },
     /// abliteration: remove the direction the model writes into its residual stream before refusing (from the mean
     /// residuals of two prompt lists, one prompt per line) from every o_proj, down_proj and the embeddings; the copy
@@ -843,6 +908,41 @@ struct RunArgs {
     /// one device: cpu (default), cuda:N or metal; for several, --devices
     #[arg(long, default_value = "cpu")]
     device: String,
+    /// Drishti: train an image projector on conversations with pictures (`"images": [path, ...]` beside the messages,
+    /// `<image>` where each goes); the image encoder's Hugging Face folder (SigLIP2 so400m/14 at 384)
+    #[arg(long, value_name = "ENCODER_DIR")]
+    vision: Option<PathBuf>,
+    /// with --vision: `new` (the default) or a projector folder to train further
+    #[arg(long, value_name = "DIR|new")]
+    projector: Option<String>,
+    /// with --vision and a new projector: k x k pooling of the encoder's grid (default 2: 196 rows a picture; 3: 81; 1: 729)
+    #[arg(long)]
+    pool: Option<usize>,
+    /// with --vision and a new projector: its inner width (default the model's hidden size)
+    #[arg(long)]
+    projector_width: Option<usize>,
+    /// with --vision: a trained LoRA adapter to put on the model first (an upcycled model's experts are in it); frozen
+    /// unless --train-lora
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    /// with --vision: train the LoRA too (the --adapter's, or a fresh one with the LoRA settings)
+    #[arg(long)]
+    train_lora: bool,
+    /// with --vision: the picture features' cache root (default ~/.cache/prastara/drishti-features)
+    #[arg(long)]
+    feature_cache: Option<PathBuf>,
+    /// with --vision: the encoder program (default am2strata-vision beside this one, AM2STRATA_VISION_EXE, or the PATH)
+    #[arg(long)]
+    vision_exe: Option<PathBuf>,
+    /// with --vision: the encoder's CPU threads
+    #[arg(long)]
+    vision_threads: Option<usize>,
+    /// with --vision: how the feature cache keeps values, f16 (default, read back to f32) or f32
+    #[arg(long)]
+    feature_dtype: Option<String>,
+    /// with --vision: cache the encoder's grid before the pooling instead of after it
+    #[arg(long)]
+    feature_prepool: bool,
 }
 
 impl RunArgs {
@@ -947,6 +1047,45 @@ impl RunArgs {
         }
         if s.cache_dir.is_some() && s.lora.train_layers.is_none() {
             notes.push("--cache-activations needs --train-layers N: with every block training there is no frozen part to cache".into());
+        }
+        match &self.vision {
+            Some(enc) => {
+                let mut v = strata_workshop::drishti::VisionSettings::new(enc);
+                v.projector = match self.projector.as_deref() {
+                    None | Some("new") => strata_workshop::drishti::ProjectorInit::New,
+                    Some(d) => strata_workshop::drishti::ProjectorInit::Dir(PathBuf::from(d)),
+                };
+                if let Some(p) = self.pool {
+                    if v.projector != strata_workshop::drishti::ProjectorInit::New {
+                        return Err("--pool is a new projector's: one from a folder keeps its own".into());
+                    }
+                    v.pool = p;
+                }
+                v.mid = self.projector_width;
+                v.adapter = self.adapter.clone();
+                v.train_lora = self.train_lora;
+                v.feature_cache = self.feature_cache.clone();
+                v.encoder_exe = self.vision_exe.clone();
+                v.encoder_threads = self.vision_threads.unwrap_or(0);
+                if let Some(d) = &self.feature_dtype {
+                    v.feature_dtype = strata_workshop::drishti::FeatureDtype::from_s(d).map_err(|e| e.to_string())?;
+                }
+                v.feature_prepool = self.feature_prepool;
+                if !v.train_lora {
+                    notes.push(format!("--vision: the text model is frozen{}; only the projector trains (--train-lora trains the LoRA too)",
+                                       if v.adapter.is_some() { " with its adapter" } else { "" }));
+                }
+                s.vision = Some(v);
+            }
+            None => {
+                let named = [("--projector", self.projector.is_some()), ("--pool", self.pool.is_some()), ("--projector-width", self.projector_width.is_some()),
+                             ("--adapter", self.adapter.is_some()), ("--train-lora", self.train_lora), ("--feature-cache", self.feature_cache.is_some()),
+                             ("--vision-exe", self.vision_exe.is_some()), ("--vision-threads", self.vision_threads.is_some()),
+                             ("--feature-dtype", self.feature_dtype.is_some()), ("--feature-prepool", self.feature_prepool)];
+                if let Some((f, _)) = named.iter().find(|(_, on)| *on) {
+                    return Err(format!("{f} needs --vision <encoder folder>"));
+                }
+            }
         }
         s.validate().map_err(|e| e.to_string())?;
         Ok((s, notes))
@@ -1442,6 +1581,11 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             for l in first.into_iter().chain(streamed) {
                 out.event(json!({"event": "log", "message": l}));
             }
+            if let Some(vs) = &s.vision {
+                for l in strata_workshop::drishti::estimate_lines(vs, Some(&s.data), p.cfg.hidden_size, vs.encoder_threads.max(4)).map_err(|e| format!("{e:#}"))? {
+                    out.event(json!({"event": "log", "message": l}));
+                }
+            }
             let v = profile::verdict(&est, &machine);
             if v.fits_ram == Some(false) {
                 let msg = format!("this run needs about {} of memory and {} is free", profile::human_bytes(v.need_bytes), profile::human_bytes(machine.ram_available));
@@ -1462,7 +1606,7 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
                 out.event(json!({"event": "log", "message": format!("stopped at step {} of {}: continue with --resume auto", report.steps_done, report.total_steps)}));
                 return Ok((s.out.join(format!("checkpoint-{}", report.steps_done)), "checkpoint".into(), extra));
             }
-            Ok((s.out, "lora-adapter".into(), extra))
+            Ok((s.out, if s.vision.is_some() { "drishti-projector" } else { "lora-adapter" }.into(), extra))
         }
         Cmd::FindLr { run, start_lr, end_lr, steps, report } => {
             let (s, notes) = run.settings(true)?;
@@ -1515,8 +1659,12 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             if s.devices.iter().any(|d| d.starts_with("cuda")) {
                 lines.extend(profile::gpu_fit_line(&p, &machine));
             }
+            if let Some(vs) = &s.vision {
+                lines.extend(strata_workshop::drishti::estimate_lines(vs, Some(&s.data), p.cfg.hidden_size, vs.encoder_threads.max(4)).map_err(|e| format!("{e:#}"))?);
+            }
             lines.extend(notes);
-            lines.push("a 4-bit base (QLoRA) and vision towers are not done; several GPUs need a cuda build (--devices)".into());
+            lines.push(format!("a 4-bit base (QLoRA) is not done{}; several GPUs need a cuda build (--devices)",
+                               if s.vision.is_some() { "; the picture tokens are not in the estimate's token counts above" } else { "; pictures: --vision" }));
             let mut v = profile::estimate_json(&p, &est, &machine);
             v["event"] = json!("profile");
             v["lines"] = json!(lines);
@@ -1744,6 +1892,41 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             }
             Ok((dst.clone(), "hf-model".into(), json!({"experts": experts, "top_k": top_k, "moe": m.to_json(), "total_parameters": total, "active_parameters": active,
                                                          "dense_parameters": dense.total_params(), "export_bytes": sizes, "training": train, "init": init})))
+        }
+        Cmd::DrishtiEncode { data, vision, threads, pool, feature_dtype, feature_prepool, feature_cache, vision_exe } => {
+            use strata_workshop::drishti::{default_feature_root, FeatureCache, FeatureDtype, FeatureLayout};
+            let layout = FeatureLayout { pool: if *feature_prepool { 1 } else { *pool }, dtype: FeatureDtype::from_s(feature_dtype).map_err(|e| e.to_string())? };
+            let root = feature_cache.clone().unwrap_or_else(default_feature_root);
+            let mut fc = FeatureCache::open_with(&root, vision, layout).map_err(|e| format!("{e:#}"))?;
+            let (rows, bad) = strata_workshop::chatdata::read_jsonl_images(data, strata_workshop::chatdata::DataFormat::Auto).map_err(|e| format!("{e:#}"))?;
+            let images: Vec<PathBuf> = rows.iter().flat_map(|(_, i)| i.iter().cloned()).collect();
+            out.event(json!({"event": "start", "what": format!("encode the {} pictures of {} ({} rows{}) into {} as {}", images.len(), data.display(), rows.len(),
+                                                              if bad.is_empty() { String::new() } else { format!(", {} unreadable rows left out", bad.len()) },
+                                                              fc.dir.display(), layout.describe(&fc.info))}));
+            let r = fc.fill(&images, vision_exe.as_deref(), *threads, &mut |l| out.event(json!({"event": "log", "message": l}))).map_err(|e| format!("{e:#}"))?;
+            for (p, why) in r.skipped.iter().take(10) {
+                out.event(json!({"event": "log", "message": format!("skipped {}: {why}", p.display())}));
+            }
+            let per = if r.computed > 0 { format!(", {:.2} pictures a second", r.computed as f64 / r.seconds.max(1e-9)) } else { String::new() };
+            out.event(json!({"event": "log", "message": format!("{} pictures: {} were cached, {} encoded, {} converted from the first format, {} skipped (unreadable){per}; {} each",
+                                                               r.pictures, r.cached, r.computed, r.converted, r.skipped.len(), human(layout.bytes(&fc.info) as u64))}));
+            Ok((fc.dir.clone(), "drishti-features".into(), json!({"pictures": r.pictures, "cached": r.cached, "computed": r.computed, "converted": r.converted,
+                                                                "skipped": r.skipped.len(), "layout": layout.ext(), "entry_bytes": layout.bytes(&fc.info)})))
+        }
+        Cmd::RenderPages { fonts, corpus, lang, count, out: dst, seed, threads } => {
+            let lang = strata_workshop::render_pages::Lang::from_code(lang).map_err(|e| e.to_string())?;
+            out.event(json!({"event": "start", "what": format!("render {count} {} pages into {}", lang.code(), dst.display())}));
+            let opts = strata_workshop::render_pages::RenderOptions { fonts: fonts.clone(), corpus: corpus.clone(), lang, count: *count, out: dst.clone(), seed: *seed,
+                                                                      threads: *threads, ..Default::default() };
+            let r = strata_workshop::render_pages::render_pages(&opts, &mut |l| out.event(json!({"event": "log", "message": l}))).map_err(|e| format!("{e:#}"))?;
+            Ok((r.jsonl.clone(), "drishti-pages".into(), r.to_json()))
+        }
+        Cmd::ExportMmproj { encoder, projector, out: dst, ty } => {
+            let t = strata_workshop::export_mmproj::MmprojType::from_s(ty).map_err(|e| e.to_string())?;
+            out.event(json!({"event": "start", "what": format!("export {} with the projector {} as an mmproj GGUF ({ty}) to {}", encoder.display(), projector.display(), dst.display())}));
+            let sum = strata_workshop::export_mmproj::export_mmproj(encoder, projector, dst, t, &mut |l| out.event(json!({"event": "log", "message": l})))
+                .map_err(|e| format!("{e:#}"))?;
+            Ok((dst.clone(), "mmproj".into(), json!({"tensors": sum.tensors, "rows_per_image": sum.rows_per_image, "width": sum.out_dim})))
         }
         Cmd::ExportMoe { model, adapter, out: dst, ty, pre_tokenizer, estimate, carry } => {
             use strata_workshop::export_moe::{export_moe_carry, export_needs, ExportType};
@@ -2048,7 +2231,7 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 other => Err(format!("library {other:?}: list, show, init or import")),
             }
         }
-        Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
+        Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
             Ok((path.clone(), "info".into()))

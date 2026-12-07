@@ -2341,6 +2341,12 @@ impl LlamaModel {
         self.first_trained
     }
 
+    /// Where the trained part starts (Drishti puts it at 0: the gradient must reach the input rows through every
+    /// block, adapters or not). Only blocks in memory can be in it.
+    pub fn set_first_trained(&mut self, first: usize) {
+        self.first_trained = first.min(self.cfg.num_hidden_layers);
+    }
+
     pub fn lora_spec(&self) -> Option<&LoraSpec> {
         self.spec.as_ref()
     }
