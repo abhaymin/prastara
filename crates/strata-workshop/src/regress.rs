@@ -1196,6 +1196,46 @@ pub fn run(o: &Options, judge: Option<&dyn Judge>, emit: &mut dyn FnMut(Value), 
     Ok(Report { results, comparisons, json: report_json })
 }
 
+/// Run a suite's tests on a model already in memory (with whatever adapters it carries), as [`run`] does for one pass
+/// count, without writing a report: the training gate's measurement ([`crate::finetune::TrainSettings::gate`]). Judge
+/// tests are left out (they need a second model); a test that fails to run comes back with its error.
+pub fn run_loaded(model: &LlamaModel, tok: ChatTokenizer, suite: &Suite, max_prompt: usize, emit: &mut dyn FnMut(String),
+                  should_stop: &dyn Fn() -> bool) -> Result<Vec<TestResult>> {
+    let tok = if suite.thinking { tok } else { tok.without_thinking() };
+    let runner = CodeRunner::detect();
+    let gen = Generator::new(model, &tok, max_prompt);
+    let mut answers = String::new();
+    let mut out = Vec::new();
+    for spec in suite.tests.iter().filter(|t| t.kind != "judge") {
+        if should_stop() {
+            bail!("stopped");
+        }
+        let r = run_test(spec, model.passes(), Some(model), &tok, max_prompt, Some(&gen as &dyn Answer), &runner, None, &mut |_, _| {}, &mut answers, should_stop);
+        model.synchronize()?;
+        let r = r.unwrap_or_else(|e| {
+            let mut t = TestResult::new(spec, model.passes(), "", true);
+            t.error = Some(format!("{e:#}"));
+            t
+        });
+        match (&r.error, r.value) {
+            (Some(e), _) => emit(format!("{}: {e}", spec.name)),
+            (None, v) => emit(format!("{}: {} {} over {} items", spec.name, r.metric, v.map_or("-".into(), |v| format!("{v:.4}")), r.items.len())),
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The training gate's verdict: each test of `now` paired with the same test of `root` ([`compare`]); the ones whose
+/// paired 95 % interval lies wholly on the worse side (`regressed`) fail it.
+pub fn gate_failures(root: &[TestResult], now: &[TestResult]) -> Vec<(String, Comparison)> {
+    now.iter().filter_map(|n| {
+        let r = root.iter().find(|r| r.test == n.test && r.metric == n.metric && r.error.is_none())?;
+        let c = compare(n, r)?;
+        c.regressed.then(|| (n.test.clone(), c))
+    }).collect()
+}
+
 /// The most tokens a test's answers add to a prompt (what its generator may run to).
 fn answer_tokens(t: &TestSpec) -> usize {
     match t.kind.as_str() {

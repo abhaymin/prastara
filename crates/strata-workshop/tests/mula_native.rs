@@ -77,3 +77,97 @@ fn native_refuses_an_f16_base() {
     assert_eq!(NativeFormat::from_s("none").unwrap(), None);
     assert!(NativeFormat::from_s("nvfp4").is_err());
 }
+
+// ------------------------------------------------------------------------------------------------- training runs
+
+use strata_workshop::finetune::{self, TrainSettings};
+
+fn branch_settings(model: &std::path::Path, data: &std::path::Path, out: &std::path::Path) -> TrainSettings {
+    let mut s = TrainSettings::new(model, data, out);
+    s.lora = LoraSpec { r: 8, alpha: 16.0, dropout: 0.0, use_rslora: false, targets: vec![Target::Gate, Target::Up, Target::Down], train_layers: None, seed: 7 };
+    s.lr = 2e-2;
+    s.epochs = 4.0;
+    s.accumulation = 2;
+    s.max_len = 64;
+    s.val_split = 0.125;
+    s.warmup_ratio = 0.1;
+    s.save_steps = 0;
+    s.logging_steps = 1;
+    s.seed = 11;
+    s.branch = Some("colours".into());
+    s
+}
+
+fn quiet(_: finetune::Event) {}
+
+#[test]
+fn a_native_branch_learns_and_records_what_merge_branches_needs() {
+    let (root, model, data) = common::model_and_data("native-train");
+    let out = root.join("out");
+    let mut s = branch_settings(&model, &data, &out);
+    s.native = Some(NativeFormat::Mxfp4);
+    let mut logs = Vec::new();
+    let r = finetune::train(&s, &mut |e| if let finetune::Event::Log(l) = e { logs.push(l) }, &|| false).unwrap();
+    assert!(logs.iter().any(|l| l.starts_with("step-0 check: the model before training gives the root's logits exactly")), "{logs:#?}");
+    let (first, last) = (r.losses[0], *r.losses.last().unwrap());
+    assert!(last < 0.7 * first, "native training lowers the loss: {first} -> {last}");
+    let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join(finetune::CONFIG_FILE)).unwrap()).unwrap();
+    assert_eq!(cfg["prastara_native"]["format"], "mxfp4");
+    assert_eq!(cfg["prastara_branch"]["name"], "colours");
+    assert_eq!(cfg["prastara_branch"]["native"], "mxfp4");
+    // dropout is refused natively
+    s.lora.dropout = 0.1;
+    assert!(finetune::train(&s, &mut quiet, &|| false).unwrap_err().to_string().contains("dropout"));
+}
+
+#[test]
+fn hours_size_the_run_from_a_measured_step() {
+    let (root, model, data) = common::model_and_data("native-hours");
+    let full = finetune::total_steps(21, 4.0, 2, None);
+    let mut s = branch_settings(&model, &data, &root.join("tiny-budget"));
+    s.hours = Some(1e-7);
+    let mut logs = Vec::new();
+    let r = finetune::train(&s, &mut |e| if let finetune::Event::Log(l) = e { logs.push(l) }, &|| false).unwrap();
+    assert_eq!(r.total_steps, 1, "a budget smaller than a step still takes one: {logs:#?}");
+    assert!(logs.iter().any(|l| l.starts_with("--hours")), "{logs:#?}");
+    assert!(root.join("tiny-budget").join(finetune::ADAPTER_FILE).exists(), "the adapter is saved");
+    let mut s = branch_settings(&model, &data, &root.join("big-budget"));
+    s.hours = Some(100.0);
+    let r = finetune::train(&s, &mut quiet, &|| false).unwrap();
+    assert_eq!(r.total_steps, full, "a big budget never takes more than the epochs give");
+    assert!(!r.budget_stopped);
+}
+
+fn loss_suite(dir: &std::path::Path, rows: &[serde_json::Value]) -> std::path::PathBuf {
+    common::write_jsonl(&dir.join("gate.jsonl"), rows);
+    let suite = dir.join("gate-suite.json");
+    std::fs::write(&suite, serde_json::json!({"name": "gate", "tests": [{"name": "domain", "kind": "loss", "data": "gate.jsonl"}]}).to_string()).unwrap();
+    suite
+}
+
+#[test]
+fn the_gate_passes_a_branch_that_learns_and_fails_one_that_forgets() {
+    let (root, model, data) = common::model_and_data("native-gate");
+    // the domain the branch trains on: its loss falls, the gate passes at ~5 % and at the end
+    let good = root.join("good");
+    std::fs::create_dir_all(&good).unwrap();
+    let mut s = branch_settings(&model, &data, &good.join("out"));
+    s.gate = Some(loss_suite(&good, &common::chat_rows(12)));
+    let r = finetune::train(&s, &mut quiet, &|| false).unwrap();
+    let g = r.gate.unwrap();
+    assert_eq!(g["checks"].as_array().unwrap().len(), 2, "the early gate and the end's: {g:#}");
+    assert!(g["checks"].as_array().unwrap().iter().all(|c| c["passed"] == true));
+    assert!(good.join("out").join(finetune::GATE_FILE).exists());
+    // the same questions with other answers: training on the data makes them worse, the gate stops the run
+    let bad = root.join("bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    let wrong: Vec<serde_json::Value> = common::chat_rows(12).into_iter().map(|mut r| {
+        r["messages"][1]["content"] = serde_json::json!("QZXJ KWVY QZXJ KWVY");
+        r
+    }).collect();
+    let mut s = branch_settings(&model, &data, &bad.join("out"));
+    s.gate = Some(loss_suite(&bad, &wrong));
+    let e = finetune::train(&s, &mut quiet, &|| false).unwrap_err().to_string();
+    assert!(e.starts_with("gate failed at step"), "{e}");
+    assert!(!bad.join("out").join(finetune::ADAPTER_FILE).exists(), "a failed branch is not left where merge-branches takes adapters");
+}

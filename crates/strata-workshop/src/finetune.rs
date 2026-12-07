@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::chatdata::{self, ChatTokenizer, DataFormat, Example};
 use crate::layer_stream::{StreamMode, StreamOptions, StreamStats};
-use crate::model::{self, BaseDtype, Ctx, LlamaModel, LoraSpec, ModelConfig, PassLayout};
+use crate::model::{self, BaseDtype, Ctx, LlamaModel, LoraSpec, ModelConfig, NativeFormat, PassLayout};
 use crate::packing::Schedule;
 use crate::train::{hf_cosine_lr, AdamWState};
 
@@ -128,7 +128,25 @@ pub struct TrainSettings {
     pub tf32: bool,
     /// Drishti: train an image projector on conversations with pictures ([`crate::drishti`])
     pub vision: Option<crate::drishti::VisionSettings>,
+    /// train the feed-forward natively in this format (quantization-aware, [`LlamaModel::set_native`]): what is merged
+    /// from the adapter rounds exactly as the training saw it
+    pub native: Option<NativeFormat>,
+    /// a time budget in hours: the run's steps are sized from a short measured pass (never more than `epochs` gives),
+    /// and a run still going at the budget's end stops cleanly there with its adapter saved
+    pub hours: Option<f64>,
+    /// a regress suite ([`crate::regress::Suite`]) run on the model at step 0 (the root: B is zero), after
+    /// `gate_at` of the steps and at the end: a test whose paired 95 % interval is wholly worse than the root's fails
+    /// the run ("gate failed"). Judge tests are left out.
+    pub gate: Option<PathBuf>,
+    /// the early gate's place, a share of the steps (default 0.05)
+    pub gate_at: f64,
+    /// Branch-Train-MiX: this run is the branch `name` of Mula (recorded in the adapter's config as
+    /// `prastara_branch`, for merge-branches), and starts with the step-0 check
+    pub branch: Option<String>,
 }
+
+/// The step-0 check's tokens: a few, from the first conversation.
+pub const STEP0_TOKENS: usize = 16;
 
 /// LISA (Layerwise Importance Sampled AdamW, after Soup's `lisa`): every `interval` optimizer steps, `layers` of the
 /// blocks that carry adapters are sampled (by `seed` and the interval's number alone, so a resumed run samples the
@@ -185,7 +203,8 @@ impl TrainSettings {
             warmup_ratio: 0.03, weight_decay: 0.01, max_grad_norm: 1.0, seed: 42, cache_dir: None, save_steps: 100, eval_steps: 0,
             logging_steps: 10, resume: None, chat_template: None, score_everything: false, devices: Vec::new(), gradient_checkpointing: false,
             stream_layers: None, stream_buffers: crate::layer_stream::DEFAULT_BUFFERS, stream_cache: None, lisa: None, freeze_bottom: None,
-            pack: false, seqs_per_pass: 1, offload_checkpoints: None, tf32: false, vision: None,
+            pack: false, seqs_per_pass: 1, offload_checkpoints: None, tf32: false, vision: None, native: None, hours: None, gate: None,
+            gate_at: 0.05, branch: None,
         }
     }
 
@@ -228,6 +247,32 @@ impl TrainSettings {
                 bail!("LISA needs --lisa-layers and --lisa-interval of 1 or more");
             }
         }
+        if let Some(f) = self.native {
+            let f = f.as_str();
+            if self.lora.dropout > 0.0 {
+                bail!("--native {f}: LoRA dropout must be 0 (the rounded weight W + s·BA is one matrix for every row)");
+            }
+            if self.base_dtype == BaseDtype::F16 {
+                bail!("--native {f}: hold the base in bf16 or f32 (f16 cannot hold MXFP4's smallest steps)");
+            }
+            if self.vision.is_some() {
+                bail!("--native {f} with --vision is not supported");
+            }
+            if self.cache_dir.is_some() {
+                bail!("--native {f}: the activation cache is off (the frozen blocks' feed-forward is rounded too; the cache holds the unrounded states)");
+            }
+        }
+        if let Some(h) = self.hours {
+            if !(h > 0.0 && h.is_finite()) {
+                bail!("--hours {h}: a budget above 0");
+            }
+        }
+        if !(self.gate_at > 0.0 && self.gate_at < 1.0) {
+            bail!("--gate-at {}: a share of the steps between 0 and 1", self.gate_at);
+        }
+        if let Some(g) = &self.gate {
+            crate::regress::Suite::load(g).with_context(|| format!("--gate-suite {}", g.display()))?;
+        }
         if let Some(v) = &self.vision {
             if !(1..=8).contains(&v.pool) {
                 bail!("--pool {}: 1 to 8", v.pool);
@@ -263,6 +308,9 @@ impl TrainSettings {
         // packing changes the steps (sequences per pass does not: the same sums, other memory)
         if self.tf32 {
             v["tf32"] = json!(true);
+        }
+        if let Some(f) = self.native {
+            v["native"] = json!(f.as_str());
         }
         if self.pack {
             v["pack"] = json!(true);
@@ -315,7 +363,14 @@ pub struct TrainReport {
     pub peak_rss_bytes: Option<u64>,
     /// what layer streaming copied (None: not streamed)
     pub stream: Option<StreamStats>,
+    /// the time budget (`hours`) ended the run before its last step (the adapter was saved)
+    pub budget_stopped: bool,
+    /// the gate's measurements (`gate`), as written to `gate.json`
+    pub gate: Option<Value>,
 }
+
+/// The gate's file in the output folder.
+pub const GATE_FILE: &str = "gate.json";
 
 /// A test hook: the micro-step with this number fails, after its backward pass, as if the device had run out of
 /// memory (`usize::MAX`: never), [`INJECT_OOM_TIMES`] times. One failure is retried and must give the run it would
@@ -691,6 +746,8 @@ struct Runner {
     var_block: Vec<Option<usize>>,
     /// lines for the log from inside a step (LISA's samples)
     pending: Vec<String>,
+    /// keys written into the adapter's config beside PEFT's (`prastara_native`, `prastara_branch`)
+    extra_config: Value,
     /// Drishti: the projector, the features and the picture tokens
     vision: Option<VisionRun>,
 }
@@ -789,6 +846,11 @@ impl Runner {
                 model.set_first_trained(0);
             }
         }
+        if let Some(f) = s.native {
+            model.set_native(f)?;
+            on_event(Event::Log(format!("native {}: the feed-forward of every block runs rounded (W + s·BA, then {}), the gradient passes straight through; attention, norms and embeddings stay {}",
+                                        f.as_str(), f.as_str(), s.base_dtype.as_str())));
+        }
         if s.stream_layers.is_some() && !s.gradient_checkpointing {
             on_event(Event::Log("layer streaming turns gradient checkpointing on: the backward pass replays each block from its streamed weights".into()));
         }
@@ -855,7 +917,48 @@ impl Runner {
                   offload_auto: s.offload_checkpoints.is_none() && (s.gradient_checkpointing || s.stream_layers.is_some()),
                   tokens_seen: 0, lower_in_memory, last_aux: None, private: false,
                   mem_trace: std::env::var_os("AM2_MEM_TRACE").map(PathBuf::from).or_else(|| Some(s.out.join("memory-trace.log"))), lisa, var_block,
-                  pending: Vec::new(), vision })
+                  pending: Vec::new(), vision, extra_config: json!({}) })
+    }
+
+    /// The step-0 check: before any step, the model with its fresh adapters (B = 0) gives the root's logits exactly
+    /// (bit for bit) on the first conversation's first [`STEP0_TOKENS`] tokens. Natively, the root is the rounded one.
+    fn step0_check(&self) -> Result<String> {
+        if self.cache.is_some() || self.vision.is_some() {
+            return Ok("step-0 check skipped (the lower blocks are cached, or pictures lead the input)".into());
+        }
+        let ex = self.data.train.first().ok_or_else(|| anyhow!("no conversation to train on"))?;
+        let tokens = &ex.tokens[..ex.tokens.len().min(STEP0_TOKENS)];
+        let bits = |t: Tensor| -> Result<Vec<u32>> { Ok(t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect()) };
+        let with = bits(self.model.forward(tokens, &Ctx::inference())?)?;
+        let root = bits(self.model.forward(tokens, &Ctx::root())?)?;
+        let differ = with.iter().zip(&root).filter(|(a, b)| a != b).count();
+        if differ > 0 {
+            bail!("step-0 check failed: before training, the model with its adapters differs from the root in {differ} of {} logits \
+                   (a fresh adapter's B must be zero)", with.len());
+        }
+        Ok(format!("step-0 check: the model before training gives the root's logits exactly ({} tokens, {} logits)", tokens.len(), with.len()))
+    }
+
+    /// Seconds an optimizer step takes, measured on two passes of the first units (the second counts: the first warms
+    /// the caches). Their gradients are thrown away; nothing of the run changes.
+    fn probe_step_seconds(&mut self) -> Result<f64> {
+        let n = self.seqs_per_pass.min(self.accumulation).max(1).min(self.sched.total().max(1));
+        let units: Vec<Vec<usize>> = (0..n).map(|j| self.sched.unit(j).to_vec()).collect();
+        let mut last = 0.0;
+        for _ in 0..2 {
+            let t = Instant::now();
+            let o = self.micro(0, 0, &units, 0.0)?;
+            drop(o);
+            last = t.elapsed().as_secs_f64();
+        }
+        Ok(last * self.accumulation.div_ceil(n) as f64)
+    }
+
+    /// The gate suite on the model as it is now.
+    fn gate_run(&self, s: &TrainSettings, suite: &crate::regress::Suite, on_event: &mut dyn FnMut(Event), should_stop: &dyn Fn() -> bool)
+                -> Result<Vec<crate::regress::TestResult>> {
+        let tok = ChatTokenizer::load(&s.model, s.chat_template.as_deref())?;
+        crate::regress::run_loaded(&self.model, tok, suite, s.max_len, &mut |l| on_event(Event::Log(format!("gate: {l}"))), should_stop)
     }
 
     /// LISA: the blocks of the interval step `step` is in. Moving to a new interval clears the moments of the blocks
@@ -1232,7 +1335,13 @@ impl Runner {
         };
         let tensors: HashMap<String, Tensor> = model::adapter_tensors(&self.model).into_iter().collect();
         candle_core::safetensors::save(&tensors, dir.join(ADAPTER_FILE))?;
-        std::fs::write(dir.join(CONFIG_FILE), serde_json::to_string_pretty(&model::adapter_config(spec, &self.model.cfg, &base.display().to_string()))?)?;
+        let mut config = model::adapter_config(spec, &self.model.cfg, &base.display().to_string());
+        if let (Some(c), Some(extra)) = (config.as_object_mut(), self.extra_config.as_object()) {
+            for (k, v) in extra {
+                c.insert(k.clone(), v.clone());
+            }
+        }
+        std::fs::write(dir.join(CONFIG_FILE), serde_json::to_string_pretty(&config)?)?;
         if self.private {
             crate::private_data::mark_config_private(&dir.join(CONFIG_FILE))?;
         }
@@ -1348,9 +1457,68 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
         on_event(Event::Log("--seqs-per-pass auto is resolved by the command from the cards' free memory; 1 here".into()));
     }
     let mut run = Runner::new(s, data, on_event)?;
+    if let Some(f) = s.native {
+        run.extra_config["prastara_native"] = json!({"format": f.as_str(), "base_dtype": s.base_dtype.as_str()});
+    }
+    if let Some(b) = &s.branch {
+        run.extra_config["prastara_branch"] = json!({"name": b, "root": s.model.display().to_string(), "data": s.data.display().to_string(),
+                                                     "native": s.native.map(|f| f.as_str())});
+    }
+    let resume_dir = match &s.resume {
+        Some(Resume::Dir(d)) => Some(d.clone()),
+        Some(Resume::Auto) => latest_checkpoint(&s.out),
+        None => None,
+    };
+    let suite = s.gate.as_deref().map(crate::regress::Suite::load).transpose()?;
     // the units (conversations, or packed sequences) the run takes, and its steps
     let units = run.sched.total();
-    let total = total_units_steps(units, s.accumulation, s.max_steps);
+    let mut total = total_units_steps(units, s.accumulation, s.max_steps);
+    let deadline = s.hours.map(|h| t0 + std::time::Duration::from_secs_f64(h * 3600.0));
+    let mut gate_seconds = 0.0;
+    let fresh = resume_dir.is_none();
+    if fresh && (s.native.is_some() || s.branch.is_some() || suite.is_some()) {
+        on_event(Event::Log(run.step0_check()?));
+    }
+    // the gate's first measurement: the root (every B is zero before the first step)
+    let mut gate_log: Value = json!({"suite": s.gate.as_ref().map(|g| g.display().to_string()), "checks": []});
+    let mut gate_root: Vec<crate::regress::TestResult> = Vec::new();
+    if let Some(suite) = &suite {
+        let saved = s.out.join(GATE_FILE);
+        if !fresh && saved.exists() {
+            gate_log = serde_json::from_str(&std::fs::read_to_string(&saved)?)?;
+            gate_root = gate_log["root"].as_array().into_iter().flatten().filter_map(crate::regress::TestResult::from_json).collect();
+            on_event(Event::Log(format!("gate: the root's results from {}", saved.display())));
+        } else {
+            on_event(Event::Log(format!("gate: measuring the root on {} ({} tests)", suite.name, suite.tests.iter().filter(|t| t.kind != "judge").count())));
+            let tg = Instant::now();
+            gate_root = run.gate_run(s, suite, on_event, should_stop)?;
+            gate_seconds = tg.elapsed().as_secs_f64();
+            gate_log["root"] = json!(gate_root.iter().map(|r| r.to_json()).collect::<Vec<_>>());
+            std::fs::create_dir_all(&s.out)?;
+            std::fs::write(&saved, serde_json::to_string_pretty(&gate_log)?)?;
+        }
+    }
+    if let Some(h) = s.hours {
+        match resume_dir.as_ref().map(|d| -> Result<Value> { Ok(serde_json::from_str(&std::fs::read_to_string(d.join(STATE_FILE))?)?) }) {
+            // a resumed run keeps the steps its checkpoint was sized to (they are part of its settings)
+            Some(state) => {
+                if let Some(t) = state?["settings"]["total_steps"].as_u64() {
+                    total = (t as usize).min(total).max(1);
+                }
+            }
+            None => {
+                let per_step = run.probe_step_seconds()?;
+                // what is left of the budget after loading, the probe and the gates (the root's, then two more), with a
+                // tenth kept back for the evaluation, the checkpoints and the adapter's save
+                let left = h * 3600.0 - t0.elapsed().as_secs_f64() - 2.0 * gate_seconds;
+                let fit = ((0.9 * left) / per_step.max(1e-9)).floor().max(1.0) as usize;
+                on_event(Event::Log(format!("--hours {h}: a step takes about {per_step:.2} s; {} steps fit in what is left ({:.0} s){}", fit.min(total), left.max(0.0),
+                                            if fit < total { format!(" of the {total} the epochs give") } else { String::new() })));
+                total = total.min(fit);
+            }
+        }
+    }
+    let gate_step = (suite.is_some() && total > 2).then(|| ((s.gate_at * total as f64).ceil() as usize).clamp(1, total - 1));
     let total_micro = units.min(total * s.accumulation);
     let warmup = (s.warmup_ratio * total as f64).ceil() as usize;
     let fingerprint = s.fingerprint(n_train, total, units);
@@ -1374,18 +1542,34 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
         n_train, n_eval, total, s.accumulation, if s.pack { "sequences" } else { "conversations" }, warmup, trainable, run.model.first_trained(), run.model.cfg.num_hidden_layers - 1, s.base_dtype.as_str())));
 
     let (mut step, mut losses) = (0usize, Vec::new());
-    let resume_dir = match &s.resume {
-        Some(Resume::Dir(d)) => Some(d.clone()),
-        Some(Resume::Auto) => latest_checkpoint(&s.out),
-        None => None,
-    };
     if let Some(dir) = resume_dir {
         (step, losses) = run.load_checkpoint(&dir, &fingerprint)?;
         on_event(Event::Log(format!("resumed from {} at step {step}", dir.display())));
     }
     let start_step = step;
     let mut stopped = false;
+    let mut budget_stopped = false;
     let mut eval = None;
+    // one gate measurement: the results against the root's, logged, kept in gate.json; a failure ends the run
+    let mut gate_check = |run: &Runner, step: usize, on_event: &mut dyn FnMut(Event), gate_log: &mut Value| -> Result<()> {
+        let Some(suite) = &suite else { return Ok(()) };
+        on_event(Event::Log(format!("gate at step {step} of {total}")));
+        let now = run.gate_run(s, suite, on_event, should_stop)?;
+        let failed = crate::regress::gate_failures(&gate_root, &now);
+        let entry = json!({"step": step, "results": now.iter().map(|r| r.to_json()).collect::<Vec<_>>(), "passed": failed.is_empty(),
+                           "failed": failed.iter().map(|(t, c)| json!({"test": t, "root": c.before, "now": c.after, "delta": c.delta, "ci": [c.ci.0, c.ci.1]})).collect::<Vec<_>>()});
+        if let Some(a) = gate_log["checks"].as_array_mut() {
+            a.push(entry);
+        }
+        std::fs::create_dir_all(&s.out)?;
+        std::fs::write(s.out.join(GATE_FILE), serde_json::to_string_pretty(gate_log)?)?;
+        if !failed.is_empty() {
+            let what: Vec<String> = failed.iter().map(|(t, c)| format!("{t}: root {:.4}, now {:.4} (95 % interval of the change {:.4} to {:.4})", c.before, c.after, c.ci.0, c.ci.1)).collect();
+            bail!("gate failed at step {step}: worse than the root beyond the 95 % interval on {} ({}); see {}", failed.len(), what.join("; "), s.out.join(GATE_FILE).display());
+        }
+        on_event(Event::Log(format!("gate passed at step {step}: no test is worse than the root beyond its 95 % interval")));
+        Ok(())
+    };
     let t_steps = Instant::now();
     while step < total {
         let count = s.accumulation.min(total_micro - step * s.accumulation).max(1);
@@ -1418,11 +1602,24 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
             stopped = true;
             break;
         }
+        if gate_step == Some(step) {
+            gate_check(&run, step, on_event, &mut gate_log)?;
+        }
+        if step < total && deadline.is_some_and(|d| Instant::now() >= d) {
+            on_event(Event::Log(format!("--hours: the budget ends at step {step} of {total}; the adapter is saved as it is")));
+            budget_stopped = true;
+            break;
+        }
     }
     if !stopped {
         eval = run.eval_loss()?;
         if let Some(l) = eval {
             on_event(Event::Eval { step, loss: l });
+        }
+        if let Err(e) = gate_check(&run, step, on_event, &mut gate_log) {
+            // the failed adapter is kept aside for a look, never where merge-branches would take it
+            run.save_adapter(&s.out.join("gate-failed"), &s.model, &s.lora)?;
+            return Err(e);
         }
         // the finished adapter, in PEFT's format, at the top of the output folder
         run.save_adapter(&s.out, &s.model, &s.lora)?;
@@ -1445,6 +1642,7 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
         out: s.out.clone(), steps_done: step, total_steps: total, stopped, losses: losses.clone(), eval_loss: eval, train_examples: n_train,
         eval_examples: n_eval, trainable_params: trainable, seconds: t0.elapsed().as_secs_f64(), tokens_seen: run.tokens_seen, cache_hits: hits,
         cache_misses: misses, cache_bytes: bytes, lower_in_memory: run.lower_in_memory, peak_rss_bytes: peak_rss_bytes(), stream: stream.clone(),
+        budget_stopped, gate: suite.as_ref().map(|_| gate_log.clone()),
     };
     std::fs::create_dir_all(&s.out)?;
     std::fs::write(s.out.join(REPORT_FILE), serde_json::to_string_pretty(&json!({
@@ -1458,6 +1656,8 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
                                                "bytes_copied": st.bytes, "prefetch_hits": st.prefetch_hits, "demand_loads": st.demand_loads})),
         "lisa": s.lisa.map(|l| json!({"layers": l.layers, "interval": l.interval, "seed": l.seed})),
         "packing": {"packed": s.pack, "units": units, "units_per_epoch": run.sched.per_epoch(), "seqs_per_pass": run.seqs_per_pass},
+        "native": s.native.map(|f| f.as_str()), "hours": s.hours, "budget_stopped": budget_stopped, "branch": s.branch,
+        "gate": suite.as_ref().map(|_| json!({"file": GATE_FILE, "passed": gate_log["checks"].as_array().is_some_and(|c| c.iter().all(|x| x["passed"] == json!(true)))})),
         "vision": run.vision.as_ref().map(|v| json!({"projector_params": v.proj.params(), "pool": v.proj.pool, "pictures_encoded": v.features.computed,
                                                      "feature_cache": v.features.dir.display().to_string(), "feature_layout": v.features.layout.ext(), "lora_trained": v.lora.is_some()})),
     }))?)?;
