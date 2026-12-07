@@ -14,7 +14,11 @@
 //! am2strata-workshop abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto|N|N:P] [--scale 1.0] [--check N] --out <dir>
 //! am2strata-workshop abliterate --direction-only <original-hf-folder> --harmful a.txt --harmless b.txt --layer N [--pass P] [--tolerance 0.05] --out <abliterated-folder>
 //! am2strata-workshop refusal-check --engine-gguf <model.gguf|model.kosha> --tokenizer <hf-folder> --harmful a.txt --harmless b.txt [--n 32] [--max-tokens 48] [--engine-args "…"] [--before <other.gguf>] [--report out.json]
-//! am2strata-workshop train --model <hf-folder> --data <chat.jsonl> --out <adapter-folder> [--soup soup.yaml] [...]
+//! am2strata-workshop train --model <hf-folder> --data <chat.jsonl> --out <adapter-folder> [--soup soup.yaml] [--native mxfp4] [--hours H] [--gate-suite suite.json] [...]
+//! am2strata-workshop branch --model <root> --data <domain.jsonl> --out <branch-folder> [--branch-name NAME] [--attention] [--hours H] [--gate-suite suite.json] [--native mxfp4|none] [train's flags]
+//! am2strata-workshop heal --model <root> --data <general.jsonl> --out <adapter-folder> --merged <healed-root> [--hours H] [train's flags]
+//! am2strata-workshop merge-branches <root> --branch <dir> [--branch <dir>]... --out <mula.gguf> [--top-k 2] [--root-expert [--root-data f.jsonl]] [--data f.jsonl]... [--centroid-rows 256] [--dense-type bf16|f16|f32]
+//! am2strata-workshop grow <mula.gguf> --root <root> --branch <dir> --out <mula-next.gguf> [--top-k K] [--data f.jsonl]
 //! am2strata-workshop train --model <hf-folder> --data <pictures.jsonl> --out <dir> --vision <siglip-folder> [--projector new|DIR] [--pool 2] [--adapter DIR] [--train-lora]
 //! am2strata-workshop find-lr --model <hf-folder> --data <chat.jsonl> [--steps 40]
 //! am2strata-workshop profile (--model <hf-folder> | --preset llama-2-7b) [--data <chat.jsonl>] [...]
@@ -720,6 +724,93 @@ enum Cmd {
         #[command(flatten)]
         engine: EngineOpts,
     },
+    /// Growing Mula: a branch, a LoRA run on the root over the feed-forward (gate, up, down; --attention adds q, k,
+    /// v, o), natively MXFP4 by default, recorded for merge-branches under --branch-name (default: --out's folder
+    /// name); with --hours and --gate-suite as train has them. Starts with the step-0 check
+    Branch {
+        #[command(flatten)]
+        run: RunArgs,
+        /// train the attention projections too (their changes are averaged over the branches that trained them)
+        #[arg(long)]
+        attention: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Growing Mula: make the root itself native MXFP4 before any branch: a native run over the feed-forward, merged
+    /// into a Hugging Face folder whose feed-forward lies on the MXFP4 grid (--merged)
+    Heal {
+        #[command(flatten)]
+        run: RunArgs,
+        /// the healed root's folder
+        #[arg(long)]
+        merged: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Growing Mula: the root and K branch adapters into one qwen3moe GGUF: expert e = the root's feed-forward plus
+    /// branch e's LoRA in MXFP4 (as it trained), attention averaged over the branches that trained it, the router
+    /// from each branch's domain centroid. Streamed one tensor at a time
+    MergeBranches {
+        /// the root (the dense Hugging Face folder the branches trained on)
+        root: PathBuf,
+        /// a branch adapter folder; give it once per expert, in order
+        #[arg(long = "branch", required = true)]
+        branches: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        /// experts each token goes to
+        #[arg(long, default_value_t = 2)]
+        top_k: usize,
+        /// the root's own feed-forward as one more expert (the last)
+        #[arg(long)]
+        root_expert: bool,
+        /// the root expert's centroid data (default: the mean of the branches')
+        #[arg(long)]
+        root_data: Option<PathBuf>,
+        /// each branch's centroid data, in order, instead of the data its config records
+        #[arg(long = "data")]
+        data: Vec<PathBuf>,
+        /// conversations per centroid
+        #[arg(long, default_value_t = 256)]
+        centroid_rows: usize,
+        #[arg(long, default_value_t = 512)]
+        max_len: usize,
+        /// the centroid pass's base dtype
+        #[arg(long, default_value = "bf16")]
+        base_dtype: String,
+        #[arg(long = "devices", value_delimiter = ',')]
+        devices: Vec<String>,
+        /// attention, embeddings and the head: bf16, f16 or f32
+        #[arg(long, default_value = "bf16")]
+        dense_type: String,
+        #[arg(long)]
+        pre_tokenizer: Option<String>,
+    },
+    /// Growing Mula: one more branch's expert added to a merged Mula GGUF (expert_count + 1, a new router row);
+    /// every byte of the existing experts is kept
+    Grow {
+        /// the merged Mula GGUF
+        mula: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        branch: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// a new top-k (default: the file's)
+        #[arg(long)]
+        top_k: Option<usize>,
+        #[arg(long, default_value_t = 256)]
+        centroid_rows: usize,
+        #[arg(long, default_value_t = 512)]
+        max_len: usize,
+        #[arg(long, default_value = "bf16")]
+        base_dtype: String,
+        #[arg(long = "devices", value_delimiter = ',')]
+        devices: Vec<String>,
+    },
     /// fine-tune a LoRA adapter on chat data (CPU; Llama, Mistral, Qwen2, Qwen3 decoders; a 4-bit base is not done)
     Train {
         #[command(flatten)]
@@ -967,6 +1058,23 @@ struct RunArgs {
     /// with --vision: cache the encoder's grid before the pooling instead of after it
     #[arg(long)]
     feature_prepool: bool,
+    /// train the feed-forward natively in this format (quantization-aware): mxfp4, or none. LoRA dropout is 0 then
+    #[arg(long, value_name = "mxfp4|none")]
+    native: Option<String>,
+    /// a time budget in hours (2.5 = 2 h 30 min): the steps are sized from a measured step, and a run still going at
+    /// the end stops there cleanly with its adapter saved
+    #[arg(long)]
+    hours: Option<f64>,
+    /// a regress suite run on the root at step 0, after --gate-at of the steps and at the end: a test worse than the
+    /// root's beyond its 95 % interval stops the run ("gate failed")
+    #[arg(long, value_name = "SUITE")]
+    gate_suite: Option<PathBuf>,
+    /// the early gate's place, a share of the steps (default 0.05)
+    #[arg(long)]
+    gate_at: Option<f64>,
+    /// record the adapter as Mula branch NAME (merge-branches reads it); `branch` sets it from --out
+    #[arg(long, value_name = "NAME")]
+    branch_name: Option<String>,
 }
 
 impl RunArgs {
@@ -1030,6 +1138,17 @@ impl RunArgs {
             s.stream_buffers = b;
         }
         if let Some(c) = &self.stream_cache { s.stream_cache = Some(c.clone()); }
+        if let Some(n) = &self.native {
+            s.native = strata_workshop::model::NativeFormat::from_s(n).map_err(|e| e.to_string())?;
+            if s.native.is_some() && self.dropout.is_none() && s.lora.dropout > 0.0 {
+                s.lora.dropout = 0.0;
+                notes.push(format!("--native {n}: LoRA dropout 0 (the rounded weight is one matrix for every row)"));
+            }
+        }
+        if let Some(h) = self.hours { s.hours = Some(h); }
+        if let Some(g) = &self.gate_suite { s.gate = Some(g.clone()); }
+        if let Some(a) = self.gate_at { s.gate_at = a; }
+        if let Some(b) = &self.branch_name { s.branch = Some(b.clone()); }
         if s.stream_layers.is_some() && !s.gradient_checkpointing {
             notes.push("--stream-layers turns gradient checkpointing on (each block is replayed from its streamed weights in the backward pass)".into());
             s.gradient_checkpointing = true;
@@ -1578,59 +1697,159 @@ fn install_term_handler() {
     unsafe { libc::signal(libc::SIGTERM, on_term as extern "C" fn(libc::c_int) as libc::sighandler_t); }
 }
 
+/// The `train` job (and `branch` and `heal`, which are train with their own defaults): the estimate, then the run.
+/// `tweak` adjusts the settings after the flags are read.
+fn train_job(run: &RunArgs, force: bool, out: &Out, tweak: Option<&dyn Fn(&mut TrainSettings) -> anyhow::Result<()>>) -> Result<(PathBuf, String, Value), String> {
+    let (mut s, notes) = run.settings(true)?;
+    if let Some(t) = tweak {
+        t(&mut s).map_err(|e| format!("{e:#}"))?;
+        s.validate().map_err(|e| e.to_string())?;
+    }
+    let cfg = ModelConfig::load(&s.model).map_err(|e| format!("{e:#}"))?;
+    out.event(json!({"event": "start", "what": format!("train a LoRA adapter on {} with {} into {}", s.model.display(), s.data.display(), s.out.display()),
+                     "threads": run.threads, "device": if s.devices.is_empty() { "cpu".to_string() } else { s.devices.join(",") }, "base_dtype": s.base_dtype.as_str()}));
+    for n in notes {
+        out.event(json!({"event": "log", "message": n}));
+    }
+    out.event(json!({"event": "log", "message": format!("the base is held in {}; a 4-bit base (QLoRA) is not done in this trainer", s.base_dtype.as_str())}));
+    // the estimate first: a run that will not fit is refused before it loads anything
+    let mut p = profile_input(&s, cfg, None, None, &run.stream_bandwidth)?;
+    let machine = Machine::detect();
+    if let Some(l) = resolve_seqs_per_pass(&mut s, &mut p, &machine) {
+        out.event(json!({"event": "log", "message": l}));
+    }
+    let est = profile::estimate(&p);
+    let lines = profile::report_lines(&p, &est, &machine);
+    let streamed: Vec<String> = lines.iter().filter(|l| l.starts_with("layer streaming") || l.starts_with("PCIe") || l.starts_with("host RAM for")
+                                                      || l.starts_with("disk for the shard") || l.starts_with("packing:") || l.starts_with("an epoch:")
+                                                      || l.ends_with("conversations a pass")).cloned().collect();
+    let first: Vec<String> = lines.into_iter().skip(1).take(4).filter(|l| !streamed.contains(l)).collect();
+    for l in first.into_iter().chain(streamed) {
+        out.event(json!({"event": "log", "message": l}));
+    }
+    if let Some(vs) = &s.vision {
+        for l in strata_workshop::drishti::estimate_lines(vs, Some(&s.data), p.cfg.hidden_size, vs.encoder_threads.max(4)).map_err(|e| format!("{e:#}"))? {
+            out.event(json!({"event": "log", "message": l}));
+        }
+    }
+    let v = profile::verdict(&est, &machine);
+    if v.fits_ram == Some(false) {
+        let msg = format!("this run needs about {} of memory and {} is free", profile::human_bytes(v.need_bytes), profile::human_bytes(machine.ram_available));
+        if !force {
+            return Err(format!("{msg}: `am2strata-workshop autopilot` picks settings that fit (a 16-bit base, fewer trained blocks, a shorter sequence); --force runs it anyway"));
+        }
+        out.event(json!({"event": "log", "message": format!("{msg}; running anyway (--force)")}));
+    }
+    install_term_handler();
+    let report = finetune::train(&s, &mut |e| training_event(out, e), &|| TERM.load(std::sync::atomic::Ordering::SeqCst)).map_err(|e| format!("{e:#}"))?;
+    let extra = json!({
+        "steps": report.steps_done, "total_steps": report.total_steps, "stopped": report.stopped, "final_loss": report.losses.last(),
+        "first_loss": report.losses.first(), "eval_loss": report.eval_loss, "trainable_params": report.trainable_params,
+        "tokens_seen": report.tokens_seen, "peak_rss_bytes": report.peak_rss_bytes, "os_threads": os_threads(),
+        "estimated_bytes": est.total_bytes,
+    });
+    if report.stopped {
+        out.event(json!({"event": "log", "message": format!("stopped at step {} of {}: continue with --resume auto", report.steps_done, report.total_steps)}));
+        return Ok((s.out.join(format!("checkpoint-{}", report.steps_done)), "checkpoint".into(), extra));
+    }
+    Ok((s.out, if s.vision.is_some() { "drishti-projector" } else { "lora-adapter" }.into(), extra))
+}
+
 fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
     let plain = |r: Result<(PathBuf, String), String>| r.map(|(p, k)| (p, k, json!({})));
     match cmd {
-        Cmd::Train { run, force } => {
-            let (mut s, notes) = run.settings(true)?;
-            let cfg = ModelConfig::load(&s.model).map_err(|e| format!("{e:#}"))?;
-            out.event(json!({"event": "start", "what": format!("train a LoRA adapter on {} with {} into {}", s.model.display(), s.data.display(), s.out.display()),
-                             "threads": run.threads, "device": if s.devices.is_empty() { "cpu".to_string() } else { s.devices.join(",") }, "base_dtype": s.base_dtype.as_str()}));
-            for n in notes {
+        Cmd::Train { run, force } => train_job(run, *force, out, None),
+        Cmd::Branch { run, attention, force } => {
+            let given_targets = run.targets.is_some();
+            let given_native = run.native.is_some();
+            let given_dropout = run.dropout.is_some();
+            let tweak = |s: &mut TrainSettings| -> anyhow::Result<()> {
+                if !given_targets {
+                    s.lora.targets = vec![Target::Gate, Target::Up, Target::Down];
+                    if *attention {
+                        s.lora.targets.extend([Target::Q, Target::K, Target::V, Target::O]);
+                    }
+                }
+                if !given_native {
+                    s.native = Some(strata_workshop::model::NativeFormat::Mxfp4);
+                    if !given_dropout {
+                        s.lora.dropout = 0.0;
+                    }
+                }
+                if s.branch.is_none() {
+                    s.branch = Some(s.out.file_name().and_then(|n| n.to_str()).unwrap_or("branch").to_string());
+                }
+                Ok(())
+            };
+            let (dir, _, extra) = train_job(run, *force, out, Some(&tweak))?;
+            Ok((dir, "mula-branch".into(), extra))
+        }
+        Cmd::Heal { run, merged, force } => {
+            let given_targets = run.targets.is_some();
+            let given_dropout = run.dropout.is_some();
+            let mut native_base = BaseDtype::F32;
+            let tweak = |s: &mut TrainSettings| -> anyhow::Result<()> {
+                if !given_targets {
+                    s.lora.targets = vec![Target::Gate, Target::Up, Target::Down];
+                }
+                if s.native.is_none() {
+                    s.native = Some(strata_workshop::model::NativeFormat::Mxfp4);
+                    if !given_dropout {
+                        s.lora.dropout = 0.0;
+                    }
+                }
+                Ok(())
+            };
+            let (s, _) = run.settings(true)?;
+            let (dir, kind, extra) = train_job(run, *force, out, Some(&tweak))?;
+            if kind == "checkpoint" {
+                return Ok((dir, kind, extra));
+            }
+            if s.base_dtype != BaseDtype::F16 {
+                native_base = s.base_dtype;
+            }
+            out.event(json!({"event": "log", "message": format!("heal: merging into {} with the feed-forward rounded to MXFP4 as it trained ({} base)", merged.display(), native_base.as_str())}));
+            let mut m = merge::Merger::new(&s.model, &dir, merged);
+            m.set_native(strata_workshop::model::NativeFormat::Mxfp4, native_base);
+            let r = m.run().map_err(|e| format!("{e:#}"))?;
+            let touched = r.per_tensor.iter().filter(|t| t.delta_rel_norm > 0.0).count();
+            out.event(json!({"event": "log", "message": format!("{touched} of {} tensors changed (every feed-forward matrix is on the MXFP4 grid)", r.per_tensor.len())}));
+            Ok((r.out_dir, "hf-model".into(), extra))
+        }
+        Cmd::MergeBranches { root, branches, out: dst, top_k, root_expert, root_data, data, centroid_rows, max_len, base_dtype, devices, dense_type, pre_tokenizer } => {
+            let mut o = strata_workshop::mula::MergeOptions::new(root, branches.clone(), dst);
+            o.top_k = *top_k;
+            o.root_expert = *root_expert;
+            o.root_data = root_data.clone();
+            o.data = data.clone();
+            o.centroid_rows = *centroid_rows;
+            o.max_len = *max_len;
+            o.dtype = BaseDtype::from_s(base_dtype).map_err(|e| e.to_string())?;
+            o.devices = devices.clone();
+            o.dense_type = dense_type.clone();
+            o.pre_tokenizer = pre_tokenizer.clone();
+            out.event(json!({"event": "start", "what": format!("merge {} branches{} on {} into a qwen3moe GGUF (MXFP4 experts, top-{top_k}) at {}",
+                branches.len(), if *root_expert { " and the root" } else { "" }, root.display(), dst.display())}));
+            let r = strata_workshop::mula::merge_branches(&o, &mut |l| if !l.starts_with("wrote ") { out.event(json!({"event": "log", "message": l})) })
+                .map_err(|e| format!("{e:#}"))?;
+            for n in &r.notes {
                 out.event(json!({"event": "log", "message": n}));
             }
-            out.event(json!({"event": "log", "message": format!("the base is held in {}; a 4-bit base (QLoRA) is not done in this trainer", s.base_dtype.as_str())}));
-            // the estimate first: a run that will not fit is refused before it loads anything
-            let mut p = profile_input(&s, cfg, None, None, &run.stream_bandwidth)?;
-            let machine = Machine::detect();
-            if let Some(l) = resolve_seqs_per_pass(&mut s, &mut p, &machine) {
-                out.event(json!({"event": "log", "message": l}));
-            }
-            let est = profile::estimate(&p);
-            let lines = profile::report_lines(&p, &est, &machine);
-            let streamed: Vec<String> = lines.iter().filter(|l| l.starts_with("layer streaming") || l.starts_with("PCIe") || l.starts_with("host RAM for")
-                                                              || l.starts_with("disk for the shard") || l.starts_with("packing:") || l.starts_with("an epoch:")
-                                                              || l.ends_with("conversations a pass")).cloned().collect();
-            let first: Vec<String> = lines.into_iter().skip(1).take(4).filter(|l| !streamed.contains(l)).collect();
-            for l in first.into_iter().chain(streamed) {
-                out.event(json!({"event": "log", "message": l}));
-            }
-            if let Some(vs) = &s.vision {
-                for l in strata_workshop::drishti::estimate_lines(vs, Some(&s.data), p.cfg.hidden_size, vs.encoder_threads.max(4)).map_err(|e| format!("{e:#}"))? {
-                    out.event(json!({"event": "log", "message": l}));
-                }
-            }
-            let v = profile::verdict(&est, &machine);
-            if v.fits_ram == Some(false) {
-                let msg = format!("this run needs about {} of memory and {} is free", profile::human_bytes(v.need_bytes), profile::human_bytes(machine.ram_available));
-                if !*force {
-                    return Err(format!("{msg}: `am2strata-workshop autopilot` picks settings that fit (a 16-bit base, fewer trained blocks, a shorter sequence); --force runs it anyway"));
-                }
-                out.event(json!({"event": "log", "message": format!("{msg}; running anyway (--force)")}));
-            }
-            install_term_handler();
-            let report = finetune::train(&s, &mut |e| training_event(out, e), &|| TERM.load(std::sync::atomic::Ordering::SeqCst)).map_err(|e| format!("{e:#}"))?;
-            let extra = json!({
-                "steps": report.steps_done, "total_steps": report.total_steps, "stopped": report.stopped, "final_loss": report.losses.last(),
-                "first_loss": report.losses.first(), "eval_loss": report.eval_loss, "trainable_params": report.trainable_params,
-                "tokens_seen": report.tokens_seen, "peak_rss_bytes": report.peak_rss_bytes, "os_threads": os_threads(),
-                "estimated_bytes": est.total_bytes,
-            });
-            if report.stopped {
-                out.event(json!({"event": "log", "message": format!("stopped at step {} of {}: continue with --resume auto", report.steps_done, report.total_steps)}));
-                return Ok((s.out.join(format!("checkpoint-{}", report.steps_done)), "checkpoint".into(), extra));
-            }
-            Ok((s.out, if s.vision.is_some() { "drishti-projector" } else { "lora-adapter" }.into(), extra))
+            out.event(json!({"event": "log", "message": format!("{} experts ({}) x top-{}: {} parameters, {} active per token",
+                r.experts.len(), r.experts.join(", "), r.top_k, params_label(r.total_params), params_label(r.active_params))}));
+            Ok((r.out.clone(), "gguf".into(), strata_workshop::mula::report_json(&r)))
+        }
+        Cmd::Grow { mula, root, branch, out: dst, data, top_k, centroid_rows, max_len, base_dtype, devices } => {
+            let mut o = strata_workshop::mula::GrowOptions::new(mula, root, branch, dst);
+            o.data = data.clone();
+            o.top_k = *top_k;
+            o.centroid_rows = *centroid_rows;
+            o.max_len = *max_len;
+            o.dtype = BaseDtype::from_s(base_dtype).map_err(|e| e.to_string())?;
+            o.devices = devices.clone();
+            out.event(json!({"event": "start", "what": format!("grow {} by the branch {} into {}", mula.display(), branch.display(), dst.display())}));
+            let names = strata_workshop::mula::grow(&o, &mut |l| out.event(json!({"event": "log", "message": l}))).map_err(|e| format!("{e:#}"))?;
+            Ok((dst.clone(), "gguf".into(), json!({"experts": names})))
         }
         Cmd::FindLr { run, start_lr, end_lr, steps, report } => {
             let (s, notes) = run.settings(true)?;
@@ -2309,7 +2528,7 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 other => Err(format!("library {other:?}: list, show, init or import")),
             }
         }
-        Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
+        Cmd::Train { .. } | Cmd::Branch { .. } | Cmd::Heal { .. } | Cmd::MergeBranches { .. } | Cmd::Grow { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
             Ok((path.clone(), "info".into()))
@@ -2520,7 +2739,7 @@ fn with_threads(n: usize) -> Option<ExitCode> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let threads = match &cli.cmd {
-        Cmd::Train { run, .. } | Cmd::FindLr { run, .. } | Cmd::Profile { run, .. } => run.threads,
+        Cmd::Train { run, .. } | Cmd::FindLr { run, .. } | Cmd::Profile { run, .. } | Cmd::Branch { run, .. } | Cmd::Heal { run, .. } => run.threads,
         Cmd::Autopilot { threads, .. } => *threads,
         _ => None,
     };
