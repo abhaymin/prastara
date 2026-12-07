@@ -376,6 +376,11 @@ impl WebTools {
         }
         let ua = strata_skills::polite::user_agent(env!("CARGO_PKG_VERSION"));
         let mut delay = Duration::from_millis(self.min_interval_ms);
+        // a private address is refused as such before its robots.txt is looked up (that lookup is refused too and
+        // would read as "robots.txt does not allow")
+        if !self.private_urls {
+            crate::media::check_public(url).await.map_err(|e| format!("{e:#}"))?;
+        }
         if !official_api {
             let robots = self.robots_for(&host, url, &ua).await;
             if !robots.allowed(strata_skills::polite::ROBOTS_TOKEN, &path) {

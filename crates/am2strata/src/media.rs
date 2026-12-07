@@ -62,6 +62,24 @@ pub async fn fetch_public(src: &str, allow_private: bool) -> Result<reqwest::Res
     fetch_public_as(src, allow_private, "strata").await
 }
 
+/// The private-network check of fetch_public_as alone, before anything is asked of the host (the polite path runs it
+/// before its robots.txt lookup, so a private address is refused as such, not as "robots.txt does not allow").
+/// fetch_public_as checks every hop again and pins the address.
+pub async fn check_public(src: &str) -> Result<()> {
+    let url = reqwest::Url::parse(src).map_err(|e| anyhow!("the URL could not be read: {e}"))?;
+    let host = url.host_str().ok_or_else(|| anyhow!("the URL has no host"))?.to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.trim_start_matches('[').trim_end_matches(']'), port)).await
+        .map_err(|e| anyhow!("the URL's host could not be found: {e}"))?.collect();
+    if addrs.is_empty() {
+        bail!("the URL's host could not be found");
+    }
+    if addrs.iter().any(|a| non_public(a.ip())) {
+        bail!("the URL points into a private network or this PC ({host}); such URLs are not fetched (\"allow_private_urls\" in the run config)");
+    }
+    Ok(())
+}
+
 /// fetch_public with a given User-Agent (the polite fetch path names the product honestly: web_tools.rs).
 pub async fn fetch_public_as(src: &str, allow_private: bool, user_agent: &str) -> Result<reqwest::Response> {
     let mut url = reqwest::Url::parse(src).map_err(|e| anyhow!("the URL could not be read: {e}"))?;
