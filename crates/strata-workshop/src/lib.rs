@@ -38,6 +38,7 @@ pub mod lora;
 pub mod merge;
 pub mod model;
 pub mod moe_init;
+pub mod mxfp4;
 pub mod naming;
 pub mod packing;
 pub mod profile;

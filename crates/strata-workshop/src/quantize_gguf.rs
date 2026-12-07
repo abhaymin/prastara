@@ -113,6 +113,8 @@ pub(crate) fn type_id(name: &str) -> u32 {
     match name {
         "F32" => 0,
         "F16" => 1,
+        "BF16" => 30,
+        "MXFP4" => crate::mxfp4::GGML_TYPE,
         "Q4_0" => 2,
         "Q5_0" => 6,
         "Q5_1" => 7,
@@ -153,6 +155,7 @@ pub fn encode(x: &[f32], name: &str) -> Vec<u8> {
         "F32" => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
         "F16" => x.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect(),
         "BF16" => x.iter().flat_map(|v| strata_pack::num::f32_to_bf16(*v).to_le_bytes()).collect(),
+        "MXFP4" => crate::mxfp4::quantize_row(x),
         _ => {
             let mut out = Vec::new();
             strata_pack::quantize::quantize(name, x, &mut out).expect("strata-pack quantizer");
@@ -207,7 +210,7 @@ pub fn quantize(input: &Path, output: &Path, target: PureType) -> Result<()> {
 }
 
 /// The metadata of a GGUF as (key, type tag, encoded value bytes), in file order, read straight from its header.
-fn raw_kvs(buf: &[u8]) -> Result<Vec<(String, u32, Vec<u8>)>> {
+pub(crate) fn raw_kvs(buf: &[u8]) -> Result<Vec<(String, u32, Vec<u8>)>> {
     struct R<'a> { b: &'a [u8], at: usize }
     impl R<'_> {
         fn take(&mut self, n: usize) -> Result<&[u8]> {

@@ -6,6 +6,7 @@ use crate::grids::*;
 use crate::num::f16_to_f32;
 
 /// The encodings this module dequantizes.
+/// (MXFP4 dequantizes too; it has no gguf-py golden file, the Workshop's own tests check it: strata-workshop/src/mxfp4.rs)
 pub const SUPPORTED: [&str; 17] = ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS",
                                    "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"];
 
@@ -80,6 +81,17 @@ fn block(t: &str, b: &[u8], y: &mut [f32]) -> Result<(), String> {
                 let ql = if i < 16 { qs[i] & 0x0f } else { qs[i - 16] >> 4 };
                 let q = ql | (((qh >> i) & 1) as u8) << 4;
                 y[i] = if q1 { d * q as f32 + m } else { d * (q as i8 - 16) as f32 };
+            }
+        }
+        "MXFP4" => {
+            // OCP microscaling FP4 (ggml's block_mxfp4): the E8M0 scale byte e, then 16 bytes of E2M1 nibbles (element j
+            // low, j + 16 high); a value is kvalues_mxfp4[nibble] * 2^(e - 128)
+            const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+            let k = b[0] as i32 - 128;
+            let d = if k >= -126 { f32::from_bits(((k + 127) as u32) << 23) } else { f32::from_bits(1u32 << (k + 149)) };
+            for j in 0..16 {
+                y[j] = KV[(b[1 + j] & 0x0f) as usize] as f32 * d;
+                y[16 + j] = KV[(b[1 + j] >> 4) as usize] as f32 * d;
             }
         }
         "Q8_0" => {

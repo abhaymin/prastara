@@ -628,6 +628,29 @@ impl LoraSpec {
     }
 }
 
+/// A format the feed-forward is trained in natively (quantization-aware): the forward pass sees exactly the rounding
+/// the merged model ships with. Attention, norms and embeddings stay as the base holds them (as gpt-oss does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFormat {
+    /// OCP MXFP4 ([`crate::mxfp4`]): 32-value blocks of E2M1 with an E8M0 scale, ggml's GGML_TYPE_MXFP4
+    Mxfp4,
+}
+
+impl NativeFormat {
+    pub fn from_s(s: &str) -> Result<Option<Self>> {
+        match s.to_ascii_lowercase().as_str() {
+            "mxfp4" => Ok(Some(NativeFormat::Mxfp4)),
+            "" | "none" | "off" | "bf16" => Ok(None),
+            _ => bail!("--native {s:?}: mxfp4 (or none)"),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeFormat::Mxfp4 => "mxfp4",
+        }
+    }
+}
+
 /// How the frozen base is held in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseDtype {
@@ -1320,6 +1343,9 @@ pub struct Linear {
     w: Tensor,
     bias: Option<Tensor>,
     pub lora: Option<Lora>,
+    /// native MXFP4 ([`LlamaModel::set_native`]): the forward pass multiplies by `W + s · B A` rounded to MXFP4 (a
+    /// straight-through estimator sends the gradient on as if unrounded); without an adapter, by `W` rounded
+    native: bool,
 }
 
 /// Per-forward switches: training turns dropout on, and `seed` makes its masks repeat exactly. A training pass
@@ -1350,6 +1376,9 @@ pub struct Ctx {
     /// read the trained variables detached for the block running now (LISA: a block not sampled this interval keeps
     /// its adapters as constants, so nothing is recorded for them); set and restored around each block
     detach: Cell<bool>,
+    /// run without the adapters: the root model as it ships (its feed-forward rounded to MXFP4 when the model is
+    /// native, [`LlamaModel::set_native`]); the step-0 check compares a run's start with it
+    pub no_lora: bool,
 }
 
 impl Ctx {
@@ -1374,6 +1403,10 @@ impl Ctx {
     /// The mean router z-loss the last [`LlamaModel::loss_from_hidden`] added (None: not a fine-grained MoE).
     pub fn z_loss(&self) -> Option<f64> {
         self.z_value.get()
+    }
+    /// Inference without the adapters (see [`Ctx::no_lora`]).
+    pub fn root() -> Self {
+        Self { no_grad: true, no_lora: true, ..Self::default() }
     }
     /// Inference with every feed-forward run dense (see [`Ctx::dense_ffn`]).
     pub fn dense_inference() -> Self {
@@ -1404,24 +1437,29 @@ fn unit(state: &mut u64) -> f32 {
 
 impl Linear {
     fn frozen(&self, x: &Tensor) -> Result<Tensor> {
+        self.frozen_by(x, &self.w)
+    }
+
+    /// `x wᵀ` (+ the bias) for a frozen `w` (`[out, in]`): this projection's own weight, or its MXFP4 rounding.
+    fn frozen_by(&self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         // The value is computed outside the graph in every dtype. candle's own `matmul` node, in its backward pass,
         // computes the gradient of BOTH operands whether or not they need one: a full `[out, in]` f32 gradient for
         // every frozen weight on the path, every step (measured: 542 MB peak against 180 MB on a 12-block model).
         // FrozenLinear sends the gradient to the input only.
         let value = {
-            let rows = self.w.dim(0)?;
-            let step = widen_rows(&self.w);
+            let rows = w.dim(0)?;
+            let step = widen_rows(w);
             let xd = x.detach();
             let mut parts = Vec::new();
             for r0 in (0..rows).step_by(step) {
-                let w = self.w.narrow(0, r0, step.min(rows - r0))?;
+                let ws = w.narrow(0, r0, step.min(rows - r0))?;
                 // each slice's f32 copy is freed before the next is made (a lower peak than the whole matrix)
-                let wide = widen(&w)?;
+                let wide = widen(&ws)?;
                 parts.push(xd.matmul(&wide.t()?)?);
             }
             if parts.len() == 1 { parts.pop().unwrap() } else { Tensor::cat(&parts, D::Minus1)? }
         };
-        let y = if x.track_op() { x.apply_op1(FrozenLinear { y: Mutex::new(Some(value)), w: self.w.clone() })? } else { value };
+        let y = if x.track_op() { x.apply_op1(FrozenLinear { y: Mutex::new(Some(value)), w: w.clone() })? } else { value };
         Ok(match &self.bias {
             Some(b) => y.broadcast_add(b)?,
             None => y,
@@ -1430,12 +1468,36 @@ impl Linear {
 
     /// `x` is `[rows, in]`, f32.
     pub fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
+        let lora = self.lora.as_ref().filter(|_| !ctx.no_lora);
+        if self.native {
+            return self.forward_native(x, lora, ctx);
+        }
         let base = self.frozen(x)?;
-        let Some(l) = &self.lora else { return Ok(base) };
+        let Some(l) = lora else { return Ok(base) };
         Ok(base.add(&lora_delta(l, x, ctx)?)?)
     }
 
-    /// `W x + s · B A drop(x)` with an adapter that is not this projection's own (an expert's, over the shared W).
+    /// Native MXFP4: the value is `x Qᵀ` with `Q` the MXFP4 rounding of `W + s · B A` (of `W` without an adapter),
+    /// exactly what the merged model computes. The gradient is the straight-through estimator's: to `x` through `Q`
+    /// (as the rounded weight is what the forward pass used), and to A and B as if the rounding were not there, through
+    /// a term `d − detach(d)` (`d = s · B A detach(x)`) that is exactly zero in value.
+    fn forward_native(&self, x: &Tensor, lora: Option<&Lora>, ctx: &Ctx) -> Result<Tensor> {
+        let q = match lora {
+            Some(l) => crate::mxfp4::fake_quant_effective(&self.w, &ctx.var(&l.a).detach(), &ctx.var(&l.b).detach(), l.scaling)?,
+            None => crate::mxfp4::fake_quant(&self.w)?,
+        };
+        // held in the base's dtype for the backward pass (MXFP4 values are exact in bf16 and f32)
+        let q = if self.w.dtype() == DType::F32 { q } else { q.to_dtype(self.w.dtype())? };
+        let y = self.frozen_by(x, &q)?;
+        let Some(l) = lora else { return Ok(y) };
+        let d = lora_delta(l, &x.detach(), ctx)?;
+        if !d.track_op() {
+            return Ok(y);
+        }
+        Ok((y + (&d - d.detach())?)?)
+    }
+
+    /// `W + s · B A drop(x)` with an adapter that is not this projection's own (an expert's, over the shared W).
     pub fn forward_with(&self, x: &Tensor, l: &Lora, ctx: &Ctx) -> Result<Tensor> {
         Ok(self.frozen(x)?.add(&lora_delta(l, x, ctx)?)?)
     }
@@ -1682,7 +1744,7 @@ fn moe_ffn_grouped(block: &Block, m: &MoeBlock, h: &Tensor, ctx: &Ctx, segs: Opt
         }
         let n = rows.len();
         let he = prof("moe.gather", &dev, || Ok(h.index_select(&Tensor::from_vec(rows, (n,), &dev)?, 0)?))?;
-        let slice = |i: usize, dim: usize| -> Result<Linear> { Ok(Linear { w: block.lin[i].w.narrow(dim, g * fe, fe)?, bias: None, lora: None }) };
+        let slice = |i: usize, dim: usize| -> Result<Linear> { Ok(Linear { w: block.lin[i].w.narrow(dim, g * fe, fe)?, bias: None, lora: None, native: false }) };
         let (wg, wu, wd) = (slice(4, 0)?, slice(5, 0)?, slice(6, 1)?);
         // each copy's LoRA term on its own rows, stacked in row order
         let grouped = GROUPED_LORA.load(std::sync::atomic::Ordering::Relaxed) && spans.len() > 1 && !m.experts.is_empty();
@@ -1884,7 +1946,7 @@ fn checkpointed(cfg: &ModelConfig, block: &Block, run: &Block, x: &Tensor, dev: 
     let offload = OFFLOAD_CHECKPOINTS.load(std::sync::atomic::Ordering::Relaxed);
     let x = &if offload && x.device().is_cpu() { x.clone() } else { move_to(x, dev)? };
     let calls = ctx.calls.get();
-    let sub = Ctx { train: ctx.train, seed: ctx.seed, calls: Cell::new(calls), detach: Cell::new(ctx.detach.get()), ..Ctx::default() };
+    let sub = Ctx { train: ctx.train, seed: ctx.seed, calls: Cell::new(calls), detach: Cell::new(ctx.detach.get()), no_lora: ctx.no_lora, ..Ctx::default() };
     let value = block_forward(cfg, run, &move_to(&x.detach(), dev)?, rope, att, &sub)?.detach();
     ctx.calls.set(sub.calls.get());
     let aux = sub.aux.borrow_mut().pop().map(|a| a.detach());
@@ -1962,6 +2024,8 @@ pub struct LlamaModel {
     stream: Option<std::sync::Arc<LayerStream>>,
     /// LISA: the blocks whose adapters train now (`None`: all)
     active: Option<Vec<bool>>,
+    /// the feed-forward runs in this format ([`LlamaModel::set_native`])
+    native: Option<NativeFormat>,
 }
 
 /// Gradients of adapter variables found while recomputing checkpointed blocks: (variable, gradient).
@@ -2243,7 +2307,7 @@ impl LlamaModel {
                 }
                 let bias_name = p(&format!("{}.{}.bias", t.module(), t.as_str()));
                 let bias = if names.contains_key(&bias_name) { Some(vector(&bias_name)?) } else { None };
-                lin.push(Linear { w, bias, lora: None });
+                lin.push(Linear { w, bias, lora: None, native: false });
             }
             let opt = |k: &str| -> Result<Option<Tensor>> { let n = p(k); if names.contains_key(&n) { Ok(Some(vector(&n)?)) } else { Ok(None) } };
             let (q_norm, k_norm) = (opt("self_attn.q_norm.weight")?, opt("self_attn.k_norm.weight")?);
@@ -2313,7 +2377,7 @@ impl LlamaModel {
         }
         let stream = builder.map(|b| b.build()).transpose()?.map(std::sync::Arc::new);
         Ok(Self { cfg, base_dtype, embed, blocks, norm, lm_head, first_trained: 0, spec: None, dev: dev.clone(), loop_gates,
-                  devs: devs.to_vec(), block_dev, checkpoint: false, ckpt_grads: Default::default(), passes_cap: None, stream, active: None })
+                  devs: devs.to_vec(), block_dev, checkpoint: false, ckpt_grads: Default::default(), passes_cap: None, stream, active: None, native: None })
     }
 
     /// The streamed base, when the model was loaded with [`load_streamed`](Self::load_streamed).
@@ -2442,6 +2506,42 @@ impl LlamaModel {
         self.first_trained = first;
         self.spec = Some(spec.clone());
         Ok(())
+    }
+
+    /// Train (and run) the feed-forward natively in `format` (quantization-aware, [`NativeFormat`]). Call it after the
+    /// adapters are on ([`LlamaModel::add_lora`]): a projection with an adapter multiplies by the rounding of
+    /// `W + s · B A` in every forward pass; one without is rounded once here (a streamed block's as it arrives).
+    /// Attention, norms, embeddings and the head stay as they are. Not for an upcycled model or an f16 base (MXFP4's
+    /// smallest steps are below f16's range; bf16 and f32 hold its values exactly).
+    pub fn set_native(&mut self, format: NativeFormat) -> Result<()> {
+        if self.cfg.moe.is_some() {
+            bail!("--native {}: an upcycled model is not trained natively; grow a mixture with branch and merge-branches instead", format.as_str());
+        }
+        if self.base_dtype == BaseDtype::F16 {
+            bail!("--native {}: hold the base in bf16 or f32 (f16 cannot hold MXFP4's smallest steps)", format.as_str());
+        }
+        let (h, ff) = (self.cfg.hidden_size, self.cfg.intermediate_size);
+        if h % crate::mxfp4::BLOCK != 0 || ff % crate::mxfp4::BLOCK != 0 {
+            bail!("--native {}: the hidden size {h} and the intermediate size {ff} must be multiples of {}", format.as_str(), crate::mxfp4::BLOCK);
+        }
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let Some(block) = block else { continue };
+            let streamed = self.stream.as_ref().is_some_and(|s| s.has_block(i));
+            for lin in &mut block.lin[4..7] {
+                if lin.lora.is_some() || streamed {
+                    lin.native = true;
+                } else if !lin.native {
+                    lin.w = crate::mxfp4::fake_quant(&lin.w)?.to_dtype(lin.w.dtype())?;
+                }
+            }
+        }
+        self.native = Some(format);
+        Ok(())
+    }
+
+    /// The format the feed-forward runs in natively, when set ([`LlamaModel::set_native`]).
+    pub fn native(&self) -> Option<NativeFormat> {
+        self.native
     }
 
     /// Every adapter matrix under its PEFT name (`base_model.model.model.layers.N.self_attn.q_proj.lora_A.weight`),
@@ -3032,7 +3132,7 @@ impl LlamaModel {
     pub fn head(&self, h: &Tensor) -> Result<Tensor> {
         let w = self.lm_head.as_ref().or(self.embed.as_ref()).ok_or_else(|| anyhow!("no output head in memory"))?.clone();
         let h = move_to(h, w.device())?;
-        Linear { w, bias: None, lora: None }.forward(&h, &Ctx::inference())
+        Linear { w, bias: None, lora: None, native: false }.forward(&h, &Ctx::inference())
     }
 
     /// From the cached hidden state to logits `[seq, vocab]`.
@@ -3221,7 +3321,7 @@ mod tests {
             .to_dtype(DType::BF16).unwrap();
         let run = || {
             let x = Var::from_tensor(&Tensor::from_vec((0..rows * i).map(|k| (k % 5) as f32 * 0.3 - 0.6).collect::<Vec<f32>>(), (rows, i), &Device::Cpu).unwrap()).unwrap();
-            let y = Linear { w: w.clone(), bias: None, lora: None }.forward(x.as_tensor(), &Ctx::eval()).unwrap();
+            let y = Linear { w: w.clone(), bias: None, lora: None, native: false }.forward(x.as_tensor(), &Ctx::eval()).unwrap();
             let g = y.sqr().unwrap().sum_all().unwrap().backward().unwrap();
             (y.to_vec2::<f32>().unwrap(), g.get(&x).unwrap().to_vec2::<f32>().unwrap())
         };
@@ -3239,7 +3339,7 @@ mod tests {
         let (o, i, rows) = (64, 48, 3);
         let w = Tensor::from_vec((0..o * i).map(|k| (k % 13) as f32 / 13.0 - 0.5).collect::<Vec<f32>>(), (o, i), &Device::Cpu).unwrap();
         for dtype in [DType::F32, DType::F16, DType::BF16] {
-            let lin = Linear { w: w.to_dtype(dtype).unwrap(), bias: None, lora: None };
+            let lin = Linear { w: w.to_dtype(dtype).unwrap(), bias: None, lora: None, native: false };
             let x = Var::from_tensor(&Tensor::ones((rows, i), DType::F32, &Device::Cpu).unwrap()).unwrap();
             let grads = lin.forward(x.as_tensor(), &Ctx::eval()).unwrap().sqr().unwrap().sum_all().unwrap().backward().unwrap();
             assert!(grads.get(&x).is_some(), "{dtype:?}: the input's gradient");
