@@ -679,7 +679,7 @@ impl BaseDtype {
     pub fn bytes(self) -> u64 {
         if self == BaseDtype::F32 { 4 } else { 2 }
     }
-    fn dtype(self) -> DType {
+    pub fn dtype(self) -> DType {
         match self {
             BaseDtype::F32 => DType::F32,
             BaseDtype::F16 => DType::F16,
@@ -2537,6 +2537,27 @@ impl LlamaModel {
         }
         self.native = Some(format);
         Ok(())
+    }
+
+    /// Feed-forward projection `t` (gate, up or down) of block `i` as the forward pass multiplies by it: natively,
+    /// the rounding of `W + s · B A` (of `W`, pre-rounded, without an adapter); otherwise `W`. For checks of a merge.
+    pub fn ffn_weight(&self, i: usize, t: Target) -> Result<Tensor> {
+        let k = match t {
+            Target::Gate => 4,
+            Target::Up => 5,
+            Target::Down => 6,
+            _ => bail!("{} is not a feed-forward projection", t.as_str()),
+        };
+        let block = self.blocks.get(i).and_then(|b| b.as_ref()).ok_or_else(|| anyhow!("block {i} is not in memory"))?;
+        if self.stream.as_ref().is_some_and(|s| s.has_block(i)) {
+            bail!("block {i} is streamed: its weights are not held");
+        }
+        let lin = &block.lin[k];
+        Ok(match (&lin.lora, lin.native) {
+            (Some(l), true) => crate::mxfp4::fake_quant_effective(&lin.w, l.a.as_tensor(), l.b.as_tensor(), l.scaling)?,
+            (None, true) => crate::mxfp4::fake_quant(&lin.w)?,
+            _ => lin.w.to_dtype(DType::F32)?,
+        })
     }
 
     /// The format the feed-forward runs in natively, when set ([`LlamaModel::set_native`]).

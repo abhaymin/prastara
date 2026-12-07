@@ -75,11 +75,12 @@ pub struct Merger<'a> {
     scaling_override: Option<f32>,
     shard_bytes: u64,
     carry: crate::carry::Options,
+    native: Option<(crate::model::NativeFormat, crate::model::BaseDtype)>,
 }
 
 impl<'a> Merger<'a> {
     pub fn new(base_dir: &'a Path, adapter_dir: &'a Path, out_dir: &'a Path) -> Self {
-        Self { base_dir, adapter_dir, out_dir, scaling_override: None, shard_bytes: st_writer::SHARD_BYTES, carry: Default::default() }
+        Self { base_dir, adapter_dir, out_dir, scaling_override: None, shard_bytes: st_writer::SHARD_BYTES, carry: Default::default(), native: None }
     }
 
     /// What to do when the base is abliterated (default: project every writer's change off its refusal direction).
@@ -92,6 +93,16 @@ impl<'a> Merger<'a> {
     /// scaling is what makes the merged logits match). The wrong factor must fail the logit-parity gate.
     pub fn set_scaling(&mut self, s: f32) -> &mut Self {
         self.scaling_override = Some(s);
+        self
+    }
+
+    /// Heal: every feed-forward weight (`mlp.gate_proj`, `up_proj`, `down_proj`) comes out rounded to `format`
+    /// exactly as a native training run on a `base` dtype rounds it ([`crate::mula::native_ffn`]): with the adapter
+    /// folded in when it trained the projection, the root's own rounded otherwise. The result's feed-forward lies on the
+    /// grid, so rounding it again changes nothing. Not for an f16 base (the grid is not exact in f16) or an
+    /// abliterated one.
+    pub fn set_native(&mut self, format: crate::model::NativeFormat, base: crate::model::BaseDtype) -> &mut Self {
+        self.native = Some((format, base));
         self
     }
 
@@ -126,16 +137,39 @@ impl<'a> Merger<'a> {
         st_writer::prepare_out(self.base_dir, self.out_dir)?;
         let mut writer = StWriter::create(self.out_dir, specs, self.shard_bytes)?;
         let mut report: Vec<TensorDelta> = Vec::new();
+        if self.native.is_some() && plan.direction().is_some() {
+            return Err(anyhow!("heal: an abliterated base is not healed natively (its direction is not carried through the rounding)"));
+        }
+        let is_ffn = |name: &str| ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"].iter().any(|k| name.ends_with(k));
         for sf in &shard_files {
             let shard = Shard::open(sf)?;
             for t in shard.tensors() {
                 let wt = BaseTensor { name: t.name().to_string(), dtype: t.dtype(), shape: t.shape().to_vec(), bytes: shard.bytes(t) };
-                let rel_norm = match adapters.get(&wt.name) {
-                    None => {
+                let native = self.native.filter(|_| is_ffn(&wt.name) && wt.shape.len() == 2);
+                let rel_norm = match (native, adapters.get(&wt.name)) {
+                    (Some((_, base_dtype)), ad) => {
+                        if wt.dtype == Dtype::F16 {
+                            return Err(anyhow!("{}: an f16 weight cannot hold the MXFP4 grid exactly; heal a bf16 or f32 root", wt.name));
+                        }
+                        let base = to_f32s(&wt.name, wt.dtype, wt.bytes)?;
+                        let (o, in_) = (wt.shape[0], wt.shape[1]);
+                        let lora = match ad {
+                            Some(ad) => {
+                                let r = ad.a.len() / in_.max(1);
+                                Some((Tensor::from_vec(ad.a.clone(), (r, in_), &Device::Cpu)?, Tensor::from_vec(ad.b.clone(), (o, r), &Device::Cpu)?))
+                            }
+                            None => None,
+                        };
+                        let w = crate::mula::native_ffn(base.clone(), o, in_, base_dtype, lora.as_ref().map(|(a, b)| (a, b, scaling as f64)))?;
+                        writer.write(&wt.name, &from_f32s(wt.dtype, &w))?;
+                        let delta: Vec<f32> = w.iter().zip(&base).map(|(a, b)| a - b).collect();
+                        rel_norm(&base, &delta)
+                    }
+                    (None, None) => {
                         writer.write(&wt.name, wt.bytes)?; // untouched: the mmap bytes go back out verbatim
                         0.0
                     }
-                    Some(ad) => {
+                    (None, Some(ad)) => {
                         let base = to_f32s(&wt.name, wt.dtype, wt.bytes)?;
                         let (mut w, mut delta) = match wt.shape.len() {
                             2 => {

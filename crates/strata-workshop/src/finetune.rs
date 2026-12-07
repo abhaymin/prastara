@@ -1551,7 +1551,7 @@ pub fn train(s: &TrainSettings, on_event: &mut dyn FnMut(Event), should_stop: &d
     let mut budget_stopped = false;
     let mut eval = None;
     // one gate measurement: the results against the root's, logged, kept in gate.json; a failure ends the run
-    let mut gate_check = |run: &Runner, step: usize, on_event: &mut dyn FnMut(Event), gate_log: &mut Value| -> Result<()> {
+    let gate_check = |run: &Runner, step: usize, on_event: &mut dyn FnMut(Event), gate_log: &mut Value| -> Result<()> {
         let Some(suite) = &suite else { return Ok(()) };
         on_event(Event::Log(format!("gate at step {step} of {total}")));
         let now = run.gate_run(s, suite, on_event, should_stop)?;
