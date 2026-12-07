@@ -222,6 +222,21 @@ const ROUTES: &[Row] = &[
     row("POST", "/api/jobs", Client).json(r#"{"tool": "nope", "arguments": {}}"#).ok(400).note("an unknown tool: nothing is queued"),
     row("POST", "/v1/media/productions", Client).json(r#"{}"#).ok(400).client(403)
         .note("no parts: nothing is queued; the client profile of this test has neither music nor speech, and is told so"),
+    // ------------------------------------------------------------------------------------------- Vani (vani.rs)
+    row("GET", "/api/vani", Client),
+    row("GET", "/api/vani/voices", Client),
+    row("GET", "/api/vani/jobs", Client),
+    row("POST", "/api/vani/jobs", Client).json(r#"{"kind": "nope"}"#).ok(400).note("an unknown kind: nothing is queued")
+        .foreign(Foreign::Status(403, "another site's page must not clone voices or queue speech with the owner's key")),
+    row("POST", "/api/vani/batch", Client).json(r#"{}"#).ok(400).note("no items: nothing is queued")
+        .foreign(Foreign::Status(403, "another site's page must not queue speech with the owner's key")),
+    row("POST", "/api/vani/talk/turn", Owner).json(r#"{}"#).ok(400).note("no audio and no text: nothing is said"),
+    row("GET", "/api/vani/watch", Owner),
+    row("POST", "/api/vani/watch", Owner).json(r#"{"folder": "/etc"}"#).ok(400).note("outside the Workshop's folders"),
+    row("DELETE", "/api/vani/watch/{id}", Owner).at("/api/vani/watch/w0").ok(404),
+    row("DELETE", "/api/vani/voices/{id}", Client).at("/api/vani/voices/v-000000").ok(404)
+        .foreign(Foreign::Status(403, "another site's page must not delete voices")),
+    row("GET", "/api/vani/voices/{id}/audio", Client).at("/api/vani/voices/v-000000/audio").ok(404),
     row("POST", "/v1/media/videos/compose", Client).json(r#"{}"#).ok(400).note("nothing to join"),
     row("POST", "/v1/media/thumbnails", Client).json(r#"{}"#).ok(400),
     row("POST", "/v1/media/check", Client).json(r#"{}"#).note("nothing to check is a report saying so"),

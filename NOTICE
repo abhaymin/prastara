@@ -35,6 +35,26 @@ It also carries, ported to Rust (crates/strata-media/src/acestep, parler_hf.rs):
 - The loading of Parler-TTS mini multilingual v1.1 (Apache-2.0, Hugging Face) and Indic Parler-TTS (Apache-2.0,
   AI4Bharat) into candle's Parler model; their weights and Flan-T5's tokenizer (Apache-2.0, Google) are downloaded on
   request.
+- OmniVoice (crates/strata-media/src/omnivoice.rs): the generation (prompt layout, iterative masked decoding with
+  classifier-free guidance, the time-step schedule, the rule-based duration estimate, the voice-design tags) ported to
+  Rust from k2-fsa/OmniVoice (https://github.com/k2-fsa/OmniVoice, Apache-2.0, Copyright 2026 Xiaomi Corp., commit
+  4d5ed0f). Its weights are CC-BY-NC-4.0 (non-commercial) and are not shipped; Prastara marks the model non-commercial
+  and private.
+- Kokoro-82M (crates/strata-media/src/kokoro.rs): ported to Rust from hexgrad/kokoro (https://github.com/hexgrad/kokoro,
+  Apache-2.0, commit dfb907a; StyleTTS 2 and iSTFTNet modules); its weights (hexgrad/Kokoro-82M) are Apache-2.0 and are
+  downloaded on request. The English G2P (kokoro_g2p.rs) follows misaki's lexicon rules and reads misaki's lexicons
+  (https://github.com/hexgrad/misaki, Apache-2.0).
+- Demucs v4 "htdemucs" (crates/strata-media/src/demucs.rs): ported to Rust from facebookresearch/demucs
+  (https://github.com/facebookresearch/demucs, MIT, Copyright (c) Meta Platforms, Inc. and affiliates, commit e976d93);
+  its weights (MIT) are downloaded on request. Vani uses it for vocal isolation before dubbing.
+- Maya 2 Native (maya-research/maya2-native, Apache-2.0, https://github.com/MayaResearch/maya2-native) and its
+  components, downloaded on request for Vani: Qwen3-1.7B-Base (Apache-2.0), SpeechBrain ECAPA-TDNN
+  (speechbrain/spkrec-ecapa-voxceleb, Apache-2.0) and Mimi by Kyutai (https://huggingface.co/kyutai/mimi), licensed
+  CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/): attribution "Mimi codec by Kyutai, CC-BY-4.0".
+- The Higgs Audio v2 audio tokenizer (crates/strata-media/src/higgs_codec.rs): written from the structure of
+  transformers' HiggsAudioV2TokenizerModel, DAC and HuBERT modules (Apache-2.0, The HuggingFace Team). Its weights
+  (bosonai/higgs-audio-v2-tokenizer, Boson AI) are under the Boson Higgs Audio 2 Community License, are not shipped and
+  are used only through OmniVoice.
 
 The coding-agent setup (crates/am2strata/src/agents.rs: `am2strata-run agent` start/setup/reset and `agentrun`,
 Settings › Connect) is modelled on Unsloth's `unsloth start` (https://github.com/unslothai/unsloth, Apache-2.0,

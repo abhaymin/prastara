@@ -35,6 +35,8 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg>Monitor</button>
     <button class="st-tab" role="tab" id="tab-btn-workshop" aria-controls="view-workshop" aria-selected="false" data-tab="workshop">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-layers"/></svg>Workshop</button>
+    <button class="st-tab" role="tab" id="tab-btn-vani" aria-controls="view-vani" aria-selected="false" data-tab="vani">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-volume"/></svg>Vani</button>
     <button class="st-tab" role="tab" id="tab-btn-computer" aria-controls="view-computer" aria-selected="false" data-tab="computer">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-eye"/></svg>Computer</button>
     <button class="st-tab" role="tab" id="tab-btn-browser" aria-controls="view-browser" aria-selected="false" data-tab="browser">
@@ -99,6 +101,8 @@
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a file (or drop it here)" aria-label="Attach files">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
             <input type="file" id="file" multiple hidden>
+            <button type="button" class="st-btn st-btn--icon" id="talk-btn" title="Talk: a spoken conversation (Vani)" aria-label="Talk">
+              <svg class="st-icon"><use href="web/sprite.svg#i-volume"/></svg></button>
             <button type="button" class="st-btn st-btn--icon" id="mic-btn" title="Speak your message (speech to text)" aria-label="Dictate" hidden>
               <svg class="st-icon"><use href="web/sprite.svg#i-mic"/></svg></button>
             <div class="seg seg--4 think-seg" id="c-thinking" role="radiogroup" aria-label="Thinking">
@@ -1154,6 +1158,190 @@ prompt = "Describe this image."    # the question each row asks</pre>
     </div>
   </section>
 
+  <!-- ============================ Vani (the voice studio: vani.js, the server's vani.rs) ============================ -->
+  <section class="view view--vani" id="view-vani" role="tabpanel" aria-labelledby="tab-btn-vani" hidden>
+    <div class="vn" id="vn">
+      <nav class="ws-rail vn-rail" aria-label="Vani">
+        <div class="ws-rail__title"><h2>Vani</h2>
+          <p class="muted small">Your voice studio: speech in any voice, voices cloned or designed, dubs, transcripts and audiobooks, all on this PC.</p>
+          <button type="button" class="st-btn st-btn--primary vn-talk-btn" id="vn-talk">Talk with the model</button></div>
+        <div class="ws-rail__list" id="vn-steps" role="tablist" aria-orientation="vertical">
+          <button type="button" role="tab" data-vn-step="speak" aria-selected="true"><span>Speak</span></button>
+          <button type="button" role="tab" data-vn-step="clone" aria-selected="false"><span>Clone a voice</span></button>
+          <button type="button" role="tab" data-vn-step="design" aria-selected="false"><span>Design a voice</span></button>
+          <button type="button" role="tab" data-vn-step="dub" aria-selected="false"><span>Dub</span></button>
+          <button type="button" role="tab" data-vn-step="transcribe" aria-selected="false"><span>Transcribe</span></button>
+          <button type="button" role="tab" data-vn-step="audiobook" aria-selected="false"><span>Audiobook</span></button>
+          <button type="button" role="tab" data-vn-step="dictate" aria-selected="false"><span>Dictation</span></button>
+          <button type="button" role="tab" data-vn-step="batch" aria-selected="false"><span>Batch</span></button>
+          <button type="button" role="tab" data-vn-step="watch" aria-selected="false"><span>Watch folders</span></button>
+          <button type="button" role="tab" data-vn-step="voices" aria-selected="false"><span>Voice library</span></button>
+          <button type="button" role="tab" data-vn-step="engines" aria-selected="false"><span>Engines and licences</span></button>
+        </div>
+        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook|dictate|batch|watch …</code></p>
+      </nav>
+      <main class="ws-work vn-work" id="vn-work">
+        <div class="msg-error" id="vn-error" hidden></div>
+
+        <section class="ws-panel" data-vn-panel="speak">
+          <header class="ws-panel__head"><h3>Speak</h3><p class="muted">Text read aloud in a voice from your library or a preset, by the engine you pick.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-field ws-field--wide"><label class="st-label" for="vn-s-text">Text</label>
+              <textarea class="st-input" id="vn-s-text" rows="6" placeholder="What to say. Any language the engine speaks."></textarea></div>
+            <div class="ws-form vn-common" data-vn-common="speak"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="speak">Speak</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="clone" hidden>
+          <header class="ws-panel__head"><h3>Clone a voice</h3><p class="muted">A short clip of one person speaking (5 to 20 seconds, little background) becomes a voice in your library. Whisper writes down what it says unless you do. In Hindi, Tamil, Malayalam and the other Indian languages Maya 2 Native clones it (Apache-2.0: fine for monetised work); set the clip's language.</p></header>
+          <div class="st-card ws-block">
+            <p class="vn-consent" role="note"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="web/sprite.svg#i-shield"/></svg>
+              <b id="vn-consent-text">Only clone voices you have permission to use.</b></p>
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-c-name">Name</label><input class="st-input" id="vn-c-name" placeholder="e.g. Asha, calm"></div>
+              <div class="ws-field"><label class="st-label" for="vn-c-file">Clip</label>
+                <div class="ws-pathrow"><input class="st-input" type="file" id="vn-c-file" accept="audio/*">
+                  <button type="button" class="st-btn st-btn--secondary" id="vn-c-rec" aria-pressed="false">Record</button></div>
+                <audio id="vn-c-play" controls hidden></audio></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-c-transcript">What the clip says (optional)</label>
+                <input class="st-input" id="vn-c-transcript" placeholder="Left empty: Whisper hears it"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-c-preview">A line to hear the new voice say (optional)</label>
+                <input class="st-input" id="vn-c-preview" placeholder="Hello, this is my voice."></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="clone"></div>
+            <label class="ws-check small"><input type="checkbox" id="vn-c-consent"> I have the speaker's permission to clone this voice</label>
+            <label class="ws-check small"><input type="checkbox" id="vn-c-commercial"> The speaker agreed to commercial use (else: personal use only)</label>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="clone">Clone</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="design" hidden>
+          <header class="ws-panel__head"><h3>Design a voice</h3><p class="muted">Describe a voice in words; Parler-TTS (or OmniVoice) makes it, and the sample is kept in your library so cloning engines can speak in it too.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-field ws-field--wide"><label class="st-label" for="vn-d-desc">The voice</label>
+              <textarea class="st-input" id="vn-d-desc" rows="3" placeholder="A warm male voice with a slightly low pitch, speaking calmly at a moderate pace, very close up, no background noise."></textarea></div>
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-d-name">Name</label><input class="st-input" id="vn-d-name" placeholder="e.g. Warm narrator"></div>
+              <div class="ws-field"><label class="st-label" for="vn-d-text">Sample line (optional)</label><input class="st-input" id="vn-d-text" placeholder="A line in the voice's language"></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="design"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="design">Design</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="dub" hidden>
+          <header class="ws-panel__head"><h3>Dub</h3><p class="muted">Speech heard by Whisper, translated line by line by the loaded text model (or your own lines), spoken in the chosen voice and placed at the same times, so the picture does not move.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-u-file">Speech to dub (WAV, MP3, …)</label><input class="st-input" type="file" id="vn-u-file" accept="audio/*,video/mp4"></div>
+              <div class="ws-field"><label class="st-label" for="vn-u-bg">Music or background to keep (optional)</label><input class="st-input" type="file" id="vn-u-bg" accept="audio/*"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-diarize"> Several speakers: a voice each</label>
+                <input class="st-input" id="vn-u-voices" placeholder="S1=Asha, S2=laura (the rest: the voice below)"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-isolate"> Separate the voice from the music first</label>
+                <span class="muted small">Demucs takes the voice out: Whisper hears it alone, and the music stays under the new voice.</span></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-u-lines">Your own translation (optional: one line per heard line)</label>
+                <textarea class="st-input" id="vn-u-lines" rows="3" placeholder="Left empty: the loaded model translates"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="dub"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="dub">Dub</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="transcribe" hidden>
+          <header class="ws-panel__head"><h3>Transcribe</h3><p class="muted">Speech to text with Whisper, as text or subtitles.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-t-file">Audio</label><input class="st-input" type="file" id="vn-t-file" accept="audio/*,video/mp4"></div>
+              <div class="ws-field"><label class="st-label" for="vn-t-format">As</label>
+                <select class="st-input" id="vn-t-format"><option value="text">Text</option><option value="srt">Subtitles (SRT)</option>
+                  <option value="vtt">Subtitles (WebVTT)</option><option value="verbose_json">JSON with times</option></select></div>
+              <div class="ws-field"><label class="st-label" for="vn-t-lang">Language</label><input class="st-input" id="vn-t-lang" placeholder="auto (or hi, ml, ta …)"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-t-diarize"> Name the speakers (S1, S2 …)</label>
+                <input class="st-input" id="vn-t-speakers" type="number" min="1" max="10" placeholder="How many (blank: find out)"></div>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="transcribe">Transcribe</button></div>
+            <pre class="ws-cmd vn-out" id="vn-t-out" hidden></pre>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="audiobook" hidden>
+          <header class="ws-panel__head"><h3>Audiobook</h3><p class="muted">A book in Markdown or plain text: each <code># heading</code> starts a chapter. The chapters are made one after another (a restart goes on from the last one) and joined into one WAV with chapter marks.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-a-title">Title</label><input class="st-input" id="vn-a-title" placeholder="The book's title"></div>
+              <div class="ws-field"><label class="st-label" for="vn-a-file">Or a file</label><input class="st-input" type="file" id="vn-a-file" accept=".md,.txt,text/*"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-a-text">Text</label>
+                <textarea class="st-input" id="vn-a-text" rows="10" placeholder="# Chapter one&#10;Once upon a time…"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="audiobook"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="audiobook">Make the audiobook</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="dictate" hidden>
+          <header class="ws-panel__head"><h3>Dictation</h3><p class="muted">Hold the button (or hold <kbd>Alt</kbd>+<kbd>Space</kbd> anywhere in the app) and speak; Whisper writes as you talk, over the live connection. Let go and the text goes into the chat box, or is copied.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-x-model">Speech-to-text model</label><select class="st-input" id="vn-x-model"></select></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-lang">Language</label><input class="st-input" id="vn-x-lang" placeholder="auto (or hi, ml, ta …)" list="vn-langs"></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-to">When you let go</label>
+                <select class="st-input" id="vn-x-to"><option value="chat">Put it in the chat box</option><option value="copy">Copy it</option><option value="here">Keep it here</option></select></div>
+            </div>
+            <div class="vn-ptt"><button type="button" class="st-btn st-btn--primary vn-ptt__btn" id="vn-x-btn" aria-pressed="false">
+              <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-mic"/></svg><span>Hold to talk</span></button>
+              <span class="muted small" id="vn-x-state"></span></div>
+            <textarea class="st-input" id="vn-x-text" rows="5" placeholder="What you say appears here."></textarea>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="vn-x-copy">Copy</button>
+              <button type="button" class="st-btn st-btn--secondary" id="vn-x-chat">Send to the chat box</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="batch" hidden>
+          <header class="ws-panel__head"><h3>Batch</h3><p class="muted">Many texts at once, in one voice: each becomes a job (a Markdown text with <code># headings</code> an audiobook) and they run one after another. Their progress is in the jobs column.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-files">Text or Markdown files</label><input class="st-input" type="file" id="vn-b-files" accept=".txt,.md,text/*" multiple></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-text">Or texts, separated by a line with three dashes (---)</label>
+                <textarea class="st-input" id="vn-b-text" rows="6"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="batch"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-b-go">Queue them</button></div>
+            <div id="vn-b-out" class="small"></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="watch" hidden>
+          <header class="ws-panel__head"><h3>Watch folders</h3><p class="muted">A folder on the server (inside the Workshop's folders) where every new or changed <code>.txt</code> or <code>.md</code> file becomes audio in the chosen voice, saved in its output folder.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-w-folder">Folder to watch</label><input class="st-input" id="vn-w-folder" placeholder="/home/…/Strata-data/scripts"></div>
+              <div class="ws-field"><label class="st-label" for="vn-w-out">Save the audio in (optional)</label><input class="st-input" id="vn-w-out" placeholder="default: vani-audio inside the folder"></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="watch"></div>
+            <p class="muted small" id="vn-w-allowed"></p>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-w-add">Watch it</button></div>
+          </div>
+          <div id="vn-w-list"></div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="voices" hidden>
+          <header class="ws-panel__head"><h3>Voice library</h3><p class="muted">Your cloned and designed voices, and the preset ones. Each shows the engine it was made for and whether it may be used commercially.</p></header>
+          <div class="vn-voices" id="vn-voices"><p class="muted small">Loading…</p></div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="engines" hidden>
+          <header class="ws-panel__head"><h3>Engines and licences</h3><p class="muted">What each speech engine's weights may be used for. A job marked <b>monetised</b> refuses the non-commercial ones.</p></header>
+          <div class="vn-engines" id="vn-engines"><p class="muted small">Loading…</p></div>
+        </section>
+      </main>
+      <aside class="ws-side vn-side" aria-label="Vani jobs">
+        <div class="ws-side__head"><div class="ws-side__title"><h3>Jobs</h3><span class="muted small" id="vn-jobs-sum"></span></div></div>
+        <div class="ws-jobs" id="vn-jobs"><p class="muted small">No Vani jobs yet.</p></div>
+      </aside>
+    </div>
+  </section>
+
   <section class="view view--computer" id="view-computer" role="tabpanel" aria-labelledby="tab-btn-computer" hidden>
     <div class="cv">
       <div class="cv-bar">
@@ -1901,8 +2089,40 @@ prompt = "Describe this image."    # the question each row asks</pre>
     </div>
   </div>
   <button type="button" class="viewer-open" id="viewer-open" hidden>Open large</button>
+<!-- Vani Talk: a spoken conversation over the live channel (vani.js, the server's vani_talk.rs) -->
+<div class="vt" id="vt" role="dialog" aria-modal="true" aria-labelledby="vt-title" hidden>
+  <div class="vt__box">
+    <header class="vt__head"><h2 id="vt-title">Talk</h2>
+      <span class="vt__state" id="vt-state" data-state="off">Off</span><span class="cv-spacer"></span>
+      <button type="button" class="st-btn st-btn--icon" id="vt-debug-btn" title="Latency of each stage" aria-pressed="false">ms</button>
+      <button type="button" class="st-btn st-btn--icon" id="vt-close" aria-label="End the conversation">&times;</button></header>
+    <div class="vt__orb" id="vt-orb" aria-hidden="true"></div>
+    <div class="vt__captions" id="vt-captions" aria-live="polite"></div>
+    <div class="vt__debug" id="vt-debug" hidden></div>
+    <div class="vt__controls">
+      <label class="small">Voice<select class="st-input" id="vt-voice"></select></label>
+      <label class="small">Engine<select class="st-input" id="vt-engine"></select></label>
+      <label class="small">Language<input class="st-input" id="vt-lang" placeholder="auto" list="vn-langs"></label>
+      <label class="small">Mode<select class="st-input" id="vt-mode"><option value="hands-free">Hands-free</option><option value="ptt">Hold to talk</option></select></label>
+    </div>
+    <div class="vt__actions">
+      <button type="button" class="st-btn st-btn--primary vt__talk" id="vt-ptt" hidden>Hold to talk</button>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone">Clone a voice</button>
+      <button type="button" class="st-btn st-btn--danger" id="vt-stop">Stop</button>
+    </div>
+    <div class="vt__clone" id="vt-clone-box" hidden>
+      <p class="vn-consent small"><b>Only clone voices you have permission to use.</b></p>
+      <input class="st-input" id="vt-clone-name" placeholder="The voice's name">
+      <label class="ws-check small"><input type="checkbox" id="vt-clone-ok"> I have the speaker's permission</label>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone-rec">Record 8 s</button>
+      <span class="muted small" id="vt-clone-state"></span>
+    </div>
+    <p class="muted small vt__note" id="vt-note">Speak; a short pause ends your turn. Start speaking to interrupt.</p>
+  </div>
+</div>
 <script src="web/app.js"></script>
 <script src="web/api-keys.js"></script>
 <script src="web/browser.js"></script>
+<script src="web/vani.js"></script>
 </body>
 </html>

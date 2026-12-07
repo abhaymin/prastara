@@ -48,7 +48,7 @@ pub const MAX_SPEECH_CHARS: usize = 20_000;
 const RAM_WAIT_S: u64 = 600;
 
 /// A language's English name, for messages ("Chinese" for "zh"); the code itself when it is not known here.
-fn language_name(code: &str) -> String {
+pub(crate) fn language_name(code: &str) -> String {
     let names = [("zh", "Chinese"), ("ja", "Japanese"), ("he", "Hebrew"), ("th", "Thai"), ("en", "English"), ("bn", "Bengali"),
                  ("ta", "Tamil"), ("te", "Telugu"), ("mr", "Marathi"), ("gu", "Gujarati"), ("kn", "Kannada"), ("ml", "Malayalam"),
                  ("or", "Odia"), ("pa", "Punjabi"), ("as", "Assamese"), ("ne", "Nepali")];
@@ -432,8 +432,45 @@ async fn speech_now(State(s): State<AppState>, headers: HeaderMap, Json(req): Js
                 cmd["check_gb"] = w["size_gb"].clone();
             }
         }
+    } else if m["family"] == "omnivoice" {
+        // OmniVoice (Vani): a clip to clone (with what it says, when known), or a voice described in words
+        if let Some(clip) = req["voice_audio"].as_str().filter(|c| !c.is_empty()) {
+            let b64 = clip.split_once(";base64,").map(|(_, b)| b).unwrap_or(clip);
+            if b64.len() > 8 * 1024 * 1024 {
+                return bad("voice_audio: at most 6 MB (5 to 20 seconds of one person speaking is enough)");
+            }
+            cmd["voice_audio"] = json!(b64);
+        }
+        for k in ["voice_text", "voice_description"] {
+            if let Some(t) = req[k].as_str().filter(|t| !t.trim().is_empty()) {
+                cmd[k] = json!(t);
+            }
+        }
+        cmd["language"] = json!(language);
+        for k in ["steps", "guidance"] {
+            if let Some(x) = req[k].as_f64() {
+                cmd[k] = json!(x);
+            }
+        }
+        cmd["threads"] = json!(std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(4));
+    } else if m["family"] == "maya2" {
+        // Maya 2 Native (Vani's Indic cloner): a clip with what it says and its language, or one of its named voices
+        if let Some(clip) = req["voice_audio"].as_str().filter(|c| !c.is_empty()) {
+            let b64 = clip.split_once(";base64,").map(|(_, b)| b).unwrap_or(clip);
+            if b64.len() > 8 * 1024 * 1024 {
+                return bad("voice_audio: at most 6 MB (3 to 10 seconds of one person speaking works best)");
+            }
+            cmd["voice_audio"] = json!(b64);
+        }
+        for k in ["voice_text", "voice_language"] {
+            if let Some(t) = req[k].as_str().filter(|t| !t.trim().is_empty()) {
+                cmd[k] = json!(t);
+            }
+        }
+        cmd["language"] = json!(language);
+        cmd["threads"] = json!(std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(4));
     } else if req["voice_audio"].is_string() {
-        return bad(format!("voice_audio: {model} does not clone a voice; Chatterbox does"));
+        return bad(format!("voice_audio: {model} does not clone a voice; Maya 2, Chatterbox and OmniVoice do"));
     } else if m["languages"].is_array() {
         // a multilingual Parler (Indic Parler: its named speaker for the language and the voice's gender)
         cmd["language"] = json!(language);

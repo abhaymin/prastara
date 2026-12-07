@@ -65,6 +65,8 @@ mod structured;
 mod unsloth;
 mod web;
 mod web_tools;
+mod vani;
+mod vani_talk;
 
 use anyhow::{bail, Context, Result};
 use axum::http::{HeaderMap, StatusCode};
@@ -566,6 +568,7 @@ async fn main() -> Result<()> {
     let _ = mgr.media_check.set(Arc::new(media_check::Checker::new(Arc::new(state.clone()))));
     let _ = mgr.media_dub.set(Arc::new(media_dub::Dubbing::new(Arc::new(state.clone()))));
     state.media_jobs.resume(unfinished);
+    vani::start_watch(state.clone());
     let _ = mgr.media_jobs.set(state.media_jobs.clone());
     let _ = mgr.web.set(Arc::new(web_tools::WebTools::from_config(&first.cfg.rest)));
     // the specialist models the main model consults (ask_expert); a bad entry is skipped with a warning above. Our own listen
@@ -674,6 +677,15 @@ async fn main() -> Result<()> {
         .route("/v1/media/syllables", post(media_sing_check::syllables_endpoint))
         .route("/v1/media/dub", post(media_dub::dub_endpoint))
         .route("/api/jobs/{id}", get(media_jobs::status))
+        .route("/api/vani", get(vani::overview))
+        .route("/api/vani/voices", get(vani::voices))
+        .route("/api/vani/voices/{id}", axum::routing::delete(vani::voice_delete))
+        .route("/api/vani/voices/{id}/audio", get(vani::voice_clip))
+        .route("/api/vani/jobs", get(vani::jobs).post(vani::submit))
+        .route("/api/vani/batch", post(vani::batch))
+        .route("/api/vani/talk/turn", post(vani_talk::turn))
+        .route("/api/vani/watch", get(vani::watch_get).post(vani::watch_post))
+        .route("/api/vani/watch/{id}", axum::routing::delete(vani::watch_delete))
         .route("/v1/search/images", post(image_search::images))
         .route("/v1/search/reverse", post(image_search::reverse))
         .route("/v1/media/files", get(media_files::list).post(media_files::upload))

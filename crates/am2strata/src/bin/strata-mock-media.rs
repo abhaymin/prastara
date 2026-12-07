@@ -172,10 +172,25 @@ fn main() {
                     "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &w)}));
             }
             "speak" => {
+                // slow speech, for Talk's barge-in test
+                if let Some(ms) = std::env::var("MOCK_SPEAK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 emit(serde_json::json!({"event": "part", "done": 1, "total": 1}));
                 // a valid 1-sample WAV
                 emit(serde_json::json!({"event": "speech", "format": "wav", "sample_rate": 44100, "seconds": 0.5,
                     "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=="}));
+            }
+            // vocal isolation: the voice is the input, the background silence (a valid WAV each)
+            "separate" => {
+                emit(serde_json::json!({"event": "separated", "sample_rate": 44100, "seconds": 1.0, "vocals": cmd["audio"],
+                    "background": "UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=="}));
+            }
+            // speaker diarization: alternating speakers over the segments given (or one per 2 s window of a 4 s clip)
+            "diarize" => {
+                let n = cmd["segments"].as_array().map(|a| a.len()).unwrap_or(2);
+                let labels: Vec<usize> = (0..n).map(|i| i % 2).collect();
+                emit(serde_json::json!({"event": "diarized", "labels": labels, "speakers": n.min(2)}));
             }
             "unload" | "unload_audio" => emit(serde_json::json!({"event": "unloaded"})),
             "load" => emit(serde_json::json!({"event": "loaded", "model": cmd["model"]})),
@@ -195,16 +210,27 @@ fn main() {
                 {"name": "chatr-omni-qwen-image-2.1:q8", "kind": "image", "family": "qwen-image21", "size_gb": 26.6, "downloaded": true,
                  "gated": false, "edits": true, "license": {"id": "qwen-research", "name": "Qwen Research License Agreement", "accepted": false}},
                 {"name": "whisper-base", "kind": "audio", "task": "stt", "family": "whisper", "size_gb": 0.29, "downloaded": true, "gated": false},
-                {"name": "parler-tts-mini-v1", "kind": "audio", "task": "tts", "family": "parler-tts", "size_gb": 3.51, "downloaded": true, "gated": false},
+                {"name": "parler-tts-mini-v1", "kind": "audio", "task": "tts", "family": "parler-tts", "size_gb": 3.51, "downloaded": true, "gated": false,
+                 "licence": "Apache-2.0"},
                 {"name": "whisper-large-v3-turbo", "kind": "audio", "task": "stt", "family": "whisper", "size_gb": 1.62, "downloaded": false, "gated": false},
                 {"name": "chatterbox-turbo", "kind": "audio", "task": "tts", "family": "chatterbox", "runtime": "onnx", "size_gb": 3.29,
-                 "downloaded": true, "gated": false},
+                 "downloaded": true, "gated": false, "licence": "MIT"},
                 {"name": "ace-step-1.5-turbo", "kind": "music", "family": "ace-step", "size_gb": 6.3,
                  "downloaded": std::env::var("MOCK_NO_MUSIC").is_err(), "gated": false},
                 {"name": "chatterbox-multilingual", "kind": "audio", "task": "tts", "family": "chatterbox", "runtime": "onnx", "size_gb": 3.27,
                  "downloaded": std::env::var("MOCK_NO_MULTILINGUAL").is_err(), "gated": false,
                  "languages": [{"code": "es", "name": "Spanish"}, {"code": "fr", "name": "French"}, {"code": "hi", "name": "Hindi"},
                                {"code": "en", "name": "English"}]},
+                {"name": "omnivoice", "kind": "audio", "task": "tts", "family": "omnivoice", "size_gb": 3.27, "downloaded": true,
+                 "gated": false, "licence": "CC-BY-NC-4.0", "private": true,
+                 "languages": [{"code": "hi", "name": "Hindi"}, {"code": "ml", "name": "Malayalam"}, {"code": "ta", "name": "Tamil"},
+                               {"code": "en", "name": "English"}]},
+                {"name": "maya2", "kind": "audio", "task": "tts", "family": "maya2", "size_gb": 5.47, "downloaded": true,
+                 "gated": false, "licence": "Apache-2.0", "voices": ["laura", "jon", "Ahana", "Siddhant"],
+                 "languages": [{"code": "hi", "name": "Hindi"}, {"code": "ml", "name": "Malayalam"}, {"code": "ta", "name": "Tamil"},
+                               {"code": "en", "name": "English"}]},
+                {"name": "demucs", "kind": "audio", "task": "separate", "family": "demucs", "size_gb": 0.08, "downloaded": true,
+                 "gated": false, "licence": "MIT"},
                 {"name": "wan21-t2v-1.3b:turbo", "kind": "video", "family": "wan", "size_gb": 4.2, "downloaded": true, "gated": false,
                  "continues": false, "defaults": {"steps": 3, "guidance": 1.0, "width": 832, "height": 480, "frames": 81, "fps": 16}},
                 {"name": "wan22-ti2v-5b:q8", "kind": "video", "family": "wan", "size_gb": 16.9, "downloaded": true, "gated": false, "continues": true,

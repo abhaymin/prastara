@@ -5,3 +5,5 @@
 /// engine's own inline copy, which is why the rest of its helpers stay quiet here.
 pub(crate) mod analyze;
 pub mod sing;
+/// Speaker diarization without a model (MFCC statistics and clustering): the media engine's `diarize` op.
+pub mod diarize;

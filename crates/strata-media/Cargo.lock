@@ -3802,6 +3802,7 @@ dependencies = [
  "candle-core-mold",
  "candle-nn-mold",
  "candle-transformers-mold",
+ "half",
  "hf-hub",
  "image",
  "mold-ai-core",
@@ -3809,11 +3810,14 @@ dependencies = [
  "mp4",
  "openh264",
  "ort",
+ "rayon",
+ "rustfft",
  "serde",
  "serde_json",
  "symphonia",
  "tokenizers 0.21.4",
  "tokio",
+ "unicode_categories",
  "zip",
 ]
 

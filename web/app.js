@@ -110,9 +110,9 @@ function refreshMedia() {
   try { if (health.image_generation) loadMediaModels(); } catch (e) { /* still starting */ }
 }
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"].includes(name) ? name : "chat";
+  tab = ["chat", "images", "monitor", "workshop", "vani", "computer", "browser", "settings", "calls"].includes(name) ? name : "chat";
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["chat", "images", "monitor", "workshop", "vani", "computer", "browser", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
   // after app.js has finished loading (the Computer code is further down the file)
   queueMicrotask(() => { if (tab === "computer") { vmShow(); cvConnect(); } else { cvDisconnect(); vmShow(); } });
   if (tab === "images") { $("img-prompt").focus(); refreshMedia(); }
@@ -122,6 +122,7 @@ function showTab(name) {
   if (tab === "calls") refreshCalls();
   if (tab === "workshop") loadWorkshop();
   if (window.browserTab) window.browserTab(tab === "browser");
+  if (window.vaniTab) window.vaniTab(tab === "vani");
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -208,6 +209,8 @@ const live = (() => {
         ready = true; refused = false; tries = 0; allowed = m.topics || [];
         show();
         for (const t of topics.keys()) subscribe(t);
+      } else if (typeof m.type === "string" && m.type.startsWith("talk.")) {
+        for (const f of handlers["#talk"] || []) { try { f(m); } catch (e) { console.error(e); } }
       } else if (m.type === "update") {
         got.add(m.topic);
         for (const f of handlers[m.topic] || []) { try { f(m.data, m); } catch (e) { console.error(e); } }
@@ -247,6 +250,9 @@ const live = (() => {
       p.cancel = () => { sendNow({type: "cancel", id}); };
       return p;
     },
+    // Vani Talk (vani.js): its messages out, and the talk.* messages in
+    send(o) { return !!sendNow(o); },
+    onTalk(fn) { (handlers["#talk"] = handlers["#talk"] || []).push(fn); },
     // the key changed (Settings): connect again with it
     reconnect() { if (ws) { const w = ws; dropped(w, 1000); w.close(); } tries = 0; refused = false; show(); clearTimeout(timer); connect(); },
   };
@@ -2082,6 +2088,18 @@ function saveChat() {
   store.set("current-chat", current);
   renderChatList();
 }
+// Vani Talk's way into the chat on screen: the history it continues, and its turns added as messages
+window.chatBridge = {
+  history(max = 20) {
+    return messages.filter((m) => (m.role === "user" || m.role === "assistant") && (m.text || "").trim())
+      .slice(-max).map((m) => ({role: m.role, content: m.text}));
+  },
+  append(role, text, extra = {}) {
+    messages.push({role, text, time: Date.now(), ...extra});
+    saveChat();
+    renderChat();
+  },
+};
 function newChat() {
   messages = []; current = null; attachments = []; renderAttachments();
   store.set("current-chat", null);
@@ -4475,6 +4493,7 @@ $("audio-device").onchange = async () => {
   } catch (e) { toast("error", "Not changed", String(e.message || e), 6000); }
 };
 // the chat: dictate a message; read an answer aloud
+$("talk-btn").onclick = () => { if (window.vaniTalk) window.vaniTalk.open(); };
 $("mic-btn").onclick = async () => {
   const b = $("mic-btn");
   try {

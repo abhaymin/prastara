@@ -382,7 +382,7 @@ async fn load_audio(_s: &AppState, src: &str) -> Result<Vec<u8>, String> { crate
 /// The whole dub for the endpoint (no STT): validate when a reference was given, then place the takes at their beats. When
 /// `hear` is true and a per-line heard transcript is given, fill words_heard via task 5's check_media for each take. Returns
 /// the report plus the soundtrack as a base64 data URL of the original length.
-async fn build(s: &AppState, req: &Value, hear: bool) -> Result<Value, String> {
+pub(crate) async fn build(s: &AppState, req: &Value, hear: bool) -> Result<Value, String> {
     let d = parse_req(req)?;
     let slots = line_slots(&d.lines);
     if let Some(source) = &d.source {
