@@ -75,9 +75,52 @@ The card counts what each gate dropped and lists the hashes this run blocked. It
 - `frames/`: the kept video frames, named by their SHA-256
 - `dataset.card.md`: starts with `<!-- prastara: private -->`, says private, the sources with their origin and
   attestations, the counts and the gates
+- `dropped.csv`: one row per file a gate dropped, a technical failure left unused, or the real-person gate kept out of
+  the prompts: `sha256,file,reason,detail,source` (the file's full path, a fixed phrase, the attested folder; never
+  anything the model wrote). Reasons: `minor_safety`, `age_minor`, `age_uncertain`, `age_not_adult`,
+  `blocked_before`, `real_person`, `model_error`, `unparsable`, `decode_error`, `read_error`
+- `reviews.csv` and `retry.txt`: the owner's review (see "Viewer and review")
 
 A name that exists already is refused. The server's Workshop adds `<data>/private` to its folders, so train, clean and
 review jobs can read the datasets.
+
+## Viewer and review
+
+Workshop > Private data > **Your private datasets** (and the same through the CLIs). Owner only (the server's own
+key, never a client profile), `Cache-Control: no-store`, never through the cluster.
+
+- **Kept items**: a grid of the pictures `vision.jsonl` kept, each with its description and tags. A picture is served
+  only for a kept row: a plain file (not a link) inside the Workshop's folders whose SHA-256 is still the one the row
+  recorded and is not on the blocklist (`workshop/private_view.rs`, `kept_picture`).
+- **Dropped files**: a table of `dropped.csv` with the file name, path, reason and fixed detail. No picture, preview,
+  description or tags of a dropped file is ever shown; the owner can open the file themselves from its path.
+- **Review** (`strata_workshop::private_review::review`), recorded in `reviews.csv` (`sha256,action,unix_time`):
+  - `keep_blocked`: any reason; nothing else changes.
+  - `delete_file`: any reason; deletes the file from its attested folder, only if it is still a plain file there and
+    its SHA-256 is still the listed one. The hash stays blocked if it was.
+  - `retry`: only `model_error`, `unparsable`, `decode_error` and `read_error`, once per file, and never for a
+    blocklisted hash. The file goes into `retry.txt`; `private-data --retry-of <name>` (the "Read sent-back files
+    again" button) reads those files again with every gate on, appends what they give to the dataset, adds a
+    "Retry" section to the card and empties the queue.
+
+**A file dropped by the minor-safety rules or the age gate can only be kept blocked or deleted.** It is never sent
+back, no action unblocks a hash or removes a line from `blocklist.sha256`, and no review skips a gate. The
+real-person gate has no override either: such items stay in `vision.jsonl` and out of `prompts.jsonl`.
+
+```sh
+am2strata-run workshop private-datasets
+am2strata-run workshop private-data-show my-set
+am2strata-run workshop private-data-keep|private-data-delete|private-data-retry my-set <sha256>
+am2strata-run workshop private-data-reread my-set
+am2strata-workshop private-data-list | private-data-show <name> | private-data-review <name> <sha256> <keep-blocked|delete-file|retry>
+```
+
+Server: `GET /v1/workshop/private-data`, `GET /v1/workshop/private-data/{name}?offset=&limit=`,
+`GET /v1/workshop/private-data/{name}/image/{id}`, `POST /v1/workshop/private-data/{name}/review`
+`{"sha256", "action"}`, and the job `{"kind": "private-data", "retry_of": "<name>", "model"?}`.
+
+The Model field of the Private data form lists only the local models the job accepts: a run config marked
+`"private"`, `"uncensored"` or `"abliterated": true` (a name alone is not enough), never a remote model or a mix.
 
 ## Private propagation
 

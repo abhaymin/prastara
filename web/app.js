@@ -5118,6 +5118,7 @@ function wsStep(id) {
   if (id === "grade") { wsGradeId = null; wsGradeRefresh(); }
   if (id === "upcycle") { wsUpcycleEst(); wsExportEst(); wsUpEstSoon(); wsXEstSoon(); }
   if (id === "overview") wsOverview();
+  if (id === "private") { wsPdModels(); wsPdList(); }
 }
 function wsUse(step, inputId, path) {
   wsStep(step); $(inputId).value = path; wsPick.quiet = true; $(inputId).focus(); wsPick.quiet = false;
@@ -5258,6 +5259,117 @@ $("ws-datagen").onclick = (e) => {
 };
 
 // ------------------------------------------------------------------ Workshop: private data (docs/internal/PRIVATE-DATA.md)
+// the Model list: only local models the job accepts (a mark: private, uncensored or abliterated; never remote or a mix)
+async function wsPdModels() {
+  let models = [];
+  try { const r = await fetch("api/models", {headers: headers()}); if (r.ok) models = (await r.json()).models || []; } catch (e) { return; }
+  const sel = $("ws-p-model"), was = sel.value;
+  const ok = models.filter((m) => (m.marks || []).length && !m.remote && !m.mix && m.status !== "remote");
+  sel.innerHTML = `<option value="">Default: the loaded one</option>` + ok.map((m) =>
+    `<option value="${esc(m.id)}">${esc(m.id)} · ${m.multimodal ? "reads images" : "text only"} · ${esc(m.marks.join(", "))}</option>`).join("");
+  if (ok.some((m) => m.id === was)) sel.value = was;
+  $("ws-p-model-hint").textContent = ok.length ? "local models marked private, uncensored or abliterated"
+    : "none installed: a run config needs \"private\", \"uncensored\" or \"abliterated\": true";
+}
+// the viewer: kept pictures (fetched with the key, shown from memory, never cached) and the dropped files (names only)
+let wsPdUrls = [], wsPdOffset = 0;
+const WS_PD_PAGE = 48;
+const WS_PD_REASON = {minor_safety: "minor-safety check", age_minor: "age: minor", age_uncertain: "age: uncertain",
+  age_not_adult: "age: no answer", blocked_before: "blocked earlier", real_person: "real person (kept, no prompt)",
+  model_error: "model gave no answer", unparsable: "unreadable reply", decode_error: "video not decoded", read_error: "file not readable"};
+const WS_PD_ACTION = {keep_blocked: "Keep blocked", delete_file: "Delete file", retry: "Retry"};
+async function wsPdList() {
+  let l;
+  try { l = await wsFetch("v1/workshop/private-data"); } catch (e) { $("ws-pd-summary").textContent = e.message; return; }
+  const sel = $("ws-pd-set"), was = sel.value || store.get("ws-pd-set", "");
+  const sets = l.datasets || [];
+  sel.innerHTML = sets.length ? sets.map((d) => `<option value="${esc(d.name)}">${esc(d.name)} · ${d.kept} kept · ${d.dropped} dropped` +
+    (d.unreviewed ? ` · ${d.unreviewed} to review` : "") + `</option>`).join("") : `<option value="">(none yet)</option>`;
+  if (sets.some((d) => d.name === was)) sel.value = was;
+  wsPdOffset = 0;
+  wsPdShow();
+}
+async function wsPdShow() {
+  const name = $("ws-pd-set").value;
+  for (const u of wsPdUrls) URL.revokeObjectURL(u);
+  wsPdUrls = [];
+  $("ws-pd-grid").innerHTML = ""; $("ws-pd-dropped").innerHTML = ""; $("ws-pd-detail").hidden = true;
+  $("ws-pd-prev").hidden = $("ws-pd-next").hidden = $("ws-pd-retry").hidden = true;
+  if (!name) { $("ws-pd-summary").textContent = "No private dataset yet."; return; }
+  store.set("ws-pd-set", name);
+  let d;
+  try { d = await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}?offset=${wsPdOffset}&limit=${WS_PD_PAGE}`); }
+  catch (e) { $("ws-pd-summary").textContent = e.message; return; }
+  const queued = d.dropped.filter((r) => r.retry_queued).length;
+  $("ws-pd-summary").textContent = `${d.total} kept · ${d.dropped.length} dropped` + (queued ? ` · ${queued} sent back` : "");
+  $("ws-pd-retry").hidden = !queued;
+  $("ws-pd-retry").textContent = `Read ${queued} sent-back file${queued === 1 ? "" : "s"} again`;
+  $("ws-pd-prev").hidden = wsPdOffset === 0;
+  $("ws-pd-next").hidden = wsPdOffset + WS_PD_PAGE >= d.total;
+  $("ws-pd-grid").innerHTML = d.items.map((it) => `<button type="button" class="ws-pd-item" data-pd-id="${it.id}" aria-pressed="false">` +
+    `<img alt="kept item ${it.id}" loading="lazy"><span>${esc(it.name || "")}${it.frame_t != null ? ` · ${esc(it.frame_t)} s` : ""}</span></button>`).join("")
+    || `<p class="muted">Nothing kept.</p>`;
+  const byId = Object.fromEntries(d.items.map((it) => [it.id, it]));
+  for (const b of $("ws-pd-grid").querySelectorAll("[data-pd-id]")) {
+    b.onclick = () => {
+      for (const o of $("ws-pd-grid").querySelectorAll("[data-pd-id]")) o.setAttribute("aria-pressed", String(o === b));
+      const it = byId[b.dataset.pdId], box = $("ws-pd-detail");
+      box.innerHTML = `<p class="mono">${esc(it.file)}</p><p>${esc(it.description || "")}</p>` +
+        (it.tags?.length ? `<p class="muted">${it.tags.map(esc).join(", ")}</p>` : "");
+      box.hidden = false;
+    };
+    // one at a time, so a page of pictures never floods the server
+    wsPdPicture(name, b);
+  }
+  const rows = d.dropped.map((r) => `<tr><td>${esc(r.name || "")}</td><td class="mono">${esc(r.file)}</td>` +
+    `<td>${esc(WS_PD_REASON[r.reason] || r.reason)}<br><span class="muted">${esc(r.detail)}</span></td>` +
+    `<td>${r.review ? esc(WS_PD_ACTION[r.review] || r.review.replace("_", " ")) : r.reason === "real_person" ? "" : "<em>to review</em>"}${r.retry_queued ? " · sent back" : ""}</td>` +
+    `<td>${r.actions.filter((a) => !(a === "retry" && (r.retry_queued || r.review === "retry")) && r.review !== "delete_file").map((a) =>
+      `<button type="button" class="st-btn st-btn--ghost" data-pd-act="${a}" data-pd-sha="${esc(r.sha256)}" data-pd-file="${esc(r.file)}">${WS_PD_ACTION[a]}</button>`).join("")}</td></tr>`);
+  $("ws-pd-dropped").innerHTML = rows.length ? `<table class="ws-pd-table"><thead><tr><th>File</th><th>Path</th><th>Why</th><th>Review</th><th></th></tr></thead>` +
+    `<tbody>${rows.join("")}</tbody></table>` : `<p class="muted">Nothing dropped.</p>`;
+  for (const b of $("ws-pd-dropped").querySelectorAll("[data-pd-act]")) b.onclick = () => wsPdReview(name, b);
+}
+const wsPdQueue = [];
+let wsPdBusy = false;
+function wsPdPicture(name, btn) { wsPdQueue.push([name, btn]); if (!wsPdBusy) wsPdNext(); }
+async function wsPdNext() {
+  const job = wsPdQueue.shift();
+  if (!job) { wsPdBusy = false; return; }
+  wsPdBusy = true;
+  const [name, btn] = job;
+  if (btn.isConnected && name === $("ws-pd-set").value) {
+    try {
+      const r = await fetch(`v1/workshop/private-data/${encodeURIComponent(name)}/image/${btn.dataset.pdId}`, {headers: headers(), cache: "no-store"});
+      if (r.ok) {
+        const u = URL.createObjectURL(await r.blob());
+        wsPdUrls.push(u);
+        btn.querySelector("img").src = u;
+      } else {
+        btn.querySelector("img").alt = (await r.json().catch(() => ({}))).error?.message || `HTTP ${r.status}`;
+      }
+    } catch (e) { /* the next one */ }
+  }
+  wsPdNext();
+}
+async function wsPdReview(name, b) {
+  const act = b.dataset.pdAct;
+  if (act === "delete_file" && !confirm(`Delete ${b.dataset.pdFile} from its folder? This cannot be undone. Its hash stays blocked if it was.`)) return;
+  b.disabled = true;
+  try {
+    await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}/review`, {method: "POST", body: JSON.stringify({sha256: b.dataset.pdSha, action: act})});
+    toast("success", WS_PD_ACTION[act], b.dataset.pdFile);
+    wsPdShow();
+  } catch (e) { toast("error", "Not done", e.message); b.disabled = false; }
+}
+$("ws-pd-set").onchange = () => { wsPdOffset = 0; wsPdShow(); };
+$("ws-pd-reload").onclick = () => wsPdList();
+$("ws-pd-prev").onclick = () => { wsPdOffset = Math.max(0, wsPdOffset - WS_PD_PAGE); wsPdShow(); };
+$("ws-pd-next").onclick = () => { wsPdOffset += WS_PD_PAGE; wsPdShow(); };
+$("ws-pd-retry").onclick = (e) => {
+  // never sent to another machine: no "node"
+  wsPiStart({kind: "private-data", retry_of: $("ws-pd-set").value, model: $("ws-p-model").value}, e.currentTarget);
+};
 $("ws-private").onclick = (e) => {
   const n = (id) => { const v = $(id).value.trim(); return v === "" ? "" : Number(v); };
   wsSubmit({kind: "private-data", name: $("ws-p-name").value.trim(), sources: wsLines("ws-p-sources"), model: $("ws-p-model").value.trim(),
@@ -5287,7 +5399,7 @@ async function wsPiStart(body, btn) {
   try {
     // never sent to another machine: no "node", whatever the Run on choice is
     const j = await wsFetch("v1/workshop/jobs", {method: "POST", body: JSON.stringify(body)});
-    toast("success", `Job #${j.id} queued`, body.kind === "private-data" ? "Drishti captions: the counts go on the dataset's card" : "private import: its counts show below");
+    toast("success", `Job #${j.id} queued`, body.retry_of ? "sent-back files: read again with every check on" : body.kind === "private-data" ? "Drishti captions: the counts go on the dataset's card" : "private import: its counts show below");
     refreshJobs();
   } catch (e) { wsError(e.message); }
   finally { btn.disabled = false; }

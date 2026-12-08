@@ -872,6 +872,18 @@ details.media-job__log ol { padding-left: 18px; margin: 4px 0 0; }
 .ws-tag--loop { background: var(--st-info-tint); color: var(--st-info-text); }
 .ws-tag--private { background: var(--st-warn-tint); color: var(--st-warn-text); }
 
+/* Private data: the owner's viewer (kept pictures) and the dropped-file review (names only) */
+.ws-pd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: var(--st-s-2); margin: var(--st-s-2) 0; }
+.ws-pd-item { margin: 0; display: flex; flex-direction: column; gap: 4px; padding: 4px; border: 1px solid var(--st-line-soft);
+  border-radius: var(--st-r-md); background: var(--st-surface-2); cursor: pointer; font: inherit; color: inherit; text-align: left; }
+.ws-pd-item[aria-pressed="true"] { border-color: var(--st-accent); }
+.ws-pd-item img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--st-r-sm, 6px); background: var(--st-surface); }
+.ws-pd-item span { font-size: 11px; color: var(--st-ink-muted); overflow-wrap: anywhere; }
+.ws-pd-table { width: 100%; border-collapse: collapse; }
+.ws-pd-table th, .ws-pd-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--st-line-soft); }
+.ws-pd-table td.mono { overflow-wrap: anywhere; font-size: 12px; }
+.ws-pd-table .st-btn { height: 28px; padding: 0 var(--st-s-2); font-size: 12px; margin: 0 4px 4px 0; }
+
 /* the jobs rail */
 .ws-side { display: flex; flex-direction: column; border-left: 1px solid var(--st-line-soft); background: var(--st-surface-soft); min-height: 0; }
 .ws-side__head { display: flex; flex-direction: column; gap: var(--st-s-3); padding: var(--st-s-5) var(--st-s-4) var(--st-s-3); border-bottom: 1px solid var(--st-line-soft); }

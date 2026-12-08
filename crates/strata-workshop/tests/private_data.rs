@@ -392,3 +392,60 @@ fn captioning_an_import_is_refused_for_other_sources_and_without_check_models() 
         .args(["--json", "private-data", "--name", "x", "--source"]).arg(t.join("src")).arg("--drishti").output().unwrap();
     assert!(!o.status.success());
 }
+
+#[test]
+fn dropped_files_are_listed_and_only_technical_failures_go_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use strata_workshop::private_review::{self as review, reason};
+    let t = common::temp_dir("pd-review");
+    let imgs: [(&str, [u8; 3]); 4] = [("chair.png", [200, 10, 10]), ("court.png", [10, 200, 10]), ("unclear.png", [10, 10, 200]),
+                                       ("garbled.png", [7, 7, 7])];
+    let d = source(&t, &imgs);
+    let tries = Arc::new(AtomicUsize::new(0));
+    let tries2 = tries.clone();
+    let imgs2 = imgs;
+    let (url, _) = mock(models(), move |b| match which(b, &imgs2).as_deref() {
+        Some("chair.png") => describe("a red chair by a window", &["chair"], "adult", false),
+        Some("court.png") => describe("a stack of juvenile court files", &["explicit", "paper"], "adult", false),
+        Some("unclear.png") => describe("a blurred figure far away", &["blur"], "uncertain", false),
+        // no usable JSON the first time, a good answer on the retry
+        Some("garbled.png") if tries2.fetch_add(1, Ordering::SeqCst) < 1 => "sorry, I cannot".into(),
+        Some("garbled.png") => describe("a blue lamp on a desk", &["lamp"], "adult", false),
+        Some(other) => panic!("{other}"),
+        None => json!({"prompt": "a plain object on a table, soft light", "real_person_named": false}).to_string(),
+    });
+    let root = t.join("private");
+    pd::run(&Settings::new("set", vec![d.clone()], root.clone()), &local(&url), |_, _, _| {}, || false).unwrap();
+    let dir = root.join("set");
+    let rows = review::read_dropped(&dir).unwrap();
+    let why = |n: &str| rows.iter().find(|r| r.file.ends_with(n)).map(|r| r.reason.clone());
+    assert_eq!((why("court.png").as_deref(), why("unclear.png").as_deref(), why("garbled.png").as_deref(), why("chair.png")),
+               (Some(reason::MINOR_SAFETY), Some(reason::AGE_UNCERTAIN), Some(reason::UNPARSABLE), None), "{rows:?}");
+    assert!(rows.iter().all(|r| r.source == d.display().to_string() && r.sha256.len() == 64));
+    // the file names and reasons only: nothing the model wrote
+    let csv = std::fs::read_to_string(dir.join(review::DROPPED)).unwrap();
+    assert!(!csv.contains("juvenile") && !csv.contains("blurred"), "{csv}");
+    let blocklist = std::fs::read_to_string(root.join(pd::BLOCKLIST)).unwrap();
+    let sha = |n: &str| rows.iter().find(|r| r.file.ends_with(n)).unwrap().sha256.clone();
+    // a gate drop is never sent back; the technical failure goes back once
+    for n in ["court.png", "unclear.png"] {
+        assert!(review::review(&root, "set", &sha(n), "retry").unwrap_err().to_string().contains("cannot be sent back"));
+    }
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_am2strata-workshop"))
+        .args(["--json", "private-data-review", "set", &sha("court.png"), "retry", "--data-dir"]).arg(&*t).output().unwrap();
+    assert!(!cli.status.success() && String::from_utf8_lossy(&cli.stdout).contains("cannot be sent back"));
+    review::review(&root, "set", &sha("garbled.png"), "retry").unwrap();
+    let mut s = Settings::new("set", vec![], root.clone());
+    s.retry = true;
+    let r = pd::run(&s, &local(&url), |_, _, _| {}, || false).unwrap();
+    assert_eq!(r.vision_rows, 1, "{r:?}");
+    let vision = lines(&dir.join("vision.jsonl"));
+    assert_eq!(vision.len(), 2, "the chair from the first run and the lamp from the retry");
+    assert!(vision.iter().any(|v| v["image"].as_str().unwrap().ends_with("garbled.png")));
+    assert!(std::fs::read_to_string(dir.join(pd::CARD)).unwrap().contains("## Retry"));
+    assert!(review::retry_queue(&dir).is_empty());
+    assert!(review::review(&root, "set", &sha("garbled.png"), "retry").is_err(), "once only");
+    assert_eq!(std::fs::read_to_string(root.join(pd::BLOCKLIST)).unwrap(), blocklist, "the blocklist is never changed by review");
+    // nothing queued: a retry run is refused
+    assert!(pd::run(&s, &local(&url), |_, _, _| {}, || false).unwrap_err().to_string().contains("nothing was sent back"));
+}

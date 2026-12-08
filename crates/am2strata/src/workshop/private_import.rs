@@ -263,7 +263,7 @@ pub(super) fn private_paths_reason(paths: &[PathBuf], root: &Path) -> Option<Str
     })
 }
 
-async fn run_command(args: Vec<String>) -> Result<Vec<Value>, String> {
+pub(super) async fn run_command(args: Vec<String>) -> Result<Vec<Value>, String> {
     let exe = exe().ok_or("the am2strata-workshop command is not beside the server")?;
     let fut = tokio::process::Command::new(exe).arg("--json").args(&args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     let o = tokio::time::timeout(std::time::Duration::from_secs(120), fut).await

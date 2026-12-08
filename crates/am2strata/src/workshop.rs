@@ -122,6 +122,10 @@ use crate::{authorized, error, AppState};
 mod private_import;
 pub use private_import::{discard_post as private_import_discard_post, in_quarantine, list_get as private_imports_get,
                          probe_post as private_import_probe_post};
+// the owner's viewer and review of private datasets (docs/internal/PRIVATE-DATA.md, "Viewer and review")
+mod private_view;
+pub use private_view::{image_get as private_data_image_get, list_get as private_data_list_get, review_post as private_data_review_post,
+                       show_get as private_data_show_get};
 
 const KINDS: [&str; 19] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata", "pack", "datagen", "clean", "regress", "grade-train",
                            "refusal-check", "branch", "heal", "merge-branches", "grow"];
@@ -2729,6 +2733,21 @@ impl Workshop {
     fn plan_private(&self, req: &Value) -> Result<(String, Vec<String>, PathBuf), String> {
         if !req["from_import"].is_null() {
             return self.plan_caption(req);
+        }
+        // "retry_of": the files the owner sent back in review, read again into that dataset with every gate on
+        if let Some(set) = req["retry_of"].as_str() {
+            let data_dir = self.data_dir();
+            if !private_view::is_private_dataset_dir(&data_dir, set) {
+                return Err(format!("{set:?}: no private dataset of this name"));
+            }
+            let mut args = vec!["private-data".to_string(), "--retry-of".into(), set.into(), "--data-dir".into(), data_dir.display().to_string()];
+            if let Some(m) = req["model"].as_str().filter(|m| !m.is_empty()) {
+                if m.contains('/') {
+                    return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
+                }
+                args.extend(["--model".into(), m.chars().take(200).collect()]);
+            }
+            return Ok(("private-data".into(), args, private_root(&data_dir).join(set)));
         }
         let name = req["name"].as_str().filter(|n| !n.is_empty()).ok_or("private-data needs \"name\": the dataset's name")?;
         let ok = name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));

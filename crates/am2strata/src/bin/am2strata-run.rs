@@ -176,6 +176,9 @@ enum Cmd {
     /// | grade-train <hf-folder> --data prompts.jsonl --suite suite.json [--grader code|judge] [--samples 4] [--rounds 1]
     /// | clean <in.jsonl> [--input more.jsonl] [--tokenizer <hf-folder>] [--max-len 1024] [--min-answer-tokens 4] [--max-repeat 0.5]
     ///   [--dedupe near|exact|off] [--lang-match] [--exclude held-out.jsonl] [--cap-per-language N] (a dataset cleaned, with its card)
+    /// | private-datasets | private-data-show <name> (kept items and dropped files, by name and reason only)
+    /// | private-data-keep|private-data-delete|private-data-retry <name> <sha256> (the owner's review of a dropped file;
+    ///   a minor-safety or age drop can only be kept blocked or deleted) | private-data-reread <name> (read sent-back files again)
     /// | jobs | job <id> | cancel <id> | files
     /// Any job takes --node <worker>|any to run on another machine of the cluster (--keep-on-node leaves its outputs there)
     Workshop {
@@ -1942,6 +1945,51 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 }
                 println!("check models: {}", j["check_models"].as_str().unwrap_or(""));
                 return Ok(());
+            }
+            "private-datasets" => {
+                let j = send(client.get(format!("{url}/v1/workshop/private-data")))?;
+                for d in j["datasets"].as_array().into_iter().flatten() {
+                    println!("{}: {} kept, {} dropped ({} to review, {} sent back) {}", d["name"].as_str().unwrap_or(""), d["kept"], d["dropped"],
+                             d["unreviewed"], d["retry_queued"], serde_json::to_string(&d["by_reason"]).unwrap_or_default());
+                }
+                return Ok(());
+            }
+            "private-data-show" => {
+                let name = first.clone().ok_or("private-data-show <name>")?;
+                let j = send(client.get(format!("{url}/v1/workshop/private-data/{name}")).query(&[("limit", "200")]))?;
+                println!("{} kept (first {} listed):", j["total"], j["items"].as_array().map_or(0, |a| a.len()));
+                for i in j["items"].as_array().into_iter().flatten() {
+                    println!("  #{} {}", i["id"], i["file"].as_str().unwrap_or(""));
+                }
+                println!("dropped:");
+                for r in j["dropped"].as_array().into_iter().flatten() {
+                    println!("  {} {} [{}] {}{}", r["sha256"].as_str().unwrap_or(""), r["file"].as_str().unwrap_or(""), r["reason"].as_str().unwrap_or(""),
+                             r["review"].as_str().map(|v| format!("reviewed: {v}")).unwrap_or_default(),
+                             if r["retry_queued"] == true { " (sent back)" } else { "" });
+                }
+                return Ok(());
+            }
+            "private-data-keep" | "private-data-delete" | "private-data-retry" => {
+                let use_ = format!("{action} <name> <sha256>");
+                let (name, sha) = (first.clone().ok_or(use_.clone())?, second.clone().ok_or(use_)?);
+                let act = match action { "private-data-keep" => "keep_blocked", "private-data-delete" => "delete_file", _ => "retry" };
+                if act == "delete_file" && !dg.yes {
+                    use std::io::Write as _;
+                    print!("Delete the file {sha} of {name} from its folder? It cannot be undone. [y/N] ");
+                    std::io::stdout().flush().ok();
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok();
+                    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                        return Err("nothing deleted".into());
+                    }
+                }
+                let j = send(client.post(format!("{url}/v1/workshop/private-data/{name}/review")).json(&serde_json::json!({"sha256": sha, "action": act})))?;
+                println!("{}: {}", j["action"].as_str().unwrap_or(act), j["file"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            "private-data-reread" => {
+                let name = first.clone().ok_or("private-data-reread <name>")?;
+                serde_json::json!({"kind": "private-data", "retry_of": name})
             }
             "private-import-discard" => {
                 let id = first.clone().ok_or("private-import-discard <import-id>")?;

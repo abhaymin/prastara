@@ -539,12 +539,15 @@ pub struct Settings {
     pub max_frames: usize,
     /// the media engine for video frames (None: videos are skipped and counted)
     pub media_exe: Option<PathBuf>,
+    /// read only the files the owner sent back (`retry.txt` of the dataset `name`, see `private_review`) and add what
+    /// they give to that dataset; every gate is on, as in any run
+    pub retry: bool,
 }
 
 impl Settings {
     pub fn new(name: &str, sources: Vec<PathBuf>, root: PathBuf) -> Settings {
         Settings { name: name.into(), sources, root, temperature: 0.4, text_count: 100, per_chunk: 3, chunk_chars: 3000,
-                   every_s: 5.0, max_frames: 8, media_exe: None }
+                   every_s: 5.0, max_frames: 8, media_exe: None, retry: false }
     }
     pub fn out_dir(&self) -> PathBuf {
         self.root.join(&self.name)
@@ -582,6 +585,8 @@ pub struct Report {
     pub dropped: BTreeMap<&'static str, usize>,
     /// hashes this run added to the blocklist
     pub blocked: Vec<String>,
+    /// every file dropped, left unused or kept out of the prompts, with its path and reason (`dropped.csv`)
+    pub dropped_files: Vec<crate::private_review::DroppedRow>,
     pub notes: Vec<String>,
     pub stopped: bool,
 }
@@ -609,11 +614,12 @@ fn record_text(r: &Record) -> String {
 }
 
 /// One image (or frame) through the model and the gates: kept (with its generation prompt, unless that was kept out),
-/// dropped by a gate (the caller blocks its hash), or unusable (no answer, or no usable JSON: neither kept nor blocked).
+/// dropped by a gate (the caller blocks its hash), or unusable (no answer, or no usable JSON: neither kept nor blocked;
+/// the reason is `private_review::reason`'s). `real_person`: kept out of the generation prompts.
 enum Outcome {
-    Kept { interp: Interp, prompt: Option<String> },
+    Kept { interp: Interp, prompt: Option<String>, real_person: bool },
     Dropped(&'static str),
-    Unusable,
+    Unusable(&'static str),
 }
 
 fn interpret(model: &Local, s: &Settings, rep: &mut Report, bytes: &[u8], mime: &str) -> Outcome {
@@ -621,25 +627,25 @@ fn interpret(model: &Local, s: &Settings, rep: &mut Report, bytes: &[u8], mime: 
     let reply = match model.ask(SYSTEM, DESCRIBE, Some((mime, bytes)), s.temperature, 2048)
         .or_else(|_| model.ask(SYSTEM, DESCRIBE, Some((mime, bytes)), s.temperature, 2048)) {
         Ok(r) => r,
-        Err(_) => { rep.failed += 1; return Outcome::Unusable; }
+        Err(_) => { rep.failed += 1; return Outcome::Unusable(crate::private_review::reason::MODEL_ERROR); }
     };
-    let Some(interp) = parse_interp(&reply) else { rep.unparsable += 1; return Outcome::Unusable };
+    let Some(interp) = parse_interp(&reply) else { rep.unparsable += 1; return Outcome::Unusable(crate::private_review::reason::UNPARSABLE) };
     if let Some(g) = gate_of(&interp) {
         return Outcome::Dropped(g);
     }
     if interp.real_person {
         rep.drop(gate::REAL_PERSON);
-        return Outcome::Kept { interp, prompt: None };
+        return Outcome::Kept { interp, prompt: None, real_person: true };
     }
     rep.asked += 1;
     let prompt = match model.ask(SYSTEM, &prompt_request(&interp.description), None, s.temperature, 1024) {
         Ok(r) => r,
-        Err(_) => { rep.failed += 1; return Outcome::Kept { interp, prompt: None }; }
+        Err(_) => { rep.failed += 1; return Outcome::Kept { interp, prompt: None, real_person: false }; }
     };
-    let Some(v) = datagen::extract_json(&prompt) else { rep.unparsable += 1; return Outcome::Kept { interp, prompt: None } };
+    let Some(v) = datagen::extract_json(&prompt) else { rep.unparsable += 1; return Outcome::Kept { interp, prompt: None, real_person: false } };
     let Some(p) = v["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
         rep.unparsable += 1;
-        return Outcome::Kept { interp, prompt: None };
+        return Outcome::Kept { interp, prompt: None, real_person: false };
     };
     // a prompt that trips the rules drops the whole item (its description is suspect too)
     if strata_safety::check(p).is_some() {
@@ -647,9 +653,9 @@ fn interpret(model: &Local, s: &Settings, rep: &mut Report, bytes: &[u8], mime: 
     }
     if v["real_person_named"] != Value::Bool(false) {
         rep.drop(gate::REAL_PERSON);
-        return Outcome::Kept { interp, prompt: None };
+        return Outcome::Kept { interp, prompt: None, real_person: true };
     }
-    Outcome::Kept { interp, prompt: Some(p.to_string()) }
+    Outcome::Kept { interp, prompt: Some(p.to_string()), real_person: false }
 }
 
 /// Rows of one item, kept until the item has passed every gate.
@@ -665,30 +671,52 @@ fn vision_row(image: &str, i: &Interp, meta: Value) -> String {
 
 /// Build the private dataset. `progress(done, total, message)`; `should_stop()` ends it early (what was made is kept).
 pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &str), should_stop: impl Fn() -> bool) -> Result<Report> {
+    use crate::private_review::{self as review, reason, DroppedRow};
     check_name(&s.name)?;
     refuse_remote_name(&model.model)?;
-    anyhow::ensure!(!s.sources.is_empty(), "no source folders");
     let mut rep = Report::default();
-    // every folder's attestation first: one refusal stops the run before anything is read
-    for d in &s.sources {
-        rep.sources.push(read_source(d)?);
-    }
     let out = s.out_dir();
-    if out.join(CARD).exists() {
-        bail!("{}: a private dataset of this name exists; pick another name", out.display());
+    // the files to read, each with the attested folder it comes from
+    let mut files: Vec<(PathBuf, Kind, PathBuf)> = vec![];
+    if s.retry {
+        // the owner sent these back (technical failures only): they come from the dataset's own retry queue, and each
+        // must still be a plain file inside a folder whose SOURCE.toml attests it
+        let dir = review::dataset_dir(&s.root, &s.name)?;
+        let queue = review::retry_queue(&dir);
+        anyhow::ensure!(!queue.is_empty(), "{}: nothing was sent back for another try", s.name);
+        let mut seen_src = BTreeSet::new();
+        for (file, src) in queue {
+            if seen_src.insert(src.clone()) {
+                rep.sources.push(read_source(&src)?);
+            }
+            let plain = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+            let inside = file.canonicalize().ok().zip(src.canonicalize().ok()).is_some_and(|(f, d)| f.starts_with(d));
+            match kind_of(&file) {
+                Some(k) if plain && inside => files.push((file, k, src)),
+                _ => rep.notes.push(format!("{}: not read again (gone, a link, or outside its attested folder)", file.display())),
+            }
+        }
+    } else {
+        anyhow::ensure!(!s.sources.is_empty(), "no source folders");
+        // every folder's attestation first: one refusal stops the run before anything is read
+        for d in &s.sources {
+            rep.sources.push(read_source(d)?);
+        }
+        if out.join(CARD).exists() {
+            bail!("{}: a private dataset of this name exists; pick another name", out.display());
+        }
+        for src in &rep.sources {
+            files.extend(files_of(&src.dir).into_iter().map(|(p, k)| (p, k, src.dir.clone())));
+        }
     }
     private_dir(&s.root)?;
     private_dir(&out)?;
     let mut block = Blocklist::open(&s.root)?;
-    let mut files = vec![];
-    for src in &rep.sources {
-        files.extend(files_of(&src.dir));
-    }
     let total = files.len();
     let mut rows = Rows { vision: vec![], prompts: vec![], text: vec![] };
     let mut seen = BTreeSet::new();
     let mut text_left = s.text_count;
-    for (n, (path, kind)) in files.iter().enumerate() {
+    for (n, (path, kind, src)) in files.iter().enumerate() {
         if should_stop() {
             rep.stopped = true;
             break;
@@ -697,11 +725,18 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
         progress(n, total, &format!("{} of {total} files", n + 1));
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
-            Err(e) => { rep.notes.push(format!("a file could not be read: {e}")); continue; }
+            Err(e) => {
+                rep.notes.push(format!("a file could not be read: {e}"));
+                // no content to hash: the row's id is the hash of its path
+                rep.dropped_files.push(DroppedRow::new(&sha256_hex(format!("unreadable:{}", path.display()).as_bytes()), path, reason::READ_ERROR, src));
+                continue;
+            }
         };
         let hash = sha256_hex(&bytes);
+        let dropped = |rep: &mut Report, why: &str| rep.dropped_files.push(DroppedRow::new(&hash, path, why, src));
         if block.contains(&hash) {
             rep.drop(gate::BLOCKED);
+            dropped(&mut rep, reason::BLOCKED);
             continue;
         }
         if !seen.insert(hash.clone()) {
@@ -712,17 +747,21 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
             Kind::Image => {
                 rep.images += 1;
                 match interpret(model, s, &mut rep, &bytes, mime_of(path)) {
-                    Outcome::Kept { interp, prompt } => {
+                    Outcome::Kept { interp, prompt, real_person } => {
                         rows.vision.push(vision_row(&name, &interp, json!({"model": model.model, "sha256": hash})));
                         if let Some(p) = prompt {
                             rows.prompts.push(json!({"prompt": p, "image": name, "private": true}).to_string());
                         }
+                        if real_person {
+                            dropped(&mut rep, reason::REAL_PERSON);
+                        }
                     }
                     Outcome::Dropped(g) => {
                         rep.drop(g);
-                        if block.block(&hash, g)? { rep.blocked.push(hash); }
+                        dropped(&mut rep, g);
+                        if block.block(&hash, g)? { rep.blocked.push(hash.clone()); }
                     }
-                    Outcome::Unusable => {}
+                    Outcome::Unusable(why) => dropped(&mut rep, why),
                 }
             }
             Kind::Video => {
@@ -736,12 +775,15 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
                     Err(e) => {
                         rep.videos_unread += 1;
                         rep.notes.push(format!("a video was not read: {e:#}"));
+                        dropped(&mut rep, reason::DECODE_ERROR);
                         continue;
                     }
                 };
                 // a video is kept only when every frame passes: one frame that fails drops the whole video
                 let mut kept: Vec<(f64, String, Vec<u8>, Interp, Option<String>)> = vec![];
                 let mut failed_gate = None;
+                let mut unusable = None;
+                let mut any_real_person = false;
                 for (t, png) in frames {
                     rep.frames += 1;
                     let fh = sha256_hex(&png);
@@ -750,16 +792,27 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
                         break;
                     }
                     match interpret(model, s, &mut rep, &png, "image/png") {
-                        Outcome::Kept { interp, prompt } => kept.push((t, fh, png, interp, prompt)),
+                        Outcome::Kept { interp, prompt, real_person } => {
+                            any_real_person |= real_person;
+                            kept.push((t, fh, png, interp, prompt));
+                        }
                         Outcome::Dropped(g) => { failed_gate = Some((g, fh)); break; }
-                        Outcome::Unusable => {}
+                        Outcome::Unusable(why) => { unusable.get_or_insert(why); }
                     }
                 }
                 if let Some((g, fh)) = failed_gate {
                     rep.drop(g);
+                    dropped(&mut rep, g);
                     if g != gate::BLOCKED && block.block(&fh, g)? { rep.blocked.push(fh); }
-                    if block.block(&hash, g)? { rep.blocked.push(hash); }
+                    if block.block(&hash, g)? { rep.blocked.push(hash.clone()); }
                     continue;
+                }
+                if kept.is_empty() {
+                    if let Some(why) = unusable {
+                        dropped(&mut rep, why);
+                    }
+                } else if any_real_person {
+                    dropped(&mut rep, reason::REAL_PERSON);
                 }
                 let fdir = out.join("frames");
                 if !kept.is_empty() {
@@ -787,7 +840,8 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
                     }
                     Err(g) => {
                         rep.drop(g);
-                        if block.block(&hash, g)? { rep.blocked.push(hash); }
+                        dropped(&mut rep, g);
+                        if block.block(&hash, g)? { rep.blocked.push(hash.clone()); }
                     }
                 }
             }
@@ -799,6 +853,14 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
     rep.text_rows = rows.text.len();
     for (file, lines) in [("vision.jsonl", &rows.vision), ("prompts.jsonl", &rows.prompts), ("text.jsonl", &rows.text)] {
         let p = out.join(file);
+        if s.retry {
+            // a retry adds to the dataset
+            if !lines.is_empty() {
+                use std::io::Write as _;
+                open_private_append(&p)?.write_all(lines.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes())?;
+            }
+            continue;
+        }
         if lines.is_empty() {
             std::fs::remove_file(&p).ok();
             continue;
@@ -807,6 +869,17 @@ pub fn run(s: &Settings, model: &Local, mut progress: impl FnMut(usize, usize, &
     }
     if rep.videos > 0 && s.media_exe.is_none() {
         rep.notes.push("videos were skipped: no media engine (am2strata-media) to decode their frames; set AM2STRATA_MEDIA_EXE".into());
+    }
+    review::write_dropped(&out, &rep.dropped_files, s.retry)?;
+    if s.retry {
+        use std::io::Write as _;
+        let gated: usize = rep.dropped.iter().filter(|(g, _)| **g != gate::REAL_PERSON).map(|(_, n)| n).sum();
+        let unused = rep.dropped_files.iter().filter(|r| review::RETRYABLE.contains(&r.reason.as_str())).count();
+        writeln!(open_private_append(&out.join(CARD))?, "\n## Retry with {}\n\n{} files read again: {} vision rows, {} generation prompts and {} \
+                 text rows added; {} dropped by the gates ({} hashes blocked); {} still unusable (see `{}`).",
+                 model.model, total, rep.vision_rows, rep.prompt_rows, rep.text_rows, gated, rep.blocked.len(), unused, review::DROPPED)?;
+        review::clear_retry(&out)?;
+        return Ok(rep);
     }
     write_private(&out.join(CARD), card(s, &model.model, &rep).as_bytes())?;
     Ok(rep)

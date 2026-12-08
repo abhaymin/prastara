@@ -318,6 +318,13 @@ const ROUTES: &[Row] = &[
         .note("only https: nothing is asked of the network"),
     row("GET", "/v1/workshop/private-imports", Owner),
     row("POST", "/v1/workshop/private-imports/{id}/discard", Owner).at("/v1/workshop/private-imports/..x/discard").ok(400).note("not an import id"),
+    // the private-data viewer and review: owner only; dropped files are named, never shown, and nothing unblocks a hash
+    row("GET", "/v1/workshop/private-data", Owner).ok(400).note("the Workshop command is pinned to nowhere here"),
+    row("GET", "/v1/workshop/private-data/{name}", Owner).at("/v1/workshop/private-data/..x").ok(400).note("not a dataset name"),
+    row("GET", "/v1/workshop/private-data/{name}/image/{id}", Owner).at("/v1/workshop/private-data/nope/image/0").ok(404)
+        .note("no such private dataset: nothing is read"),
+    row("POST", "/v1/workshop/private-data/{name}/review", Owner).at("/v1/workshop/private-data/nope/review")
+        .json(r#"{"sha256": "x", "action": "keep_blocked"}"#).ok(400).note("not a SHA-256"),
     // ------------------------------------------------------------------------------------------- HTTPS, Computer
     row("GET", "/api/tls", Owner),
     row("POST", "/api/tls", Owner).json(r#"{"action": "nope"}"#).ok(400).note("an unknown action: HTTPS stays as it is"),

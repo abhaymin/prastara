@@ -752,6 +752,10 @@ async fn main() -> Result<()> {
         .route("/v1/workshop/private-import/probe", axum::routing::post(workshop::private_import_probe_post))
         .route("/v1/workshop/private-imports", get(workshop::private_imports_get))
         .route("/v1/workshop/private-imports/{id}/discard", axum::routing::post(workshop::private_import_discard_post))
+        .route("/v1/workshop/private-data", get(workshop::private_data_list_get))
+        .route("/v1/workshop/private-data/{name}", get(workshop::private_data_show_get))
+        .route("/v1/workshop/private-data/{name}/image/{id}", get(workshop::private_data_image_get))
+        .route("/v1/workshop/private-data/{name}/review", axum::routing::post(workshop::private_data_review_post))
         .route("/api/tls", get(web::tls_get).post(web::tls_post))
         // remote models: the owner's page and its API (remote/api.rs), linked from nowhere
         .route("/rtenai", get(remote::api::page))

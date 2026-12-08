@@ -32,6 +32,10 @@
 //! am2strata-workshop private-import (--folder <dir> | --url <https-url> | --hf <owner/name> [--revision main] [--pattern "*.zip"]) --name <name> [--attestation SOURCE.toml] [--confirm-bytes N] [--id <import-id>] [--drishti]
 //! am2strata-workshop private-import-probe (--folder <dir> | --url <https-url> | --hf <owner/name>)
 //! am2strata-workshop private-import-discard --id <import-id>
+//! am2strata-workshop private-data --retry-of <name> [--model <local-model>]   (the files the owner sent back, every gate on)
+//! am2strata-workshop private-data-list
+//! am2strata-workshop private-data-show <name> [--offset 0] [--limit 50]
+//! am2strata-workshop private-data-review <name> <sha256> <keep-blocked|delete-file|retry>
 //! am2strata-workshop grade-train --model <hf-folder> --data <prompts.jsonl> --samples N --grader code|judge --rounds R --suite <suite.json> --out <dir>
 //! ```
 //!
@@ -408,11 +412,15 @@ enum Cmd {
     /// (AM2STRATA_URL, AM2STRATA_API_KEY); into <data-dir>/private/<name>/ (0700). The safety gates cannot be turned off.
     PrivateData {
         /// the dataset's name: its folder under <data-dir>/private
-        #[arg(long, required_unless_present = "from_import")]
+        #[arg(long, required_unless_present_any = ["from_import", "retry_of"])]
         name: Option<String>,
         /// a source folder (repeat it); each needs its own SOURCE.toml
-        #[arg(long = "source", required_unless_present = "from_import", conflicts_with = "from_import")]
+        #[arg(long = "source", required_unless_present_any = ["from_import", "retry_of"], conflicts_with_all = ["from_import", "retry_of"])]
         sources: Vec<PathBuf>,
+        /// read again only the files the owner sent back in review (technical failures only) and add what they give to
+        /// that dataset; every gate is on
+        #[arg(long, conflicts_with_all = ["name", "from_import"])]
+        retry_of: Option<String>,
         /// caption a released private import's pictures for Mula Drishti instead (<data-dir>/private/datasets/<name>):
         /// its pictures, which passed every import check, described by the local model, each caption through the
         /// fixed gates and the installed text check models, into its drishti.jsonl (merged, resumable). Its attestation
@@ -490,6 +498,31 @@ enum Cmd {
     PrivateImportProbe {
         #[command(flatten)]
         src: ImportSource,
+    },
+    /// the private datasets (kept items, dropped files by reason, files not reviewed yet)
+    PrivateDataList {
+        #[arg(long, default_value = "~/Development/Strata-data")]
+        data_dir: String,
+    },
+    /// one private dataset: its kept items (description, tags) and every dropped file (path, reason, review)
+    PrivateDataShow {
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value = "~/Development/Strata-data")]
+        data_dir: String,
+    },
+    /// the owner's decision on a dropped file: keep-blocked, delete-file (from its folder), or retry (technical
+    /// failures only, once). A minor-safety or age drop can only be kept blocked or deleted; no hash is ever unblocked.
+    PrivateDataReview {
+        name: String,
+        sha256: String,
+        #[arg(value_parser = ["keep-blocked", "delete-file", "retry"])]
+        action: String,
+        #[arg(long, default_value = "~/Development/Strata-data")]
+        data_dir: String,
     },
     /// delete an import's quarantine
     PrivateImportDiscard {
@@ -2329,6 +2362,52 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
                 "drishti": {"path": pairs.is_file().then(|| pairs.display().to_string()), "described": c.described, "pairs": c.pairs,
                             "deleted": c.deleted, "dropped": c.dropped, "unusable": c.unusable, "skipped": c.skipped}})))
         }
+        Cmd::PrivateData { retry_of: Some(set), model, data_dir, temperature, every_s, max_frames, .. } => {
+            use strata_workshop::private_data as pd;
+            if let Some(m) = model {
+                pd::refuse_remote_name(m).map_err(|e| e.to_string())?;
+            }
+            let root = pd::private_root(&home_path(data_dir)?);
+            let dir = strata_workshop::private_review::dataset_dir(&root, set).map_err(|e| format!("{e:#}"))?;
+            let queue = strata_workshop::private_review::retry_queue(&dir);
+            if queue.is_empty() {
+                return Err(format!("{set}: nothing was sent back for another try"));
+            }
+            let mut s = pd::Settings::new(set, vec![], root);
+            s.retry = true;
+            s.temperature = *temperature;
+            s.every_s = every_s.max(0.1);
+            s.max_frames = (*max_frames).clamp(1, 64);
+            s.media_exe = pd::find_media_exe();
+            let mut local = pd::Local::from_env().map_err(|e| e.to_string())?;
+            local.choose(model.as_deref(), true).map_err(|e| e.to_string())?;
+            out.event(json!({"event": "start", "what": format!("{} files of private dataset {set} read again with {}", queue.len(), local.model)}));
+            install_term_handler();
+            let r = pd::run(&s, &local,
+                |done, total, msg| out.event(json!({"event": "progress", "done": done, "total": total, "message": msg})),
+                || TERM.load(std::sync::atomic::Ordering::SeqCst)).map_err(|e| format!("{e:#}"))?;
+            out.event(json!({"event": "log", "message": format!("{} vision rows, {} generation prompts, {} text rows added; {} hashes blocked",
+                r.vision_rows, r.prompt_rows, r.text_rows, r.blocked.len())}));
+            Ok((s.out_dir(), "private-dataset".into(), json!({"private": true, "retry": true, "vision_rows": r.vision_rows,
+                "prompt_rows": r.prompt_rows, "text_rows": r.text_rows, "dropped": r.dropped, "blocked": r.blocked.len()})))
+        }
+        Cmd::PrivateDataList { data_dir } => {
+            let root = strata_workshop::private_data::private_root(&home_path(data_dir)?);
+            out.event(json!({"event": "info", "info": {"datasets": strata_workshop::private_review::list(&root)}}));
+            Ok((root, "info".into(), json!({})))
+        }
+        Cmd::PrivateDataShow { name, offset, limit, data_dir } => {
+            let root = strata_workshop::private_data::private_root(&home_path(data_dir)?);
+            let v = strata_workshop::private_review::show(&root, name, *offset, *limit).map_err(|e| format!("{e:#}"))?;
+            out.event(json!({"event": "info", "info": v}));
+            Ok((root, "info".into(), json!({})))
+        }
+        Cmd::PrivateDataReview { name, sha256, action, data_dir } => {
+            let root = strata_workshop::private_data::private_root(&home_path(data_dir)?);
+            let v = strata_workshop::private_review::review(&root, name, sha256, &action.replace('-', "_")).map_err(|e| format!("{e:#}"))?;
+            out.event(json!({"event": "info", "info": v}));
+            Ok((root, "info".into(), json!({})))
+        }
         Cmd::PrivateData { name, sources, model, data_dir, text_count, per_chunk, chunk_chars, temperature, every_s, max_frames, .. } => {
             use strata_workshop::private_data as pd;
             let name = name.as_ref().ok_or("private-data needs --name (or --from-import <released import>)")?;
@@ -2528,7 +2607,7 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 other => Err(format!("library {other:?}: list, show, init or import")),
             }
         }
-        Cmd::Train { .. } | Cmd::Branch { .. } | Cmd::Heal { .. } | Cmd::MergeBranches { .. } | Cmd::Grow { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
+        Cmd::Train { .. } | Cmd::Branch { .. } | Cmd::Heal { .. } | Cmd::MergeBranches { .. } | Cmd::Grow { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateDataList { .. } | Cmd::PrivateDataShow { .. } | Cmd::PrivateDataReview { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
             Ok((path.clone(), "info".into()))

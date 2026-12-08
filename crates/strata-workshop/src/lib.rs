@@ -27,6 +27,7 @@ pub mod import;
 pub mod datagen;
 pub mod private_data;
 pub mod private_import;
+pub mod private_review;
 pub mod recipes;
 pub mod regress;
 pub mod engine;
