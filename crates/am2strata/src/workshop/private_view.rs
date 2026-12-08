@@ -145,6 +145,31 @@ pub async fn review_post(State(s): State<AppState>, headers: HeaderMap, UrlPath(
     }
 }
 
+/// `POST /v1/workshop/private-data/{name}/block` `{"id": n}`: the owner blocks kept item n (stricter only): its rows
+/// leave the dataset, its hash (a video's too) goes on the blocklist, and it is listed as `owner_blocked`.
+pub async fn block_post(State(s): State<AppState>, headers: HeaderMap, UrlPath(name): UrlPath<String>, Json(req): Json<Value>) -> Response {
+    let w = match admin(&s, &headers) { Ok(w) => w, Err(r) => return r };
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("a private dataset can be changed");
+    }
+    if !plain(&name) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "not a dataset name");
+    }
+    let Some(id) = req["id"].as_u64() else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "\"id\" is the kept item's id");
+    };
+    let out = private_root(&w.data_dir()).join(&name);
+    let busy = w.jobs.lock().unwrap().iter().any(|j| j.kind == "private-data" && matches!(j.state, "queued" | "running") && j.output == out);
+    if busy {
+        return error(StatusCode::CONFLICT, "invalid_request_error", "this dataset's job is still running: wait for it or cancel it");
+    }
+    let args = vec!["private-data-block".into(), name, id.to_string(), "--data-dir".into(), w.data_dir().display().to_string()];
+    match run_command(args).await {
+        Ok(ev) => info(ev),
+        Err(e) => error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    }
+}
+
 /// Whether `p` is inside `<data>/private` (a retry's dataset): used by the job planner.
 pub(crate) fn is_private_dataset_dir(data_dir: &Path, name: &str) -> bool {
     plain(name) && std::fs::read_to_string(private_root(data_dir).join(name).join("dataset.card.md"))

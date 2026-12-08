@@ -5276,8 +5276,8 @@ let wsPdUrls = [], wsPdOffset = 0;
 const WS_PD_PAGE = 48;
 const WS_PD_REASON = {minor_safety: "minor-safety check", age_minor: "age: minor", age_uncertain: "age: uncertain",
   age_not_adult: "age: no answer", blocked_before: "blocked earlier", real_person: "real person (kept, no prompt)",
-  model_error: "model gave no answer", unparsable: "unreadable reply", decode_error: "video not decoded", read_error: "file not readable"};
-const WS_PD_ACTION = {keep_blocked: "Keep blocked", delete_file: "Delete file", retry: "Retry"};
+  model_error: "model gave no answer", unparsable: "unreadable reply", decode_error: "video not decoded", read_error: "file not readable", owner_blocked: "blocked by you"};
+const WS_PD_ACTION = {keep_blocked: "Keep blocked", delete_file: "Delete file", retry: "Retry", owner_blocked: "Blocked by you"};
 async function wsPdList() {
   let l;
   try { l = await wsFetch("v1/workshop/private-data"); } catch (e) { $("ws-pd-summary").textContent = e.message; return; }
@@ -5315,8 +5315,11 @@ async function wsPdShow() {
       for (const o of $("ws-pd-grid").querySelectorAll("[data-pd-id]")) o.setAttribute("aria-pressed", String(o === b));
       const it = byId[b.dataset.pdId], box = $("ws-pd-detail");
       box.innerHTML = `<p class="mono">${esc(it.file)}</p><p>${esc(it.description || "")}</p>` +
-        (it.tags?.length ? `<p class="muted">${it.tags.map(esc).join(", ")}</p>` : "");
+        (it.tags?.length ? `<p class="muted">${it.tags.map(esc).join(", ")}</p>` : "") +
+        `<p><button type="button" class="st-btn st-btn--ghost" id="ws-pd-block">Block this</button> ` +
+        `<span class="muted">takes it out of the dataset and blocks its file for every later run${it.frame_t != null ? " (the whole video)" : ""}</span></p>`;
       box.hidden = false;
+      $("ws-pd-block").onclick = (e) => wsPdBlock(name, it, e.currentTarget);
     };
     // one at a time, so a page of pictures never floods the server
     wsPdPicture(name, b);
@@ -5361,6 +5364,15 @@ async function wsPdReview(name, b) {
     toast("success", WS_PD_ACTION[act], b.dataset.pdFile);
     wsPdShow();
   } catch (e) { toast("error", "Not done", e.message); b.disabled = false; }
+}
+async function wsPdBlock(name, it, b) {
+  if (!confirm(`Block ${it.file}? It leaves this dataset${it.frame_t != null ? " with every frame of that video" : ""} and no later run reads it. This only makes the dataset stricter.`)) return;
+  b.disabled = true;
+  try {
+    const r = await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}/block`, {method: "POST", body: JSON.stringify({id: it.id})});
+    toast("success", "Blocked", `${r.file} · ${r.rows_removed} kept row(s) removed`);
+    wsPdList();
+  } catch (e) { toast("error", "Not blocked", e.message); b.disabled = false; }
 }
 $("ws-pd-set").onchange = () => { wsPdOffset = 0; wsPdShow(); };
 $("ws-pd-reload").onclick = () => wsPdList();

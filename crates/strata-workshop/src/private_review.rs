@@ -9,6 +9,10 @@
 //! could not be decoded, the file could not be read) can be sent back once (`retry`): the next `private-data
 //! --retry-of <name>` run reads it again with every gate on.
 //!
+//! **Review can only make a dataset stricter.** The owner can block a kept item (`block_kept`): its rows leave
+//! `vision.jsonl` and `prompts.jsonl`, its hash goes on the blocklist (a video's own hash too, so every frame of it
+//! goes) and it is listed in `dropped.csv` as `owner_blocked`, from then on only kept blocked or deleted.
+//!
 //! **What is shown.** Kept items: their picture (through the server, owner only), description and tags. Dropped
 //! files: their path, the reason and a fixed phrase, never a picture, a description or anything the model wrote.
 
@@ -40,6 +44,8 @@ pub mod reason {
     pub const UNPARSABLE: &str = "unparsable";
     pub const DECODE_ERROR: &str = "decode_error";
     pub const READ_ERROR: &str = "read_error";
+    /// kept by the run, then blocked by the owner from the viewer (stricter only)
+    pub const OWNER_BLOCKED: &str = "owner_blocked";
 }
 
 /// Reasons a file may be sent back for one more try: technical failures only, never a gate.
@@ -58,6 +64,7 @@ pub fn detail_of(r: &str) -> &'static str {
         reason::UNPARSABLE => "the model's answer had no usable JSON; not kept, not blocked",
         reason::DECODE_ERROR => "the video could not be decoded; not kept, not blocked",
         reason::READ_ERROR => "the file could not be read; not kept, not blocked",
+        reason::OWNER_BLOCKED => "blocked by the owner after review; removed from the dataset, hash blocked",
         _ => "",
     }
 }
@@ -289,6 +296,81 @@ pub fn review(root: &Path, name: &str, sha: &str, action: &str) -> Result<Value>
     Ok(json!({"name": name, "sha256": sha, "action": action, "file": row.file}))
 }
 
+/// The attested folder a file sits in: the nearest parent with a SOURCE.toml (empty when there is none).
+fn source_of(file: &Path) -> PathBuf {
+    file.ancestors().skip(1).find(|d| d.join(SOURCE_FILE).is_file()).map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// Rewrite `path` with `lines` (0600, through a temporary file in the same folder, then renamed).
+fn rewrite_private(path: &Path, lines: &[String]) -> Result<()> {
+    let tmp = path.with_extension("jsonl.tmp");
+    {
+        use std::io::Write as _;
+        let mut f = private_file(&tmp, false)?;
+        f.write_all(lines.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("{}", path.display()))?;
+    Ok(())
+}
+
+/// The owner blocks kept item `id` of dataset `name`: stricter only. The item's file hash (and for a video frame, the
+/// video's hash, which takes every frame of it) goes on the blocklist; every kept row of that file leaves
+/// `vision.jsonl`, its prompts leave `prompts.jsonl`, its frame copies are deleted, and the file is listed in
+/// `dropped.csv` as `owner_blocked`.
+pub fn block_kept(root: &Path, name: &str, id: usize) -> Result<Value> {
+    let dir = dataset_dir(root, name)?;
+    let kept = kept_rows(&dir);
+    let row = kept.get(id).ok_or_else(|| anyhow!("{id}: not a kept item of {name:?}"))?;
+    let hex = |v: &Value| v.as_str().filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_lowercase);
+    let (file_sha, file) = match (hex(&row["meta"]["video_sha256"]), row["meta"]["video"].as_str()) {
+        (Some(v), Some(video)) => (v, PathBuf::from(video)),
+        _ => (hex(&row["meta"]["sha256"]).ok_or_else(|| anyhow!("{id}: the row has no SHA-256"))?, PathBuf::from(row["image"].as_str().unwrap_or(""))),
+    };
+    let of_file = |v: &Value| hex(&v["meta"]["video_sha256"]).or_else(|| hex(&v["meta"]["sha256"])).as_deref() == Some(file_sha.as_str());
+    let (gone, keep): (Vec<&Value>, Vec<&Value>) = kept.iter().partition(|v| of_file(v));
+    let gone_images: Vec<String> = gone.iter().filter_map(|v| v["image"].as_str().map(String::from)).collect();
+    // blocklist first: if anything after fails, the file is already out of every later run
+    let mut block = Blocklist::open(root)?;
+    block.block(&file_sha, reason::OWNER_BLOCKED)?;
+    for v in &gone {
+        if let Some(h) = hex(&v["meta"]["sha256"]) {
+            block.block(&h, reason::OWNER_BLOCKED)?;
+        }
+    }
+    rewrite_private(&dir.join("vision.jsonl"), &keep.iter().map(|v| v.to_string()).collect::<Vec<_>>())?;
+    let prompts = dir.join("prompts.jsonl");
+    let mut prompts_removed = 0;
+    if prompts.is_file() {
+        let lines: Vec<String> = std::fs::read_to_string(&prompts)?.lines().map(String::from).collect();
+        let left: Vec<String> = lines.iter().filter(|l| {
+            let img = serde_json::from_str::<Value>(l).ok().and_then(|v| v["image"].as_str().map(String::from));
+            !img.is_some_and(|i| gone_images.contains(&i))
+        }).cloned().collect();
+        prompts_removed = lines.len() - left.len();
+        rewrite_private(&prompts, &left)?;
+    }
+    // frame copies live in the dataset's own frames/ folder; the source file is never touched here
+    let frames = dir.join("frames");
+    for i in &gone_images {
+        let p = Path::new(i);
+        if p.parent() == Some(frames.as_path()) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    if !read_dropped(&dir)?.iter().any(|r| r.sha256 == file_sha && r.reason == reason::OWNER_BLOCKED) {
+        write_dropped(&dir, &[DroppedRow::new(&file_sha, &file, reason::OWNER_BLOCKED, &source_of(&file))], true)?;
+    }
+    record_review(&dir, &file_sha, reason::OWNER_BLOCKED)?;
+    {
+        use std::io::Write as _;
+        let mut card = private_file(&dir.join(CARD), true)?;
+        writeln!(card, "\n- Owner blocked one file after review: {} kept row(s) and {prompts_removed} prompt(s) removed, hash blocked.", gone.len())?;
+    }
+    Ok(json!({"name": name, "sha256": file_sha, "action": "block", "file": file.display().to_string(),
+              "rows_removed": gone.len(), "prompts_removed": prompts_removed}))
+}
+
 /// Make a dataset folder for tests and a first run (0700).
 pub fn ensure_dir(dir: &Path) -> Result<()> {
     private_dir(dir)
@@ -415,6 +497,59 @@ mod tests {
         std::fs::create_dir_all(root.join("other")).unwrap();
         assert!(show(&root, "other", 0, 5).is_err());
         assert_eq!(list(&root).len(), 1);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn owner_can_block_a_kept_item_and_only_make_things_stricter() {
+        let (base, root, src) = setup("block");
+        let dir = root.join("set");
+        let (a, ha) = file(&src, "a.png", b"aaa");
+        let (b, hb) = file(&src, "b.png", b"bbb");
+        let (v, hv) = file(&src, "v.mp4", b"vvv");
+        let frames = dir.join("frames");
+        ensure_dir(&frames).unwrap();
+        let (f1, h1) = file(&frames, "f1.png", b"f1");
+        let (f2, h2) = file(&frames, "f2.png", b"f2");
+        let row = |img: &Path, meta: Value| json!({"image": img.display().to_string(), "description": "d", "tags": [], "meta": meta}).to_string();
+        let vision = [row(&a, json!({"sha256": ha})), row(&b, json!({"sha256": hb})),
+                      row(&f1, json!({"sha256": h1, "video": v.display().to_string(), "video_sha256": hv, "t": 0.0})),
+                      row(&f2, json!({"sha256": h2, "video": v.display().to_string(), "video_sha256": hv, "t": 5.0}))];
+        std::fs::write(dir.join("vision.jsonl"), vision.join("\n") + "\n").unwrap();
+        let prompt = |img: &Path| json!({"prompt": "p", "image": img.display().to_string()}).to_string();
+        std::fs::write(dir.join("prompts.jsonl"), [prompt(&a), prompt(&b), prompt(&f2)].join("\n") + "\n").unwrap();
+
+        // an image: its row and prompt leave, its hash is blocked, the source file stays
+        let r = block_kept(&root, "set", 0).unwrap();
+        assert_eq!((r["rows_removed"].as_u64(), r["prompts_removed"].as_u64()), (Some(1), Some(1)));
+        assert!(Blocklist::open(&root).unwrap().contains(&ha));
+        assert!(a.is_file());
+        assert_eq!(kept_rows(&dir).len(), 3);
+        // a frame: the whole video goes, frame copies deleted, both frame and video hashes blocked
+        let r = block_kept(&root, "set", 0).unwrap();
+        assert_eq!((r["sha256"].as_str(), r["rows_removed"].as_u64()), (Some(hb.as_str()), Some(1))); // id 0 is now b.png
+        let r = block_kept(&root, "set", 0).unwrap();
+        assert_eq!((r["sha256"].as_str(), r["rows_removed"].as_u64(), r["prompts_removed"].as_u64()), (Some(hv.as_str()), Some(2), Some(1)));
+        assert!(!f1.exists() && !f2.exists() && v.is_file());
+        let bl = Blocklist::open(&root).unwrap();
+        assert!(bl.contains(&hv) && bl.contains(&h1) && bl.contains(&h2) && bl.contains(&hb));
+        assert!(kept_rows(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("prompts.jsonl")).unwrap().trim(), "");
+        assert!(block_kept(&root, "set", 0).is_err());
+        // listed as owner_blocked: keep blocked or delete only, never retry
+        let d = read_dropped(&dir).unwrap();
+        assert_eq!(d.iter().filter(|r| r.reason == reason::OWNER_BLOCKED).count(), 3);
+        assert_eq!(d.iter().find(|r| r.sha256 == hv).unwrap().source, src.display().to_string());
+        assert!(review(&root, "set", &ha, "retry").is_err());
+        review(&root, "set", &ha, "delete_file").unwrap();
+        assert!(!a.exists() && Blocklist::open(&root).unwrap().contains(&ha));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for f in ["vision.jsonl", "prompts.jsonl"] {
+                assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
         std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -524,6 +524,14 @@ enum Cmd {
         #[arg(long, default_value = "~/Development/Strata-data")]
         data_dir: String,
     },
+    /// block a kept item of a private dataset (stricter only): its rows leave the dataset and its hash is blocked
+    PrivateDataBlock {
+        name: String,
+        /// the kept item's id, as private-data-show lists it
+        id: usize,
+        #[arg(long, default_value = "~/Development/Strata-data")]
+        data_dir: String,
+    },
     /// delete an import's quarantine
     PrivateImportDiscard {
         #[arg(long)]
@@ -2408,6 +2416,12 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             out.event(json!({"event": "info", "info": v}));
             Ok((root, "info".into(), json!({})))
         }
+        Cmd::PrivateDataBlock { name, id, data_dir } => {
+            let root = strata_workshop::private_data::private_root(&home_path(data_dir)?);
+            let v = strata_workshop::private_review::block_kept(&root, name, *id).map_err(|e| format!("{e:#}"))?;
+            out.event(json!({"event": "info", "info": v}));
+            Ok((root, "info".into(), json!({})))
+        }
         Cmd::PrivateData { name, sources, model, data_dir, text_count, per_chunk, chunk_chars, temperature, every_s, max_frames, .. } => {
             use strata_workshop::private_data as pd;
             let name = name.as_ref().ok_or("private-data needs --name (or --from-import <released import>)")?;
@@ -2607,7 +2621,7 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 other => Err(format!("library {other:?}: list, show, init or import")),
             }
         }
-        Cmd::Train { .. } | Cmd::Branch { .. } | Cmd::Heal { .. } | Cmd::MergeBranches { .. } | Cmd::Grow { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateDataList { .. } | Cmd::PrivateDataShow { .. } | Cmd::PrivateDataReview { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
+        Cmd::Train { .. } | Cmd::Branch { .. } | Cmd::Heal { .. } | Cmd::MergeBranches { .. } | Cmd::Grow { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } | Cmd::Abliterate { .. } | Cmd::Upcycle { .. } | Cmd::ExportMoe { .. } | Cmd::ExportMmproj { .. } | Cmd::DrishtiEncode { .. } | Cmd::RenderPages { .. } | Cmd::Prompts { .. } | Cmd::Regress { .. } | Cmd::GradeTrain { .. } | Cmd::PrivateData { .. } | Cmd::PrivateDataList { .. } | Cmd::PrivateDataShow { .. } | Cmd::PrivateDataReview { .. } | Cmd::PrivateDataBlock { .. } | Cmd::PrivateImport { .. } | Cmd::PrivateImportProbe { .. } | Cmd::PrivateImportDiscard { .. } | Cmd::RefusalCheck { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
             Ok((path.clone(), "info".into()))

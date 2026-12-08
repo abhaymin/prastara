@@ -103,6 +103,13 @@ key, never a client profile), `Cache-Control: no-store`, never through the clust
     again" button) reads those files again with every gate on, appends what they give to the dataset, adds a
     "Retry" section to the card and empties the queue.
 
+- **Block this** (`strata_workshop::private_review::block_kept`, `POST /v1/workshop/private-data/{name}/block`
+  `{"id": n}`): the owner's human judgement can make a dataset stricter. Every kept row of that file leaves
+  `vision.jsonl`, its prompts leave `prompts.jsonl`, and its hash goes on the blocklist as `owner_blocked`. For a
+  video frame, the whole video goes: the video's hash and every frame's hash are blocked and the frame copies in
+  `frames/` are deleted. The source file is not touched. It is listed in `dropped.csv` as `owner_blocked`, from then
+  on only kept blocked or deleted, and the card gets a line with the counts.
+
 **A file dropped by the minor-safety rules or the age gate can only be kept blocked or deleted.** It is never sent
 back, no action unblocks a hash or removes a line from `blocklist.sha256`, and no review skips a gate. The
 real-person gate has no override either: such items stay in `vision.jsonl` and out of `prompts.jsonl`.
@@ -112,7 +119,9 @@ am2strata-run workshop private-datasets
 am2strata-run workshop private-data-show my-set
 am2strata-run workshop private-data-keep|private-data-delete|private-data-retry my-set <sha256>
 am2strata-run workshop private-data-reread my-set
+am2strata-run workshop private-data-block my-set <id>
 am2strata-workshop private-data-list | private-data-show <name> | private-data-review <name> <sha256> <keep-blocked|delete-file|retry>
+am2strata-workshop private-data-block <name> <id>
 ```
 
 Server: `GET /v1/workshop/private-data`, `GET /v1/workshop/private-data/{name}?offset=&limit=`,

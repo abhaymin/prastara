@@ -179,6 +179,7 @@ enum Cmd {
     /// | private-datasets | private-data-show <name> (kept items and dropped files, by name and reason only)
     /// | private-data-keep|private-data-delete|private-data-retry <name> <sha256> (the owner's review of a dropped file;
     ///   a minor-safety or age drop can only be kept blocked or deleted) | private-data-reread <name> (read sent-back files again)
+    /// | private-data-block <name> <id> (block a kept item: it leaves the dataset and its hash is blocked; stricter only)
     /// | jobs | job <id> | cancel <id> | files
     /// Any job takes --node <worker>|any to run on another machine of the cluster (--keep-on-node leaves its outputs there)
     Workshop {
@@ -1985,6 +1986,15 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 }
                 let j = send(client.post(format!("{url}/v1/workshop/private-data/{name}/review")).json(&serde_json::json!({"sha256": sha, "action": act})))?;
                 println!("{}: {}", j["action"].as_str().unwrap_or(act), j["file"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            "private-data-block" => {
+                let use_ = "private-data-block <name> <id>";
+                let (name, id) = (first.clone().ok_or(use_)?, second.clone().ok_or(use_)?);
+                let id: u64 = id.parse().map_err(|_| use_)?;
+                let j = send(client.post(format!("{url}/v1/workshop/private-data/{name}/block")).json(&serde_json::json!({"id": id})))?;
+                println!("blocked {} ({} kept row(s), {} prompt(s) removed): {}", j["sha256"].as_str().unwrap_or(""), j["rows_removed"], j["prompts_removed"],
+                         j["file"].as_str().unwrap_or(""));
                 return Ok(());
             }
             "private-data-reread" => {

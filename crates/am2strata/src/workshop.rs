@@ -124,7 +124,7 @@ pub use private_import::{discard_post as private_import_discard_post, in_quarant
                          probe_post as private_import_probe_post};
 // the owner's viewer and review of private datasets (docs/internal/PRIVATE-DATA.md, "Viewer and review")
 mod private_view;
-pub use private_view::{image_get as private_data_image_get, list_get as private_data_list_get, review_post as private_data_review_post,
+pub use private_view::{image_get as private_data_image_get, list_get as private_data_list_get, review_post as private_data_review_post, block_post as private_data_block_post,
                        show_get as private_data_show_get};
 
 const KINDS: [&str; 19] = ["convert", "quantize", "merge", "loop", "upcycle", "export-moe", "abliterate", "train", "strata", "pack", "datagen", "clean", "regress", "grade-train",

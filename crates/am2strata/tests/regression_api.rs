@@ -325,6 +325,8 @@ const ROUTES: &[Row] = &[
         .note("no such private dataset: nothing is read"),
     row("POST", "/v1/workshop/private-data/{name}/review", Owner).at("/v1/workshop/private-data/nope/review")
         .json(r#"{"sha256": "x", "action": "keep_blocked"}"#).ok(400).note("not a SHA-256"),
+    row("POST", "/v1/workshop/private-data/{name}/block", Owner).at("/v1/workshop/private-data/nope/block")
+        .json(r#"{"id": "x"}"#).ok(400).note("not an item id"),
     // ------------------------------------------------------------------------------------------- HTTPS, Computer
     row("GET", "/api/tls", Owner),
     row("POST", "/api/tls", Owner).json(r#"{"action": "nope"}"#).ok(400).note("an unknown action: HTTPS stays as it is"),
