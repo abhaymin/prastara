@@ -5265,9 +5265,12 @@ async function wsPdModels() {
   try { const r = await fetch("api/models", {headers: headers()}); if (r.ok) models = (await r.json()).models || []; } catch (e) { return; }
   const sel = $("ws-p-model"), was = sel.value;
   const ok = models.filter((m) => (m.marks || []).length && !m.remote && !m.mix && m.status !== "remote");
-  sel.innerHTML = `<option value="">Default: the loaded one</option>` + ok.map((m) =>
+  // "the loaded one" only when the loaded model is one the job accepts; else the job would be refused
+  const cur = ok.find((m) => m.current);
+  sel.innerHTML = (cur ? `<option value="">Default: the loaded one (${esc(cur.id)})</option>` : "") + ok.map((m) =>
     `<option value="${esc(m.id)}">${esc(m.id)} · ${m.multimodal ? "reads images" : "text only"} · ${esc(m.marks.join(", "))}</option>`).join("");
   if (ok.some((m) => m.id === was)) sel.value = was;
+  else if (!cur && ok.length) sel.value = (ok.find((m) => m.multimodal) || ok[0]).id;
   $("ws-p-model-hint").textContent = ok.length ? "local models marked private, uncensored or abliterated"
     : "none installed: a run config needs \"private\", \"uncensored\" or \"abliterated\": true";
 }
