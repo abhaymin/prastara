@@ -5265,12 +5265,13 @@ async function wsPdModels() {
   try { const r = await fetch("api/models", {headers: headers()}); if (r.ok) models = (await r.json()).models || []; } catch (e) { return; }
   const sel = $("ws-p-model"), was = sel.value;
   const ok = models.filter((m) => (m.marks || []).length && !m.remote && !m.mix && m.status !== "remote");
-  // "the loaded one" only when the loaded model is one the job accepts; else the job would be refused
-  const cur = ok.find((m) => m.current);
-  sel.innerHTML = (cur ? `<option value="">Default: the loaded one (${esc(cur.id)})</option>` : "") + ok.map((m) =>
-    `<option value="${esc(m.id)}">${esc(m.id)} · ${m.multimodal ? "reads images" : "text only"} · ${esc(m.marks.join(", "))}</option>`).join("");
-  if (ok.some((m) => m.id === was)) sel.value = was;
-  else if (!cur && ok.length) sel.value = (ok.find((m) => m.multimodal) || ok[0]).id;
+  // always a named model: the job uses exactly the one shown, never "whatever is loaded"
+  sel.innerHTML = ok.length ? ok.map((m) =>
+    `<option value="${esc(m.id)}">${esc(m.id)} · ${m.multimodal ? "reads images" : "text only"} · ${esc(m.marks.join(", "))}</option>`).join("")
+    : `<option value="">(no accepted model installed)</option>`;
+  const keep = was || store.get("ws-p-model", "");
+  if (ok.some((m) => m.id === keep)) sel.value = keep;
+  else if (ok.length) sel.value = (ok.find((m) => m.multimodal) || ok[0]).id;
   $("ws-p-model-hint").textContent = ok.length ? "local models marked private, uncensored or abliterated"
     : "none installed: a run config needs \"private\", \"uncensored\" or \"abliterated\": true";
 }
@@ -5377,15 +5378,18 @@ async function wsPdBlock(name, it, b) {
     wsPdList();
   } catch (e) { toast("error", "Not blocked", e.message); b.disabled = false; }
 }
+$("ws-p-model").onchange = () => store.set("ws-p-model", $("ws-p-model").value);
 $("ws-pd-set").onchange = () => { wsPdOffset = 0; wsPdShow(); };
 $("ws-pd-reload").onclick = () => wsPdList();
 $("ws-pd-prev").onclick = () => { wsPdOffset = Math.max(0, wsPdOffset - WS_PD_PAGE); wsPdShow(); };
 $("ws-pd-next").onclick = () => { wsPdOffset += WS_PD_PAGE; wsPdShow(); };
 $("ws-pd-retry").onclick = (e) => {
+  if (!$("ws-p-model").value) { toast("error", "Pick a model", "Choose the model in the Model field first."); return; }
   // never sent to another machine: no "node"
   wsPiStart({kind: "private-data", retry_of: $("ws-pd-set").value, model: $("ws-p-model").value}, e.currentTarget);
 };
 $("ws-private").onclick = (e) => {
+  if (!$("ws-p-model").value) { toast("error", "Pick a model", "Choose the local model that reads your files in the Model field."); return; }
   const n = (id) => { const v = $(id).value.trim(); return v === "" ? "" : Number(v); };
   wsSubmit({kind: "private-data", name: $("ws-p-name").value.trim(), sources: wsLines("ws-p-sources"), model: $("ws-p-model").value.trim(),
     text_count: n("ws-p-count"), every_s: n("ws-p-every"), max_frames: n("ws-p-frames")}, e.currentTarget);
@@ -5465,7 +5469,8 @@ async function wsPiRefresh(jobs) {
   // through the fixed gates and the text check models, into the dataset's drishti.jsonl (resumable; asks nothing twice)
   for (const b of document.querySelectorAll("[data-pi-caption]")) b.onclick = (e) => {
     const model = $("ws-p-model").value.trim();
-    if (!confirm(`Caption the pictures of ${b.dataset.piCaption} for Drishti with ${model || "the loaded model"}?\n\n` +
+    if (!model) { toast("error", "Pick a model", "Choose the model in Private data's Model field first."); return; }
+    if (!confirm(`Caption the pictures of ${b.dataset.piCaption} for Drishti with ${model}?\n\n` +
       "Only a local model marked private, uncensored or abliterated that reads images is used. A caption flagged as involving " +
       "a minor deletes its picture from the dataset and blocks it; other refusals only leave the pair out.")) return;
     wsPiStart({kind: "private-data", from_import: b.dataset.piCaption, model, drishti: true}, e.currentTarget);

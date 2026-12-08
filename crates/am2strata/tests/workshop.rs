@@ -1299,7 +1299,11 @@ fn private_data_jobs_check_their_sources_and_model_and_get_the_server_by_environ
     let (code, e) = s.post("/v1/workshop/jobs", &json!({"kind": "private-data", "name": "set", "sources": [mine], "model": "openai/gpt-5.5"}));
     assert_eq!(code, 400, "{e}");
     assert!(e["error"]["message"].as_str().unwrap().contains("remote model"), "{e}");
-    let (code, e) = s.post("/v1/workshop/jobs", &json!({"kind": "private-data", "name": "set", "sources": [mine], "max_frames": 1000}));
+    // the job names its model: never "whatever is loaded"
+    let (code, e) = s.post("/v1/workshop/jobs", &json!({"kind": "private-data", "name": "set", "sources": [mine]}));
+    assert_eq!(code, 400, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("\"model\""), "{e}");
+    let (code, e) = s.post("/v1/workshop/jobs", &json!({"kind": "private-data", "name": "set", "sources": [mine], "model": "m1", "max_frames": 1000}));
     assert_eq!(code, 400, "{e}");
 
     let (code, j) = s.post("/v1/workshop/jobs", &json!({"kind": "private-data", "name": "set", "sources": [mine], "model": "m1",

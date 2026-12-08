@@ -186,12 +186,7 @@ impl Workshop {
         }
         let mut args = vec!["private-data".to_string(), "--from-import".into(), name.into(), "--drishti".into(),
                             "--data-dir".into(), data_dir.display().to_string()];
-        if let Some(m) = req["model"].as_str().filter(|m| !m.is_empty()) {
-            if m.contains('/') {
-                return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
-            }
-            args.extend(["--model".into(), m.chars().take(200).collect()]);
-        }
+        args.extend(["--model".into(), super::private_model(req)?]);
         if let Some(p) = req["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
             if p.chars().count() > 2_000 {
                 return Err("\"prompt\" is at most 2,000 characters".into());
@@ -406,9 +401,10 @@ mod tests {
         assert_eq!(&args[..4], ["private-data", "--from-import", "pics", "--drishti"]);
         assert!(args.windows(2).any(|a| a[0] == "--model" && a[1] == "mula-abliterated") && args.windows(2).any(|a| a[0] == "--prompt" && a[1] == "What is shown?"));
         assert!(out.ends_with("private/datasets/pics"));
-        for (bad, why) in [(json!({"model": "openai/gpt-5.5"}), "remote"), (json!({"drishti": false}), "drishti"),
-                           (json!({"sources": ["/x"]}), "takes no"), (json!({"from_import": "../up"}), "from_import"),
-                           (json!({"temperature": 9}), "temperature")] {
+        for (bad, why) in [(json!({"model": "openai/gpt-5.5"}), "remote"), (json!({"drishti": true}), "\"model\""),
+                           (json!({"model": "m", "drishti": false}), "drishti"),
+                           (json!({"model": "m", "sources": ["/x"]}), "takes no"), (json!({"model": "m", "from_import": "../up"}), "from_import"),
+                           (json!({"model": "m", "temperature": 9}), "temperature")] {
             let e = w.plan(&req(bad)).unwrap_err();
             assert!(e.contains(why), "{e}");
         }

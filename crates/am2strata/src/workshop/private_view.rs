@@ -243,11 +243,14 @@ mod tests {
     #[test]
     fn a_retry_job_is_planned_for_a_private_dataset_only() {
         let (w, base) = workshop("retry");
-        let (kind, args, out) = w.plan_private(&serde_json::json!({"retry_of": "set"})).unwrap();
+        let (kind, args, out) = w.plan_private(&serde_json::json!({"retry_of": "set", "model": "m1"})).unwrap();
         assert_eq!(kind, "private-data");
         assert!(args.windows(2).any(|a| a[0] == "--retry-of" && a[1] == "set"));
         assert!(out.ends_with("private/set"));
-        assert!(w.plan_private(&serde_json::json!({"retry_of": "nope"})).is_err());
+        assert!(args.windows(2).any(|a| a[0] == "--model" && a[1] == "m1"));
+        // never "whatever is loaded": a retry names its model
+        assert!(w.plan_private(&serde_json::json!({"retry_of": "set"})).unwrap_err().contains("\"model\""));
+        assert!(w.plan_private(&serde_json::json!({"retry_of": "nope", "model": "m1"})).is_err());
         assert!(w.plan_private(&serde_json::json!({"retry_of": "../x"})).is_err());
         assert!(w.plan_private(&serde_json::json!({"retry_of": "set", "model": "openai/gpt-5.5"})).unwrap_err().contains("remote"));
         std::fs::remove_dir_all(&base).ok();

@@ -2741,12 +2741,7 @@ impl Workshop {
                 return Err(format!("{set:?}: no private dataset of this name"));
             }
             let mut args = vec!["private-data".to_string(), "--retry-of".into(), set.into(), "--data-dir".into(), data_dir.display().to_string()];
-            if let Some(m) = req["model"].as_str().filter(|m| !m.is_empty()) {
-                if m.contains('/') {
-                    return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
-                }
-                args.extend(["--model".into(), m.chars().take(200).collect()]);
-            }
+            args.extend(["--model".into(), private_model(req)?]);
             return Ok(("private-data".into(), args, private_root(&data_dir).join(set)));
         }
         let name = req["name"].as_str().filter(|n| !n.is_empty()).ok_or("private-data needs \"name\": the dataset's name")?;
@@ -2778,12 +2773,7 @@ impl Workshop {
         for p in &sources {
             args.extend(["--source".into(), p.display().to_string()]);
         }
-        if let Some(m) = req["model"].as_str().filter(|m| !m.is_empty()) {
-            if m.contains('/') {
-                return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
-            }
-            args.extend(["--model".into(), m.chars().take(200).collect()]);
-        }
+        args.extend(["--model".into(), private_model(req)?]);
         for (k, flag, lo, hi, int) in [("text_count", "--text-count", 0.0, 100_000.0, true), ("per_chunk", "--per-chunk", 1.0, 20.0, true),
                                        ("chunk_chars", "--chunk-chars", 500.0, 20_000.0, true), ("temperature", "--temperature", 0.0, 2.0, false),
                                        ("every_s", "--every-s", 0.1, 3600.0, false), ("max_frames", "--max-frames", 1.0, 64.0, true)] {
@@ -2896,4 +2886,14 @@ mod tests {
         assert_eq!(safe_name("..."), None);
         assert_eq!(safe_name(""), None);
     }
+}
+
+/// A private-data job's model: always named by the owner (never "whatever is loaded"), and local.
+pub(crate) fn private_model(req: &Value) -> Result<String, String> {
+    let m = req["model"].as_str().map(str::trim).filter(|m| !m.is_empty())
+        .ok_or("private-data needs \"model\": pick the local model (marked private, uncensored or abliterated) that reads your files")?;
+    if m.contains('/') {
+        return Err(format!("{m:?}: refused, a <provider>/<model> name is a remote model; private data never leaves this machine"));
+    }
+    Ok(m.chars().take(200).collect())
 }

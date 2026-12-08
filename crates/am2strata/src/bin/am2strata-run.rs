@@ -178,7 +178,7 @@ enum Cmd {
     ///   [--dedupe near|exact|off] [--lang-match] [--exclude held-out.jsonl] [--cap-per-language N] (a dataset cleaned, with its card)
     /// | private-datasets | private-data-show <name> (kept items and dropped files, by name and reason only)
     /// | private-data-keep|private-data-delete|private-data-retry <name> <sha256> (the owner's review of a dropped file;
-    ///   a minor-safety or age drop can only be kept blocked or deleted) | private-data-reread <name> (read sent-back files again)
+    ///   a minor-safety or age drop can only be kept blocked or deleted) | private-data-reread <name> --writer <model> (read sent-back files again)
     /// | private-data-block <name> <id> (block a kept item: it leaves the dataset and its hash is blocked; stricter only)
     /// | jobs | job <id> | cancel <id> | files
     /// Any job takes --node <worker>|any to run on another machine of the cluster (--keep-on-node leaves its outputs there)
@@ -1864,7 +1864,7 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             }
             "private-data" => {
                 // a private dataset from the owner's own folders (each with its SOURCE.toml), by a local private model
-                const USE: &str = "private-data <folder> [--source more] --name <name> [--writer <local-model>] [--count N] | \
+                const USE: &str = "private-data <folder> [--source more] --name <name> --writer <local-model> [--count N] | \
                                    private-data --from-import <released-import> --writer <local-model> --drishti [--drishti-prompt \"...\"]";
                 if let Some(set) = &dg.from_import {
                     // pictures without captions: a released import captioned for Drishti, every caption checked again
@@ -1998,8 +1998,9 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 return Ok(());
             }
             "private-data-reread" => {
-                let name = first.clone().ok_or("private-data-reread <name>")?;
-                serde_json::json!({"kind": "private-data", "retry_of": name})
+                let name = first.clone().ok_or("private-data-reread <name> --writer <local-model>")?;
+                let model = dg.writer.clone().ok_or("private-data-reread <name> --writer <local-model>: name the model that reads the files")?;
+                serde_json::json!({"kind": "private-data", "retry_of": name, "model": model})
             }
             "private-import-discard" => {
                 let id = first.clone().ok_or("private-import-discard <import-id>")?;

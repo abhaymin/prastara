@@ -118,7 +118,7 @@ real-person gate has no override either: such items stay in `vision.jsonl` and o
 am2strata-run workshop private-datasets
 am2strata-run workshop private-data-show my-set
 am2strata-run workshop private-data-keep|private-data-delete|private-data-retry my-set <sha256>
-am2strata-run workshop private-data-reread my-set
+am2strata-run workshop private-data-reread my-set --writer <local-model>
 am2strata-run workshop private-data-block my-set <id>
 am2strata-workshop private-data-list | private-data-show <name> | private-data-review <name> <sha256> <keep-blocked|delete-file|retry>
 am2strata-workshop private-data-block <name> <id>
@@ -304,7 +304,7 @@ A set that is only pictures gives no pairs at import. Caption it afterwards for 
    # optional: --drishti-prompt "What is shown?" (the pairs' user turn; default "Describe this image.")
    ```
    or in the UI: Workshop › Private data › Import a dataset › Released › **Caption for Drishti** beside the import (the model in
-   the Model field above, else the loaded one). On its own:
+   the model named in the Model field above; a job always names its model, never "whatever is loaded"). On its own:
    `am2strata-workshop private-data --from-import my-pics --drishti --writer <model> [--prompt "..." | --prompt-toml file]`
    (`--prompt-toml` reads a `[drishti] prompt = "..."` table). Server job:
    `{"kind": "private-data", "from_import": "my-pics", "model"?, "prompt"?, "temperature"?, "drishti"?: true}`.
