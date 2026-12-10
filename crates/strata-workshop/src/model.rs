@@ -2010,6 +2010,9 @@ pub struct LlamaModel {
     dev: Device,
     /// the loop's gates, one `[hidden]` vector per pass after the first (empty without a loop)
     loop_gates: Vec<Var>,
+    /// the loop's gates held as they are (a branch of a Mula MoE: every expert trains against the healed root's
+    /// shared loop, the one merge-branches ships), [`LlamaModel::freeze_loop_gates`]
+    loop_frozen: bool,
     /// every device the model is spread over (one, unless loaded with [`LlamaModel::load_on`]); `dev` is the first
     devs: Vec<Device>,
     /// the index into `devs` of each block's device; the embeddings sit on the first, the final norm and head on the last
@@ -2376,7 +2379,7 @@ impl LlamaModel {
             }
         }
         let stream = builder.map(|b| b.build()).transpose()?.map(std::sync::Arc::new);
-        Ok(Self { cfg, base_dtype, embed, blocks, norm, lm_head, first_trained: 0, spec: None, dev: dev.clone(), loop_gates,
+        Ok(Self { cfg, base_dtype, embed, blocks, norm, lm_head, first_trained: 0, spec: None, dev: dev.clone(), loop_gates, loop_frozen: false,
                   devs: devs.to_vec(), block_dev, checkpoint: false, ckpt_grads: Default::default(), passes_cap: None, stream, active: None, native: None })
     }
 
@@ -2513,6 +2516,11 @@ impl LlamaModel {
     /// `W + s · B A` in every forward pass; one without is rounded once here (a streamed block's as it arrives).
     /// Attention, norms, embeddings and the head stay as they are. Not for an upcycled model or an f16 base (MXFP4's
     /// smallest steps are below f16's range; bf16 and f32 hold its values exactly).
+    /// Hold the loop's gates as loaded: they still run, but neither train nor go into the adapter.
+    pub fn freeze_loop_gates(&mut self) {
+        self.loop_frozen = true;
+    }
+
     pub fn set_native(&mut self, format: NativeFormat) -> Result<()> {
         if self.cfg.moe.is_some() {
             bail!("--native {}: an upcycled model is not trained natively; grow a mixture with branch and merge-branches instead", format.as_str());
@@ -2602,7 +2610,7 @@ impl LlamaModel {
     /// attached and the loop lies in its trained blocks: they train with it.
     pub fn trained_loop_gates(&self) -> Vec<(String, Var)> {
         match (self.cfg.loop_, &self.spec) {
-            (Some(l), Some(_)) if l.start >= self.first_trained => self.loop_gates.iter().enumerate()
+            (Some(l), Some(_)) if !self.loop_frozen && l.start >= self.first_trained => self.loop_gates.iter().enumerate()
                 .map(|(p, g)| (format!("base_model.model.model.loop.gate.{}", p + 1), g.clone())).collect(),
             _ => Vec::new(),
         }

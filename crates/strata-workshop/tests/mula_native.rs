@@ -171,3 +171,31 @@ fn the_gate_passes_a_branch_that_learns_and_fails_one_that_forgets() {
     assert!(e.starts_with("gate failed at step"), "{e}");
     assert!(!bad.join("out").join(finetune::ADAPTER_FILE).exists(), "a failed branch is not left where merge-branches takes adapters");
 }
+
+/// A looped root (Avarta): a branch leaves the loop's gates as the root's, the shared loop merge-branches ships;
+/// the same run without a branch name (heal, train) trains them.
+#[test]
+fn a_branch_keeps_the_roots_loop_gates_and_heal_trains_them() {
+    let (root, model, data) = common::model_and_data("native-loop");
+    let cfg_path = model.join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["prastara_loop"] = serde_json::json!({"start": 0, "end": 1, "passes": 2});
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let gate_names = |out: &std::path::Path| -> Vec<String> {
+        candle_core::safetensors::load(out.join("adapter_model.safetensors"), &candle_core::Device::Cpu).unwrap()
+            .into_keys().filter(|k| k.contains(".loop.gate.")).collect()
+    };
+    let out = root.join("branch");
+    let mut s = branch_settings(&model, &data, &out);
+    s.epochs = 1.0;
+    let mut logs = Vec::new();
+    finetune::train(&s, &mut |e| if let finetune::Event::Log(l) = e { logs.push(l) }, &|| false).unwrap();
+    assert!(logs.iter().any(|l| l.contains("the loop's gates stay the root's")), "{logs:#?}");
+    assert!(gate_names(&out).is_empty(), "a branch writes no loop gates");
+    let out = root.join("heal");
+    let mut s = branch_settings(&model, &data, &out);
+    s.epochs = 1.0;
+    s.branch = None;
+    finetune::train(&s, &mut quiet, &|| false).unwrap();
+    assert_eq!(gate_names(&out), vec!["base_model.model.model.loop.gate.1".to_string()], "heal trains the gate");
+}

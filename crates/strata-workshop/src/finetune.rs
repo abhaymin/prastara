@@ -846,6 +846,10 @@ impl Runner {
                 model.set_first_trained(0);
             }
         }
+        if s.branch.is_some() && model.cfg.loop_.is_some() {
+            model.freeze_loop_gates();
+            on_event(Event::Log("branch: the loop's gates stay the root's (every expert shares the loop merge-branches ships)".into()));
+        }
         if let Some(f) = s.native {
             model.set_native(f)?;
             on_event(Event::Log(format!("native {}: the feed-forward of every block runs rounded (W + s·BA, then {}), the gradient passes straight through; attention, norms and embeddings stay {}",
