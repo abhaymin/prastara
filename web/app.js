@@ -2049,6 +2049,142 @@ const running = new Map();
 let busy = null;                      // the current chat's entry of `running`, or null
 const isStreaming = (m) => [...running.values()].some((b) => b.msg === m);
 function syncBusy() { busy = running.get(current) || null; setBusy(!!busy); }
+
+// ------------------------------------------------------------------ "/" skills
+// Typing "/" at the start of a message lists the server's skills (the Skills tab's list); "/name" before the text
+// attaches that skill and is taken off the text when it is sent. A skill attached once stays for the rest of the chat:
+// each request carries every skill its user messages named (strata_skills). "/name" with nothing else loads it for
+// the next message.
+let skillCatalog = null;              // the server's skills, fetched on the first "/"
+let pendingSkills = [];               // loaded by a "/name" alone, for the next message
+const slashMenu = {open: false, items: [], sel: 0, start: 0};
+async function skillList() {
+  if (skillCatalog) return skillCatalog;
+  try {
+    const r = await fetch("api/skills", {headers: headers()});
+    if (!r.ok) return [];             // not kept: the next "/" asks again (a key added meanwhile)
+    skillCatalog = ((await r.json()).skills || []).map((s) => ({name: s.name, title: s.title || s.name, summary: s.summary || ""}));
+  } catch (e) { return []; }
+  return skillCatalog;
+}
+// the leading "/name" tokens of a message, as known skills, and the text after them; an unknown "/word" ends them
+function takeSkills(text) {
+  const names = [];
+  let rest = text;
+  for (;;) {
+    const m = /^\/([\w-]+)(?:\s+|$)/.exec(rest);
+    const s = m && (skillCatalog || []).find((x) => x.name === m[1].toLowerCase());
+    if (!s) break;
+    if (!names.includes(s.name)) names.push(s.name);
+    rest = rest.slice(m[0].length);
+  }
+  return {names, rest: rest.trim()};
+}
+// every skill this chat's user messages attached, up to the answer asked for now (as apiMessages)
+function chatSkills() {
+  const end = busy && busy.cutoff != null ? busy.cutoff + 1 : messages.length;
+  const out = [];
+  for (let k = 0; k < end; k++) for (const s of messages[k].skills || []) if (!out.includes(s)) out.push(s);
+  return out;
+}
+function renderSkillChips() {
+  const box = $("skill-chips");
+  if (!box) return;
+  const inChat = chatSkills().filter((s) => !pendingSkills.includes(s));
+  box.innerHTML = "";
+  box.hidden = !inChat.length && !pendingSkills.length;
+  for (const s of inChat) {
+    const c = document.createElement("span");
+    c.className = "chip chip--skill";
+    c.title = "Attached earlier in this chat: every answer here follows it";
+    c.textContent = `/${s}`;
+    box.appendChild(c);
+  }
+  for (const s of pendingSkills) {
+    const c = document.createElement("span");
+    c.className = "chip chip--skill chip--pending";
+    c.title = "Loaded for your next message";
+    c.append(`/${s}`);
+    const x = document.createElement("button");
+    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", `Remove the ${s} skill`);
+    x.innerHTML = icon("close", "st-icon st-icon--sm");
+    x.onclick = () => { pendingSkills = pendingSkills.filter((n) => n !== s); renderSkillChips(); $("input").focus(); };
+    c.appendChild(x);
+    box.appendChild(c);
+  }
+}
+// the "/word" being typed: only "/name " tokens may come before it, and the caret is at its end
+function slashToken() {
+  const t = $("input");
+  if (t.selectionStart !== t.selectionEnd) return null;
+  const m = /^(\s*(?:\/[\w-]+\s+)*)\/([\w-]*)$/.exec(t.value.slice(0, t.selectionStart));
+  return m ? {start: m[1].length, query: m[2].toLowerCase()} : null;
+}
+function closeSlash() {
+  slashMenu.open = false;
+  $("slash-menu").hidden = true;
+  $("input").removeAttribute("aria-activedescendant");
+  $("input").setAttribute("aria-expanded", "false");
+}
+function drawSlashMenu() {
+  const box = $("slash-menu");
+  if (!slashMenu.items.length) {
+    box.innerHTML = `<div class="slash-empty">No skill matches. The Skills tab lists them all.</div>`;
+    $("input").removeAttribute("aria-activedescendant");
+  } else {
+    box.innerHTML = slashMenu.items.map((s, k) => `<div class="slash-item" role="option" id="slash-${k}" data-k="${k}" aria-selected="${k === slashMenu.sel}">` +
+      `<b>/${esc(s.name)}</b><small>${esc(s.summary)}</small></div>`).join("");
+    for (const d of box.querySelectorAll(".slash-item")) {
+      d.onmousedown = (e) => { e.preventDefault(); pickSlash(+d.dataset.k); };   // keeps the textarea's focus
+    }
+    $("input").setAttribute("aria-activedescendant", `slash-${slashMenu.sel}`);
+    const on = box.querySelector('[aria-selected="true"]');
+    if (on) on.scrollIntoView({block: "nearest"});
+  }
+  box.hidden = false;
+  slashMenu.open = true;
+  $("input").setAttribute("aria-expanded", "true");
+}
+async function updateSlash() {
+  const tok = slashToken();
+  if (!tok) { closeSlash(); return; }
+  const list = await skillList();
+  const now = slashToken();
+  if (!now || now.query !== tok.query) return;           // typed on while the list was fetched
+  if (!list.length) { closeSlash(); return; }
+  const q = tok.query;
+  const hit = (s) => !q || s.name.includes(q) || s.title.toLowerCase().includes(q);
+  slashMenu.items = list.filter(hit).sort((a, b) => Number(b.name.startsWith(q)) - Number(a.name.startsWith(q)));
+  slashMenu.sel = 0;
+  slashMenu.start = tok.start;
+  drawSlashMenu();
+}
+function pickSlash(k) {
+  const s = slashMenu.items[k];
+  if (!s) return;
+  const t = $("input"), c = t.selectionStart;
+  const after = t.value.slice(c).replace(/^[\w-]*\s*/, "");   // the rest of a word the caret was inside
+  const head = t.value.slice(0, slashMenu.start) + `/${s.name} `;
+  t.value = head + after;
+  t.selectionStart = t.selectionEnd = head.length;
+  closeSlash();
+  autosize();
+  t.focus();
+}
+// the menu's keys; true when the key was the menu's
+function slashKey(e) {
+  if (!slashMenu.open) return false;
+  const n = slashMenu.items.length;
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+    e.preventDefault();
+    slashMenu.sel = (slashMenu.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+    drawSlashMenu();
+    return true;
+  }
+  if (((e.key === "Enter" && !e.shiftKey && !e.isComposing) || e.key === "Tab") && n) { e.preventDefault(); pickSlash(slashMenu.sel); return true; }
+  if (e.key === "Escape") { e.preventDefault(); closeSlash(); return true; }
+  return false;
+}
 // a chat is actively driving the computer or browser; the floating pill offers to stop it (reuses busy's controller)
 let usingComputer = false, usingBrowser = false;
 function updateUsePill() {
@@ -2102,7 +2238,7 @@ window.chatBridge = {
   },
 };
 function newChat() {
-  messages = []; current = null; attachments = []; renderAttachments();
+  messages = []; current = null; attachments = []; pendingSkills = []; renderAttachments();
   store.set("current-chat", null);
   syncBusy(); clearUsing();
   renderChat(); renderChatList(); openChats(false);
@@ -2111,7 +2247,7 @@ function newChat() {
 function openChat(id) {
   const c = chats.find((x) => x.id === id);
   if (!c) return;
-  current = id; messages = c.messages; store.set("current-chat", id);
+  current = id; messages = c.messages; pendingSkills = []; store.set("current-chat", id);
   syncBusy();
   renderChat(); renderChatList(); openChats(false);
 }
@@ -2175,6 +2311,18 @@ function msgEl(m, i) {
   el.className = `st-msg st-msg--${m.role}`;
   el.dataset.i = i;
   if (m.role === "user") {
+    if (m.skills && m.skills.length) {          // the "/name" skills this message attached
+      const wrap = document.createElement("div");
+      wrap.className = "msg-skills";
+      for (const s of m.skills) {
+        const c = document.createElement("span");
+        c.className = "chip chip--skill";
+        c.title = "A skill this message attached; it stays for the rest of the chat";
+        c.textContent = `/${s}`;
+        wrap.appendChild(c);
+      }
+      el.appendChild(wrap);
+    }
     if (m.files && m.files.length) {
       const wrap = document.createElement("div");
       wrap.className = "msg-images";
@@ -2431,6 +2579,7 @@ function updateAssistant(el, m, streaming) {
   if (cnt) cnt.textContent = n > 1 ? `${idx + 1}/${n}` : "";
 }
 function renderChat() {
+  renderSkillChips();
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
@@ -2551,11 +2700,30 @@ function setBusy(on) {
 }
 
 async function send() {
-  const text = $("input").value.trim();
+  closeSlash();
+  let text = $("input").value.trim();
   if ((!text && !attachments.length) || running.has(current)) return;
+  // leading "/name" skills: taken off the text and attached to this message (and so to the rest of the chat)
+  if (text.startsWith("/")) await skillList();
+  const took = takeSkills(text);
+  text = took.rest;
+  if (!text && !attachments.length) {            // "/name" alone: loaded for the next message
+    if (took.names.length) {
+      for (const n of took.names) if (!pendingSkills.includes(n)) pendingSkills.push(n);
+      $("input").value = "";
+      autosize();
+      renderSkillChips();
+      toast("info", took.names.length > 1 ? "Skills loaded" : "Skill loaded", `${took.names.join(", ")}: from your next message on, for the rest of this chat.`);
+    }
+    return;
+  }
+  const skills = [...pendingSkills];
+  for (const n of took.names) if (!skills.includes(n)) skills.push(n);
   messages.push({role: "user", text, images: attachments.filter((a) => a.kind === "image"),
                  files: attachments.filter((a) => a.kind === "file"),
-                 media: attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now()});
+                 media: attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now(),
+                 ...(skills.length ? {skills} : {})});
+  pendingSkills = [];
   attachments = [];
   renderAttachments();
   $("input").value = "";
@@ -2774,6 +2942,8 @@ async function streamInto(m, el, signal) {
   if (settings.rounds) body.strata_max_rounds = Math.min(500, Math.max(1, +settings.rounds));
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
+  const skills = chatSkills();
+  if (skills.length) body.strata_skills = skills;                            // "/name" skills attached in this chat
   if (settings.web === true) body.strata_web = true;                         // web_search / fetch_url, run by this server
   if (settings.browser === true) {
     let t = ""; try { t = localStorage.getItem("am2-browser-chat-target") || ""; } catch (e) { /* storage off */ }
@@ -2824,10 +2994,13 @@ function stopChat() { const b = running.get(current); if (b) b.controller.abort(
 $("stop-btn").onclick = stopChat;
 $("use-pill-stop").onclick = stopChat;
 $("input").addEventListener("keydown", (e) => {
+  if (slashKey(e)) return;
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.4)}px`; }
-$("input").addEventListener("input", autosize);
+$("input").addEventListener("input", () => { autosize(); updateSlash(); });
+$("input").addEventListener("click", () => { if (slashMenu.open || $("input").value.startsWith("/")) updateSlash(); });
+$("input").addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== $("input")) closeSlash(); }, 120));
 
 $("new-btn").onclick = () => { if (newChat()) $("input").focus(); };
 $("export-btn").onclick = () => {

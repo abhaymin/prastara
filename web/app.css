@@ -134,6 +134,22 @@ h2 { margin: 0; font-size: 20px; font-weight: var(--st-fw-black); letter-spacing
 .st-btn--send { padding: 0 18px; }
 .composer-hint { font-size: var(--st-fs-xs); color: var(--st-ink-muted); margin-right: var(--st-s-2); font-variant-numeric: tabular-nums; }
 .attachments { display: flex; flex-wrap: wrap; gap: var(--st-s-2); padding: 2px 4px 0; }
+/* "/" skills: the menu above the message box, the loaded skills as chips */
+.st-composer { position: relative; }
+.skill-chips, .msg-skills { display: flex; flex-wrap: wrap; gap: var(--st-s-2); padding: 2px 4px 0; }
+.msg-skills { justify-content: flex-end; padding: 0 0 4px; }
+.chip--skill { font-family: var(--st-font-mono); color: var(--st-accent-text); background: var(--st-accent-tint); border-color: transparent; }
+.chip--skill:not(.chip--pending) { padding-right: 10px; }
+.chip--pending { border: 1px dashed var(--st-accent); }
+.slash-menu { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); max-height: min(360px, 50vh); overflow-y: auto;
+              background: var(--st-surface); border: 1px solid var(--st-line-strong); border-radius: var(--st-r-lg);
+              box-shadow: var(--st-sh-pop); padding: 4px; z-index: 30; }
+.slash-item { display: flex; gap: var(--st-s-3, 12px); align-items: baseline; padding: 8px 10px; border-radius: var(--st-r-md); cursor: pointer; min-height: 32px; }
+.slash-item b { font-family: var(--st-font-mono); font-weight: var(--st-fw-medium); font-size: var(--st-fs-sm); color: var(--st-ink); white-space: nowrap; }
+.slash-item small { font-size: var(--st-fs-xs); color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.slash-item[aria-selected="true"], .slash-item:hover { background: var(--st-accent-tint); }
+.slash-item[aria-selected="true"] b { color: var(--st-accent-text); }
+.slash-empty { padding: 10px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .st-composer.dragging, .chat-main.dragging .st-composer { outline: 2px dashed var(--st-accent); outline-offset: 3px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 6px 0 10px; border-radius: 8px;
         background: var(--st-surface-2); border: 1px solid var(--st-line); font-size: var(--st-fs-xs); color: var(--st-ink-soft); }

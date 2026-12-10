@@ -98,7 +98,10 @@
         <p class="slow-note" id="slow-note" role="note" hidden></p>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
-          <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message"></textarea>
+          <div class="skill-chips" id="skill-chips" hidden></div>
+          <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Skills" hidden></div>
+          <textarea id="input" rows="2" placeholder="Ask anything&hellip; (/ for skills)" aria-label="Message"
+                    role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
           <div class="st-composer__bar">
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a file (or drop it here)" aria-label="Attach files">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
