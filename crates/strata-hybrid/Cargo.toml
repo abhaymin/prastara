@@ -1,6 +1,6 @@
 [package]
 name = "strata-hybrid"
-description = "Prastara's Rust engine for Nemotron-H, Mistral / Mixtral and GLM-4.7-Flash / DeepSeek (MLA) models: strata engine protocol"
+description = "Prastāra's Rust engine for Nemotron-H, Mistral / Mixtral and GLM-4.7-Flash / DeepSeek (MLA) models: strata engine protocol"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
@@ -37,7 +37,7 @@ libm = "0.2"
 name = "am2strata-hybrid"
 path = "src/main.rs"
 
-# Inkling 2's image encoder (vision.rs), the ENC protocol of Prastara's image encoder
+# Inkling 2's image encoder (vision.rs), the ENC protocol of Prastāra's image encoder
 [[bin]]
 name = "am2strata-vision"
 path = "src/vision_main.rs"

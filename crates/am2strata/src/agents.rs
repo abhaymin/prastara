@@ -1,9 +1,9 @@
-//! Coding agents on Prastara, on this PC or another one (`am2strata agent ...`, GET /api/agents): what
+//! Coding agents on Prastāra, on this PC or another one (`am2strata agent ...`, GET /api/agents): what
 //! `unsloth start` and OmniRoute's `run` / `setup-<tool>` do, for this server.
 //!
-//! - **start**: the agent runs once against Prastara, set up for that run only (environment variables, flags, or a
+//! - **start**: the agent runs once against Prastāra, set up for that run only (environment variables, flags, or a
 //!   config in a temporary folder); nothing of the user's changes.
-//! - **setup**: the agent's own config file gets an Prastara provider and its default model (the model override).
+//! - **setup**: the agent's own config file gets an Prastāra provider and its default model (the model override).
 //!   The file is backed up first (<file>.am2strata-backup) and `reset` puts it back. The API key stays out of the
 //!   file: the config names the variable AM2STRATA_API_KEY, which the user's shell sets.
 //! - **guide**: what to enter, for agents whose config is a settings page or a format not written here.
@@ -249,7 +249,7 @@ fn codex_provider_toml(t: &Target) -> String {
     s
 }
 
-/// Codex's -c overrides: an Prastara provider for this run, and the model.
+/// Codex's -c overrides: an Prastāra provider for this run, and the model.
 fn codex_overrides(t: &Target) -> Vec<String> {
     vec!["-c".into(), format!("model_providers.{PROVIDER}={{ {} }}", codex_provider_toml(t)),
          "-c".into(), format!("model_provider=\"{PROVIDER}\""),
@@ -388,7 +388,7 @@ pub fn setup(name: &str, t: &Target, home: &Path) -> Result<Vec<Change>, String>
 const BEGIN: &str = "# >>> am2strata (am2strata agent setup codex; agent reset codex removes it)";
 const END: &str = "# <<< am2strata";
 
-/// Codex's config.toml with Prastara as the default provider. Top-level keys must come before the first table, so
+/// Codex's config.toml with Prastāra as the default provider. Top-level keys must come before the first table, so
 /// the block goes first; a `model` or `model_provider` the user had is commented out (reset brings it back).
 fn codex_toml(old: &str, t: &Target) -> String {
     let mut rest = String::new();

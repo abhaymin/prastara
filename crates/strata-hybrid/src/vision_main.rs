@@ -1,4 +1,4 @@
-//! am2strata-vision: Inkling 2's image encoder in Rust (vision.rs), with the protocol of Prastara's image encoder
+//! am2strata-vision: Inkling 2's image encoder in Rust (vision.rs), with the protocol of Prastāra's image encoder
 //! (crates/strata-engine/src/vision.rs): one `READY` line, then for each `ENC <image> <out>` line it writes the
 //! picture's rows to <out> (raw little-endian f32, n_tokens x the text model's width) and answers `OK <tokens>`, or
 //! `ERR <why>`. Paths are relative to the working directory the server gives it.

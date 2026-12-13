@@ -65,7 +65,7 @@ pub async fn load(State(s): State<AppState>, headers: HeaderMap, Json(req): Json
     let knobs = unknown_settings(&req);
     if !knobs.is_empty() {
         return error(StatusCode::BAD_REQUEST, "invalid_request_error",
-                     format!("Prastara takes these from the model's run config, so leave them out or change them in Settings: {}", knobs.join(", ")));
+                     format!("Prastāra takes these from the model's run config, so leave them out or change them in Settings: {}", knobs.join(", ")));
     }
     let before = s.mgr.current().await.map(|l| l.entry.id.clone());
     match s.mgr.load(name).await {

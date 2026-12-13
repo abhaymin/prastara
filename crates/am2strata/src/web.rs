@@ -1,4 +1,4 @@
-//! The web app (Prastara's web/, derived from PolyStrata's serve/web) and the endpoints it reads: health, the installed
+//! The web app (Prastāra's web/, derived from PolyStrata's serve/web) and the endpoints it reads: health, the installed
 //! models and switching between them, shared settings, the run-config view, MCP and metrics.
 
 use crate::{authorized, error, AppState};

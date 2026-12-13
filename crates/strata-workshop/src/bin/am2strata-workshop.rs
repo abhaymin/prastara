@@ -32,7 +32,7 @@ use strata_workshop::profile::{self, AutopilotInput, Machine, ProfileInput};
 use strata_workshop::{convert, datagen, merge, quantize_gguf, soup};
 
 #[derive(Parser)]
-#[command(name = "am2strata-workshop", about = "Convert, quantize and merge models in Rust (Prastara's Workshop)")]
+#[command(name = "am2strata-workshop", about = "Convert, quantize and merge models in Rust (Prastāra's Workshop)")]
 struct Cli {
     /// one JSON event per line on stdout (for the server and scripts)
     #[arg(long, global = true)]
@@ -146,7 +146,7 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// the model library: ready-made recipes (Soup's catalogue, ported, and Prastara's own) for text, code, tools,
+    /// the model library: ready-made recipes (Soup's catalogue, ported, and Prastāra's own) for text, code, tools,
     /// vision, OCR, image, speech, music and video models:
     /// list [--ability A] [--task T] [--origin soup|prastara] [--query Q] [--trains] | show <name> |
     /// init <name> --out <folder> (soup.yaml and DATA.md) | import --catalog catalog.py [--archs archs.json] --commit SHA --out soup-recipes.json
