@@ -2,7 +2,7 @@
  "source": {
   "name": "Prastara",
   "licence": "AGPL-3.0-only",
-  "note": "Prastara's own recipes: the Mula series and the media models Prastara runs"
+  "note": "Prastāra's own recipes: the Mula series and the media models Prastāra runs"
  },
  "recipes": [
   {
@@ -21,7 +21,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-setu.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-setu-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "tools"
@@ -38,11 +38,11 @@
     "looped",
     "code"
    ],
-   "description": "Mula Code: Rust first (Prastara's own code), then Python, TypeScript and C++. Base: Qwen3-8B looped with Avarta (am2strata-workshop loop), Orca teaching; set --model to the looped folder.",
+   "description": "Mula Code: Rust first (Prastāra's own code), then Python, TypeScript and C++. Base: Qwen3-8B looped with Avarta (am2strata-workshop loop), Orca teaching; set --model to the looped folder.",
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-code.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-code-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "code"
@@ -63,7 +63,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-agent.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-agent-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "code",
@@ -88,7 +88,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-gita.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-gita-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "translation"
@@ -110,7 +110,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-katha.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-katha-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text"
    ]
@@ -131,7 +131,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-karma.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-karma-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "tools"
@@ -153,7 +153,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\n\ndata:\n  train: ./data/mula-bhasha-data.jsonl\n  format: auto\n  max_length: 4096\n  train_on_responses_only: true\n\ntraining:\n  epochs: 2\n  lr: 1e-4\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-bhasha-data-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat, agent and API (as GGUF or Kosha)",
+   "serves": "Prastāra's chat, agent and API (as GGUF or Kosha)",
    "abilities": [
     "text",
     "translation"
@@ -174,7 +174,7 @@
    "yaml": "base: Qwen/Qwen3-8B\ntask: sft\nmodality: vision\n\ndata:\n  train: ./data/train.jsonl\n  format: llava\n  image_dir: ./data/image\n\ntraining:\n  epochs: 3\n  lr: 5e-5\n  lora:\n    r: 16\n    alpha: 32\n    target_modules: auto\n  quantization: none\n\noutput: ./output/mula-drishti-v0.1\n",
    "origin": "prastara",
    "model_type": "qwen3",
-   "serves": "Prastara's chat with images, OCR and the Computer tab",
+   "serves": "Prastāra's chat with images, OCR and the Computer tab",
    "abilities": [
     "image-understanding",
     "ocr",

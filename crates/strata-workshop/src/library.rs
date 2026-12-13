@@ -6,7 +6,7 @@
 //!   recipes for popular models. [`import_catalog`] reads its `recipes/catalog.py` (as text: nothing of Soup runs)
 //!   and its table of each base model's architecture, and writes `data/soup-recipes.json`; `am2strata-workshop library
 //!   import` does it again when Soup changes. The attribution is in `data/NOTICE-soup.md`.
-//! - **Prastara's own recipes** (`data/prastara-recipes.json`): the Mula series and the media models Prastara runs
+//! - **Prastāra's own recipes** (`data/prastara-recipes.json`): the Mula series and the media models Prastāra runs
 //!   (speech, music, image and video generation; speech and image understanding).
 //!
 //! Each recipe says what it can do ([`Ability`]) and whether this Workshop trains it now ([`Entry::status`]):
@@ -43,10 +43,10 @@ pub struct Entry {
     pub model_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<u64>,
-    /// Prastara: where the model runs in Prastara (a tab, an engine)
+    /// Prastāra: where the model runs in Prastāra (a tab, an engine)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serves: Option<String>,
-    /// Prastara: abilities stated outright (otherwise they follow from the task, modality and tags)
+    /// Prastāra: abilities stated outright (otherwise they follow from the task, modality and tags)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abilities: Vec<Ability>,
 }
@@ -208,7 +208,7 @@ impl Entry {
                  made with `am2strata-workshop datagen` (qa, chat, instruct, code, indic, translate).\n\n## Training\n\n{status}\n",
                 name = self.name, desc = self.description, model = self.model, task = self.task, modality = self.modality(),
                 ab = self.abilities().iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", "),
-                serves = self.serves.as_ref().map(|s| format!("- Runs in Prastara: {s}\n")).unwrap_or_default())
+                serves = self.serves.as_ref().map(|s| format!("- Runs in Prastāra: {s}\n")).unwrap_or_default())
     }
 }
 
@@ -236,7 +236,7 @@ pub struct Catalogue {
 const SOUP: &str = include_str!("../data/soup-recipes.json");
 const PRASTARA: &str = include_str!("../data/prastara-recipes.json");
 
-/// Every recipe: Prastara's first, then Soup's.
+/// Every recipe: Prastāra's first, then Soup's.
 pub fn all() -> Vec<Entry> {
     let mut out = vec![];
     for text in [PRASTARA, SOUP] {
@@ -246,7 +246,7 @@ pub fn all() -> Vec<Entry> {
     out
 }
 
-/// The built-in catalogues' sources (Soup's repository and commit; Prastara's).
+/// The built-in catalogues' sources (Soup's repository and commit; Prastāra's).
 pub fn sources() -> Vec<Value> {
     [PRASTARA, SOUP].iter().map(|t| serde_json::from_str::<Catalogue>(t).expect("valid").source).collect()
 }

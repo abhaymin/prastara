@@ -1,11 +1,11 @@
-# Prastara quick start
+# Prastāra quick start
 
 Run AI models on your own PC, with a web app and OpenAI- and Anthropic-compatible APIs. Nothing else to install: this download
 holds the server, the web app and a Rust engine.
 
 ## Install in one line
 
-This puts Prastara under your home folder and `am2strata` on your PATH, with no admin rights or sudo, and checks the
+This puts Prastāra under your home folder and `am2strata` on your PATH, with no admin rights or sudo, and checks the
 download's SHA-256.
 
 **Linux (x86_64, arm64) and macOS (Apple silicon, Intel):**

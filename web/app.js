@@ -1,4 +1,4 @@
-// web/app.js - the Prastara web app (derived from PolyStrata's, MIT): Chat, Monitor, Settings, API calls. No framework, no network beyond this server.
+// web/app.js - the Prastāra web app (derived from PolyStrata's, MIT): Chat, Monitor, Settings, API calls. No framework, no network beyond this server.
 // The Monitor tab rebuilds PR #22's dashboard idea (code-martin) on the server's own /metrics.
 "use strict";
 
@@ -1439,7 +1439,7 @@ function renderAbout(eng, hw, st) {
     `  -d '{"model": "${eng.id || eng.model}", "messages": [{"role": "user", "content": "Hello"}]}'`;
   facts($("facts-server"), [
     ["Address", base],
-    ["Server", "Prastara (Rust)"],
+    ["Server", "Prastāra (Rust)"],
     ["Model", eng.model ? `${eng.model}${eng.max_context ? ` · ${ctxfmt(eng.max_context)} context` : ""}` : "none loaded (the next request loads the default)"],
     ["API monitor", callsOn ? "on: the API calls tab keeps the last 100 calls in memory" : "off"],
     ["Video", health.video ? "frames cut on the server with ffmpeg; the web app decodes videos itself" : "the web app decodes videos itself; API clients need ffmpeg on the server"],
@@ -3088,7 +3088,7 @@ async function loadCluster() {
       (w.error ? `<div class="msg-error">${esc(w.error)}</div>` : "") +
       `<div class="mcp-server__tools">${(w.models || []).map((m) => `<span class="chip">${esc(m)}</span>`).join("") || '<span class="muted small">no models</span>'}</div></div>`).join("");
     html += (j.found || []).map((f) => `<div class="mcp-server"><div class="mcp-server__head"><strong>${esc(f.name)}</strong>` +
-      `<span class="st-badge st-badge--reading">Wants to join</span><span class="muted small">${esc(f.url)} · Prastara ${esc(f.version)} · node ${esc(f.node_id.slice(0, 12))}</span></div>` +
+      `<span class="st-badge st-badge--reading">Wants to join</span><span class="muted small">${esc(f.url)} · Prastāra ${esc(f.version)} · node ${esc(f.node_id.slice(0, 12))}</span></div>` +
       `<p><input class="st-input" inputmode="numeric" maxlength="6" placeholder="Its 6-digit code" data-code-for="${esc(f.node_id)}" style="width:10em"> ` +
       `<button class="st-btn st-btn--primary" data-pair="${esc(f.node_id)}">Pair</button></p></div>`).join("");
     if (j.role !== "worker") {
@@ -3419,7 +3419,7 @@ async function openCanvas(kind, code) {
   setMode("html");
   showHtml();
   canvasTab("page");
-  if (!issues.length) note("Sandboxed: scripts run, but the page cannot reach Prastara or this browser's data.");
+  if (!issues.length) note("Sandboxed: scripts run, but the page cannot reach Prastāra or this browser's data.");
   cv.url = await previewUrl(cv.html);                // for opening it in its own tab later
 }
 
@@ -3564,8 +3564,8 @@ function save(blob, name) {
 // ---- flows: Mermaid, drawn in a sandboxed frame with the library inline (the frame loads nothing)
 const DIAGRAMS = {
   flow: "flowchart TD\n  A([Request arrives]) --> B{Authorized?}\n  B -- no --> X[401 error]\n  B -- yes --> C{Model loaded?}\n  C -- no --> L[Load the engine] --> D\n  C -- yes --> D[Build the prompt]\n  D --> E[Generate tokens]\n  E --> F([Stream the answer])",
-  data: "%% animate\nflowchart LR\n  U[Browser] -->|chat request| S[Prastara]\n  S -->|token ids| E[(Engine)]\n  E -->|KV cache| G[GPU VRAM]\n  E -->|experts| R[System RAM]\n  E -->|tokens| S\n  S -->|SSE stream| U",
-  seq: "sequenceDiagram\n  participant B as Browser\n  participant S as Prastara\n  participant E as Engine\n  B->>S: POST /v1/chat/completions\n  S->>E: GEN prompt ids\n  loop each token\n    E-->>S: TOK id\n    S-->>B: data: delta\n  end\n  E-->>S: DONE timings\n  S-->>B: [DONE]",
+  data: "%% animate\nflowchart LR\n  U[Browser] -->|chat request| S[Prastāra]\n  S -->|token ids| E[(Engine)]\n  E -->|KV cache| G[GPU VRAM]\n  E -->|experts| R[System RAM]\n  E -->|tokens| S\n  S -->|SSE stream| U",
+  seq: "sequenceDiagram\n  participant B as Browser\n  participant S as Prastāra\n  participant E as Engine\n  B->>S: POST /v1/chat/completions\n  S->>E: GEN prompt ids\n  loop each token\n    E-->>S: TOK id\n    S-->>B: data: delta\n  end\n  E-->>S: DONE timings\n  S-->>B: [DONE]",
   state: "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Reading: request\n  Reading --> Generating: prompt read\n  Generating --> Idle: done\n  Generating --> Idle: stopped\n  Reading --> Error: too long\n  Error --> Idle",
   class: "classDiagram\n  class Manager {\n    +models()\n    +load(id)\n    +unload()\n  }\n  class Engine {\n    +generate(ids)\n    +stop()\n  }\n  class Server\n  Server --> Manager\n  Manager --> Engine : drives",
   machine: "%% animate\nflowchart LR\n  subgraph Input\n    A[Camera] --> B[Frame grabber]\n  end\n  subgraph Processing\n    B --> C[Resize] --> D[Vision encoder]\n    D --> E[Language model]\n  end\n  subgraph Output\n    E --> F[Answer]\n    E --> G[(Log)]\n  end",
@@ -4965,7 +4965,7 @@ function wsLibShow() {
   $("ws-l-list").innerHTML = found.map((x, i) => `<button type="button" class="ws-lib__item" role="listitem" data-i="${wsLib.recipes.indexOf(x)}">
     <span><strong>${esc(x.name)}</strong> <span class="muted">${esc(x.size)} · ${esc(x.task)}</span></span>
     <span class="ws-lib__tag${x.workshop.status === "trains" ? " ws-lib__tag--yes" : ""}">${x.workshop.status === "trains" ? "trains here" : "not yet"}</span>
-    <small>${esc(x.abilities.join(", ").replace(/-/g, " "))} · ${esc(x.origin === "prastara" ? "Prastara" : "Soup")}</small></button>`).join("");
+    <small>${esc(x.abilities.join(", ").replace(/-/g, " "))} · ${esc(x.origin === "prastara" ? "Prastāra" : "Soup")}</small></button>`).join("");
 }
 $("ws-l-list").addEventListener("click", (e) => {
   const b = e.target.closest("[data-i]");
@@ -4975,7 +4975,7 @@ $("ws-l-list").addEventListener("click", (e) => {
   const x = wsLib.pick = wsLib.recipes[Number(b.dataset.i)];
   $("ws-l-detail").hidden = false;
   $("ws-l-name").textContent = x.name;
-  $("ws-l-model").textContent = x.model + (x.serves ? ` · runs in Prastara: ${x.serves}` : "");
+  $("ws-l-model").textContent = x.model + (x.serves ? ` · runs in Prastāra: ${x.serves}` : "");
   $("ws-l-desc").textContent = x.description;
   $("ws-l-status").textContent = x.workshop.status === "trains" ? "This Workshop trains it."
     : `Not in this Workshop yet: ${x.workshop.why.join("; ")}.`;
@@ -5236,7 +5236,7 @@ function cvDisconnect() { if (cvWs) { const w = cvWs; cvWs = null; w.close(); } 
 function cvRender(m) {
   cvState = m;
   const you = m.operator_in_control;
-  $("cv-who").textContent = you ? "You have control" : "Prastara may act";
+  $("cv-who").textContent = you ? "You have control" : "Prastāra may act";
   $("cv-who").className = `st-badge ${you ? "st-badge--generating" : ""}`;
   $("cv-info").textContent = m.target === "vm" ? `${m.width}×${m.height}${m.agent ? " · the agent works here" : ""}` : `display ${m.display} · ${m.width}×${m.height} · ${m.mode}`;
   $("cv-take").textContent = you ? "Hand back" : "Take control";

@@ -678,7 +678,7 @@ async fn library_call(args: &[&str]) -> Result<Value, String> {
     events.into_iter().find(|e| e["event"] == "library" || e["event"] == "done").ok_or_else(|| "no answer from the library".into())
 }
 
-/// `GET /v1/workshop/library`: every recipe (Soup's catalogue, ported, and Prastara's own) with its abilities and
+/// `GET /v1/workshop/library`: every recipe (Soup's catalogue, ported, and Prastāra's own) with its abilities and
 /// whether this Workshop trains it.
 pub async fn library_get(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = admin(&s, &headers) { return r; }

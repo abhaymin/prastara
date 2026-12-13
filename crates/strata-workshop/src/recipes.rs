@@ -66,7 +66,7 @@ pub fn langs(spec: Option<&str>) -> Result<Vec<Lang>, String> {
     Ok(out)
 }
 
-/// Programming languages for the code recipe, with how often each is drawn (Rust most: Prastara is all Rust).
+/// Programming languages for the code recipe, with how often each is drawn (Rust most: Prastāra is all Rust).
 pub const CODE_LANGS: &[(&str, u32)] = &[("Rust", 6), ("Python", 2), ("TypeScript", 2), ("Go", 1), ("C", 1), ("SQL", 1),
                                          ("Bash", 1), ("HTML and CSS", 1)];
 
