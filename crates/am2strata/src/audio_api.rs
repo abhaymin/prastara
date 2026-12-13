@@ -46,6 +46,8 @@ pub const MAX_SPEECH_CHARS: usize = 20_000;
 
 /// How long a CPU speech job waits for RAM to come free before it gives up.
 const RAM_WAIT_S: u64 = 600;
+/// how long a speech model stays loaded on the voice lane after its last request (was 120 s)
+const VOICE_WARM_S: u64 = 600;
 
 /// A language's English name, for messages ("Chinese" for "zh"); the code itself when it is not known here.
 pub(crate) fn language_name(code: &str) -> String {
@@ -120,29 +122,33 @@ async fn job(s: &AppState, kind: &'static str, model: &str, size_gb: f64, mut cm
     let mon = s.mgr.monitor.clone();
     let id = mon.media_begin(kind, model);
     let row = crate::monitor::MediaRow::new(&mon, id);
-    let r = s.media.call(cmd, |ev| {
+    // on the CPU the voice lane answers, so speech does not queue behind an image or a clip on the main engine
+    let on_cpu = !gpu;
+    let ev = |ev: &Value| {
         if ev["event"] == "part" {
             mon.media_step(id, ev["done"].as_u64().unwrap_or(0), ev["total"].as_u64().unwrap_or(1));
         }
         on_event(ev)
-    }).await;
+    };
+    let r = if on_cpu { s.media.call_voice(cmd, ev).await } else { s.media.call(cmd, ev).await };
     if gpu {
         if let Err(e) = s.media.call(json!({"op": "unload"}), |_| {}).await {
             tracing::warn!("the media engine did not unload: {e:#}");
         }
     } else if mem_available_gb() < size_gb * 2.0 + 2.0 {
         // the RAM is short (a large text model beside it): the speech model goes at once
-        let _ = s.media.call(json!({"op": "unload_audio"}), |_| {}).await;
+        let _ = s.media.call_voice(json!({"op": "unload_audio"}), |_| {}).await;
     } else {
-        // else it stays warm for the next request, and goes after 120 s without one
+        // else it stays warm for the next request (a Vani session speaks line after line), and goes after
+        // VOICE_WARM_S without one
         let media = s.media.clone();
         let mut idle = s.media.audio_idle.lock().unwrap();
         if let Some(h) = idle.take() {
             h.abort();
         }
         *idle = Some(tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-            let _ = media.call(json!({"op": "unload_audio"}), |_| {}).await;
+            tokio::time::sleep(std::time::Duration::from_secs(VOICE_WARM_S)).await;
+            let _ = media.call_voice(json!({"op": "unload_audio"}), |_| {}).await;
         }));
     }
     match r {
@@ -285,9 +291,9 @@ async fn transcribe_as(s: &AppState, b64: &str, language: Option<&str>, accurate
     let _row = crate::monitor::MediaRow::new(&mon, id);
     let mut cmd = json!({"op": "transcribe", "model": model, "audio": b64, "translate": false, "device": "cpu"});
     if let Some(l) = language { cmd["language"] = json!(l); }
-    let r = s.media.call(cmd, |_| {}).await;
+    let r = s.media.call_voice(cmd, |_| {}).await;
     if mem_available_gb() < m["size_gb"].as_f64().unwrap_or(1.0) * 2.0 + 2.0 {
-        let _ = s.media.call(json!({"op": "unload_audio"}), |_| {}).await;
+        let _ = s.media.call_voice(json!({"op": "unload_audio"}), |_| {}).await;
     }
     match r {
         Ok(v) => {

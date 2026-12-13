@@ -65,6 +65,9 @@ pub struct Media {
     pub keep_text_model: bool,
     mold_home: PathBuf,
     proc: Mutex<Option<Proc>>,
+    /// the voice lane (Vani): a second engine process for speech and transcription on the CPU, so a line of speech never
+    /// waits behind an image, a clip or a song on the main engine, and its voice model stays loaded between requests
+    voice: Mutex<Option<Proc>>,
     /// the engine's last catalog (its "models" event), answered while it is busy with a job instead of waiting minutes
     catalog: std::sync::Mutex<Option<Value>>,
 }
@@ -110,6 +113,7 @@ impl Media {
             keep_text_model: cfg["gpu_policy"].as_str() == Some("keep"),
             mold_home: data_dir.join("media"),
             proc: Mutex::new(None),
+            voice: Mutex::new(None),
             catalog: std::sync::Mutex::new(None),
         }
     }
@@ -200,8 +204,22 @@ impl Media {
         Ok(r)
     }
 
-    pub async fn call(&self, cmd: Value, mut on_event: impl FnMut(&Value)) -> anyhow::Result<Value> {
-        let mut guard = self.proc.lock().await;
+    pub async fn call(&self, cmd: Value, on_event: impl FnMut(&Value)) -> anyhow::Result<Value> {
+        self.call_on(&self.proc, cmd, on_event).await
+    }
+
+    /// As `call`, on the voice lane: CPU speech and transcription, beside whatever the main engine is doing.
+    pub async fn call_voice(&self, cmd: Value, on_event: impl FnMut(&Value)) -> anyhow::Result<Value> {
+        self.call_on(&self.voice, cmd, on_event).await
+    }
+
+    /// The voice lane's models are loaded (a speech request now starts without loading anything).
+    pub fn voice_running(&self) -> bool {
+        self.voice.try_lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    async fn call_on(&self, lane: &Mutex<Option<Proc>>, cmd: Value, mut on_event: impl FnMut(&Value)) -> anyhow::Result<Value> {
+        let mut guard = lane.lock().await;
         if guard.as_ref().is_some_and(|p| p.writing) {
             tracing::warn!("a command to the media engine was cut off while it was written: starting the engine again");
             *guard = None;

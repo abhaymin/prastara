@@ -54,3 +54,39 @@ licence, listed when R5 starts. R1–R4, R6 and R7 need no downloads.
   (Maya 2 Native, or your own trained timbre on a commercial base).
 - **Who builds it:** Prastara's own agent, with Claude reviewing. It starts only after the running producer jobs end,
   since the agent shares the live model.
+
+## Vani as an efficient voice library (owner, 2026-12-14: "vani needs be efficient library for voice cloning and voice generation")
+
+What made Vani slow, measured on the live server's Vani jobs of Dec 10:
+- **Waiting on RAM, not speaking:** each job took 9–10 minutes for about 1 s of audio. The optimizer restarted the
+  36 GB text model 10 times, and CPU speech waits up to 10 minutes for free RAM. The list endpoints answer in
+  1–4 ms.
+- **One engine process for everything:** speech waited behind any image, clip or song on it.
+- **Short warm time:** a voice model left memory 120 s after its last line.
+- **No streaming:** nothing played until the whole text was spoken.
+
+Steps:
+- **L1 (done, 2026-12-14): a voice lane.**
+  - CPU speech and transcription run on their own engine process, beside the main one.
+  - The voice model stays loaded for 10 minutes after its last line.
+- **L2: voice requests come first.** A Vani or Talk request pauses a background optimizer trial and is never queued
+  behind one, and the Monitor says what it waits for.
+- **L3: streaming by sentence.**
+  - The engine sends each sentence's PCM as an event; the server forwards it (SSE or the live channel), and the web
+    app plays it at once.
+  - Target: first sound in 1–3 s.
+- **L4: voice profiles.**
+  - A clone's conditioning (Chatterbox's speaker encoding, OmniVoice's reference codes, Maya's speaker anchor) is
+    computed once per voice, saved beside the voice in the library, and loaded with it.
+  - Each new line then skips the reference clip work.
+- **L5: lighter weights.** Chatterbox's fp16 or int8 ONNX graphs where the take check (Whisper and ECAPA) holds,
+  cutting load time and RAM about in half.
+- **L6: a `strata-voice` crate.**
+  - One API: `load(engine)`, `profile(clip) -> Voice`, `speak(text, &Voice) -> stream of PCM`, `transcribe`.
+  - Each engine carries its licence flag.
+  - Used by the server, `am2strata-run vani` and the producer, with the same code and caches everywhere.
+- **L7: Kokoro-82M for instant previews.** Already approved; it runs on the CPU in well under real time. The clone
+  engine then makes the final take.
+
+Measure before and after each step: a 1-sentence line and a 1-paragraph line, cold and warm, on an idle server and
+during an image job.
