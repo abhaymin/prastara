@@ -306,6 +306,13 @@ fn edit_size(png_or_jpeg: &[u8]) -> Option<(u32, u32)> {
 /// to three files, `prompt`, `size`, `n`, `model`), or JSON with `images` (or `image`) as base64 / data URLs. The first
 /// image is edited, the others are references; drawn by an image model that takes edits (Qwen Image 2.1).
 pub async fn edits(State(s): State<AppState>, headers: HeaderMap, req: axum::extract::Request) -> Response {
+    // detached, as generations are: an edit can run for minutes, and a client that gives up must not release the GPU
+    // turn while the media engine still holds its memory (2026-12-13: the text model then failed to start, again and
+    // again, until the media engine was stopped)
+    crate::run_detached(edits_now(State(s), headers, req)).await
+}
+
+async fn edits_now(State(s): State<AppState>, headers: HeaderMap, req: axum::extract::Request) -> Response {
     use axum::extract::FromRequest;
     use base64::Engine as _;
     if !crate::api_authorized(&s, &headers) {
