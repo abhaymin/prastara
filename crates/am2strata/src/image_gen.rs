@@ -471,6 +471,26 @@ async fn images(s: AppState, headers: HeaderMap, req: Value, edit_images: Vec<St
     let negative = req["negative_prompt"].as_str();
     let seed = req["seed"].as_u64().unwrap_or_else(|| (crate::now() ^ (std::process::id() as u64) << 20) % 4_294_967_295);
     let model = req["model"].as_str().filter(|m| m.contains(':')).map(str::to_string).unwrap_or_else(|| s.media.model());
+    // a "direction" block: expanded into this model family's wording and negative prompt (guard rail inside)
+    let direction = match crate::direction::expand(&req, &model) {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::FORBIDDEN, "permission_error", e),
+    };
+    let prompt: String = direction.as_ref().map(|d| crate::direction::with_prompt(prompt, d)).unwrap_or_else(|| prompt.to_string());
+    let prompt = prompt.as_str();
+    let negative_owned = match &direction {
+        Some(d) => {
+            // merged with the model's own default negative prompt (from the catalog), not replacing it
+            let default = if negative.is_none() {
+                s.media.list().await.ok().and_then(|r| r["models"].as_array()
+                    .and_then(|a| a.iter().find(|m| m["name"] == model.as_str()))
+                    .and_then(|m| m["defaults"]["negative_prompt"].as_str().map(str::to_string)))
+            } else { None };
+            crate::direction::with_negative(negative.or(default.as_deref()), d)
+        }
+        None => negative.map(str::to_string),
+    };
+    let negative = negative_owned.as_deref();
     // an edit: by instructions (a model that takes edit images, as Qwen Image 2.1) or by redrawing from the image
     // (a model that starts from a source image and takes a mask, as Z-Image): `retouch`
     let mut retouch = false;
@@ -1011,6 +1031,22 @@ async fn video_generations_now(State(s): State<AppState>, headers: HeaderMap, Js
         Some(f) => return bad(format!("format {f:?}: this media engine makes {}", formats.join(", "))),
     };
     let format = format.as_str();
+    // a "direction" block: this family's wording added to the prompt and every scene, and a negative prompt
+    let direction = match crate::direction::expand(&req, &model) {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::FORBIDDEN, "permission_error", e),
+    };
+    let prompt_owned = direction.as_ref().map(|d| crate::direction::with_prompt(prompt, d)).unwrap_or_else(|| prompt.to_string());
+    let prompt = prompt_owned.as_str();
+    let scenes: Vec<(String, f64)> = match &direction {
+        Some(d) => scenes.into_iter().map(|(p, secs)| (crate::direction::with_prompt(&p, d), secs)).collect(),
+        None => scenes,
+    };
+    // merged with the model's own default negative prompt, so the direction adds to it rather than replacing it
+    let video_negative = match &direction {
+        Some(d) => crate::direction::with_negative(req["negative_prompt"].as_str().or(m["defaults"]["negative_prompt"].as_str()), d),
+        None => None,
+    };
     let seed = req["seed"].as_u64().unwrap_or_else(|| (crate::now() ^ (std::process::id() as u64) << 20) % 4_294_967_295);
     // the scenes as the chain's stages: each scene as many clips as its length takes, every clip a whole one (step n+1)
     let stages: Vec<Value> = scenes.iter().flat_map(|(p, secs)| {
@@ -1084,6 +1120,15 @@ async fn video_generations_now(State(s): State<AppState>, headers: HeaderMap, Js
         }
         None => ("generate", r),
     };
+    let mut r = r;
+    if let Some(n) = &video_negative {
+        // one clip: on the request; a chain: on each stage (mold's ChainStage carries it)
+        match r["stages"].as_array_mut() {
+            Some(st) => st.iter_mut().for_each(|x| x["negative_prompt"] = json!(n)),
+            None if op == "generate" => r["negative_prompt"] = json!(n),
+            None => tracing::warn!("direction: a chain without scenes takes no negative prompt; the wording alone applies"),
+        }
+    }
     let mon = s.mgr.monitor.clone();
     let job = mon.media_begin("video", &model);
     mon.media_seed(job, seed);

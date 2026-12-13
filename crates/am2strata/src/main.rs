@@ -32,6 +32,7 @@ mod langdetect;
 mod live_channel;
 mod music;
 mod code_run;
+mod direction;
 mod image_gen;
 mod preview;
 mod production;
