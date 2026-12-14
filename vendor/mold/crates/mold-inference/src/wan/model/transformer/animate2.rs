@@ -157,6 +157,8 @@ pub(crate) struct Animate2Transformer {
 
 /// Width of the extra head channels the score bias rides in (kept a multiple
 /// of 8 so the flash kernel's head-dim rules still hold).
+/// Tokens per FFN slice (see `finish_block`).
+const FFN_TOKEN_CHUNK: usize = 4096;
 const BIAS_CHANNELS: usize = 8;
 
 impl Animate2Transformer {
@@ -270,16 +272,27 @@ impl Animate2Transformer {
         let mut ks = Vec::with_capacity(self.img.len());
         let mut vs = Vec::with_capacity(self.img.len());
         for index in 0..self.img.len() {
-            let block = self.wan.materialize_block(index)?;
+            let at = |what: &str| format!("driving pass, block {index}: {what}");
+            let block = self.wan.materialize_block(index).map_err(|e| e.context(at("loading the block")))?;
             let m = block.modulation(&timestep)?;
-            let normed = modulate(&block.norm1, &hidden, &m.scale_attn, &m.shift_attn)?;
-            let (q, k, v) = qkv(&block.self_attn, &normed)?;
+            let normed = modulate(&block.norm1, &hidden, &m.scale_attn, &m.shift_attn).map_err(|e| e.context(at("norm1")))?;
+            let (q, k, v) = qkv(&block.self_attn, &normed).map_err(|e| e.context(at("q/k/v")))?;
+            drop(normed);
             let q = apply_rope(&q, &cos, &sin)?;
             let k = apply_rope(&k, &cos, &sin)?;
-            let attn = dense(&q, &k, &v, block.self_attn.head_dim)?;
+            let attn = dense(&q, &k, &v, block.self_attn.head_dim).map_err(|e| e.context(at("self-attention")))?;
+            drop(q);
             ks.push(k.to_device(cache_device)?);
             vs.push(v.to_device(cache_device)?);
-            hidden = self.finish_block(&block, index, &hidden, &attn, &m, context)?;
+            hidden = self
+                .finish_block(&block, index, &hidden, &attn, &m, context)
+                .map_err(|e| e.context(at("output, cross-attention and FFN")))?;
+            if std::env::var_os("AM2_ANIMATE_DEBUG").is_some() {
+                eprintln!(
+                    "[animate2] driving block {index} done, allocatable {:?} MB",
+                    crate::device::usable_allocatable_vram_bytes(0).map(|b| b >> 20)
+                );
+            }
         }
         Ok(Animate2RefCache {
             k: ks,
@@ -319,14 +332,16 @@ impl Animate2Transformer {
             if skip_block == Some(index) {
                 continue;
             }
-            let block = self.wan.materialize_block(index)?;
+            let at = |what: &str| format!("denoising, block {index}: {what}");
+            let block = self.wan.materialize_block(index).map_err(|e| e.context(at("loading the block")))?;
             let m = block.modulation(&timestep)?;
-            let normed = modulate(&block.norm1, &hidden, &m.scale_attn, &m.shift_attn)?;
-            let (q, k, v) = qkv(&block.self_attn, &normed)?;
+            let normed = modulate(&block.norm1, &hidden, &m.scale_attn, &m.shift_attn).map_err(|e| e.context(at("norm1")))?;
+            let (q, k, v) = qkv(&block.self_attn, &normed).map_err(|e| e.context(at("q/k/v")))?;
+            drop(normed);
             let q = apply_rope(&q, cos, sin)?;
             let k = apply_rope(&k, cos, sin)?;
-            let k_ref = cache.k[index].to_device(&device)?;
-            let v_ref = cache.v[index].to_device(&device)?;
+            let k_ref = cache.k[index].to_device(&device).map_err(|e| e.context(at("driving keys up")))?;
+            let v_ref = cache.v[index].to_device(&device).map_err(|e| e.context(at("driving values up")))?;
             let attn = incontext_attention(
                 &q,
                 &k,
@@ -338,9 +353,12 @@ impl Animate2Transformer {
                 cache.frames,
                 self.cfg.log_scale,
                 block.self_attn.head_dim,
-            )?;
-            drop((k_ref, v_ref));
-            hidden = self.finish_block(&block, index, &hidden, &attn, &m, context)?;
+            )
+            .map_err(|e| e.context(at("in-context attention")))?;
+            drop((q, k, v, k_ref, v_ref));
+            hidden = self
+                .finish_block(&block, index, &hidden, &attn, &m, context)
+                .map_err(|e| e.context(at("output, cross-attention and FFN")))?;
         }
         let table = self
             .wan
@@ -374,7 +392,7 @@ impl Animate2Transformer {
         let (batch, tokens, heads, head_dim) = attn.dims4()?;
         let merged = attn.reshape((batch, tokens, heads * head_dim))?;
         let y = block.self_attn.o.forward(&merged)?;
-        let x = gated_residual(x, &y, &m.gate_attn, dtype)?;
+        let x = gated_residual(x, &y, &m.gate_attn, dtype).map_err(|e| e.context("attention output"))?;
 
         // Cross-attention: text and CLIP image attended separately with the
         // same query, outputs summed before the shared output projection.
@@ -388,14 +406,24 @@ impl Animate2Transformer {
         let img = &self.img[index];
         let k_img = split(img.norm_k_img.forward(&img.k_img.forward(&context.image)?)?, CLIP_TOKENS)?;
         let v_img = split(img.v_img.forward(&context.image)?, CLIP_TOKENS)?;
-        let text_out = dense(&q, &k, &v, ca.head_dim)?;
-        let img_out = dense(&q, &k_img, &v_img, ca.head_dim)?;
+        let text_out = dense(&q, &k, &v, ca.head_dim).map_err(|e| e.context("text cross-attention"))?;
+        let img_out = dense(&q, &k_img, &v_img, ca.head_dim).map_err(|e| e.context("image cross-attention"))?;
         let sum = text_out.add(&img_out)?.reshape((batch, tokens, ca.heads * ca.head_dim))?;
         let x = x.add(&ca.o.forward(&sum)?)?;
 
-        let normed = modulate(&block.norm2, &x, &m.scale_ffn, &m.shift_ffn)?;
-        let ff = block.ffn.forward(&normed)?;
-        gated_residual(&x, &ff, &m.gate_ffn, dtype)
+        // In token slices: the FFN is per token, so slicing is exact, and its F32
+        // transients (up to 1.7 GB each for a whole clip) stay bounded.
+        let mut parts = Vec::with_capacity(tokens.div_ceil(FFN_TOKEN_CHUNK));
+        let mut start = 0;
+        while start < tokens {
+            let len = FFN_TOKEN_CHUNK.min(tokens - start);
+            let xs = x.narrow(1, start, len)?;
+            let normed = modulate(&block.norm2, &xs, &m.scale_ffn, &m.shift_ffn).map_err(|e| e.context("norm2"))?;
+            let ff = block.ffn.forward(&normed).map_err(|e| e.context("FFN"))?;
+            parts.push(gated_residual(&xs, &ff, &m.gate_ffn, dtype).map_err(|e| e.context("FFN residual"))?);
+            start += len;
+        }
+        Tensor::cat(&parts, 1)
     }
 }
 
@@ -491,15 +519,26 @@ pub(crate) fn incontext_attention(
     };
     let bhsd = |t: &Tensor| t.transpose(1, 2)?.contiguous();
     let (q, k, v, k_ref, v_ref) = (bhsd(&q)?, bhsd(&k)?, bhsd(&v)?, bhsd(&k_ref)?, bhsd(&v_ref)?);
+    // The math path in 256-row query chunks: each chunk still softmaxes over every
+    // key, so this is exact, and the score buffer stays ~0.7 GB at 480p instead of
+    // ~1.4 GB (plus its F32 softmax) with the default 512. Flash builds keep flash.
+    let flash = crate::device::wan_effective_attention_backend() == crate::attention::AttentionBackend::Flash;
+    let attend = |q: &Tensor, k: &Tensor, v: &Tensor| -> Result<Tensor> {
+        if flash {
+            crate::attention::attention_for(crate::attention::AttentionPolicy::Video, q, k, v, scale)
+        } else {
+            crate::attention::math_attention_with_chunk(q, k, v, scale, 256)
+        }
+    };
     let mut outs = Vec::with_capacity(frames);
     for f in 0..frames {
         let qf = q.narrow(2, f * hw, hw)?.contiguous()?;
         let out = if f >= 1 && f - 1 < ref_frames {
             let kf = Tensor::cat(&[k.clone(), k_ref.narrow(2, (f - 1) * hw, hw)?], 2)?;
             let vf = Tensor::cat(&[v.clone(), v_ref.narrow(2, (f - 1) * hw, hw)?], 2)?;
-            crate::attention::attention_for(crate::attention::AttentionPolicy::Video, &qf, &kf, &vf, scale)?
+            attend(&qf, &kf, &vf)?
         } else {
-            crate::attention::attention_for(crate::attention::AttentionPolicy::Video, &qf, &k, &v, scale)?
+            attend(&qf, &k, &v)?
         };
         outs.push(out);
     }

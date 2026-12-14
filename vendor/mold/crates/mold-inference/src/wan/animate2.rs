@@ -306,7 +306,11 @@ pub fn run(
             let px = Tensor::from_vec(clip_pixels(img, 224), (1, 3, 224, 224), &device)?;
             Ok(tower.penultimate(&px)?.to_dtype(DType::F32)?)
         };
-        (enc(&reference)?, enc(&driving[0])?)
+        let pair = (enc(&reference)?, enc(&driving[0])?);
+        drop(tower);
+        device.synchronize()?;
+        crate::device::trim_cuda_pool(gpu);
+        pair
     };
     progress(&format!("CLIP-ViT-H encoded the two images ({:.1}s)", t0.elapsed().as_secs_f64()));
 
@@ -320,10 +324,15 @@ pub fn run(
             tokenizers::Tokenizer::from_file(&paths.tokenizer)
                 .map_err(|e| anyhow!("loading the UMT5 tokenizer: {e}"))?,
         );
-        let encoder = WanTextEncoder::load_with_tokenizer(&paths.umt5, &device, dtype, tokenizer)?;
+        let mut encoder = WanTextEncoder::load_with_tokenizer(&paths.umt5, &device, dtype, tokenizer)?;
         let a = encoder.encode(&[&req.prompt])?;
         let b = encoder.encode(&[prompt_ref])?;
         let c = if needs_cfg { Some(encoder.encode(&[negative])?) } else { None };
+        // As mold's own pipeline does: a plain drop left the 11 GB of UMT5 weights on the card.
+        encoder.drop_weights();
+        drop(encoder);
+        device.synchronize()?;
+        crate::device::trim_cuda_pool(gpu);
         (a, b, c)
     };
     progress(&format!("UMT5 encoded the prompts ({:.1}s)", t0.elapsed().as_secs_f64()));
@@ -361,14 +370,40 @@ pub fn run(
     let acfg = if req.distilled { Animate2Config::distilled() } else { Animate2Config::base() };
     let mut config = WanTransformerConfig::i2v_14b();
     config.rope_max_seq_len = 1024;
-    // Hidden state + FFN intermediate + attention scratch for the generated clip.
-    let tokens = lat_t * (lat_h / 2) * (lat_w / 2);
-    let activation = (tokens as u64) * (5120 * 2 * 6 + 13824 * 2) + (2u64 << 30);
+    // mold's calibrated Wan budget for this clip (the reference slot adds one latent frame, 4 pixel frames), plus a
+    // tenth for the driving frame each generated frame also attends to and the bias channels.
+    let geometry = crate::device::WanActivationGeometry {
+        dim: config.dim as u64,
+        ffn_dim: config.ffn_dim as u64,
+        num_heads: config.num_heads as u64,
+        num_layers: config.num_layers as u64,
+        vae: crate::device::WanVaeGeneration::V21,
+        patch_spatial: 2,
+        per_token_timesteps: false,
+        expert_pair: false,
+    };
+    let calibrated = crate::device::wan_calibrated_activation_bytes(
+        width,
+        height,
+        (frames + 4) as u32,
+        geometry,
+        needs_cfg,
+        req.steps as u32,
+        req.distilled,
+    );
+    // One block's cached driving keys and values come up to the card at a time (BF16).
+    let ref_block = (ref_lat_t * (lat_h / 2) * (lat_w / 2)) as u64 * 5120 * 2 * 2;
+    let activation = calibrated + calibrated / 10 + ref_block;
+    // The VAE leaves the card while the DiT runs; it comes back for the decode.
+    drop(vae);
+    device.synchronize()?;
+    crate::device::trim_cuda_pool(gpu);
     let model = Animate2Transformer::from_gguf(&paths.transformer, config, acfg, &device, Some(activation))?;
     progress(&format!(
-        "Loaded the DiT ({:.1}s, {} blocks parked in RAM)",
+        "Loaded the DiT ({:.1}s, {} blocks parked in RAM, {:.1} GB kept for activations)",
         t0.elapsed().as_secs_f64(),
-        model.parked_block_count()
+        model.parked_block_count(),
+        activation as f64 / 1e9
     ));
     let ctx = model.embed_context(&text, &clip_ref_img, 512)?;
     let ctx_ref = model.embed_context(&text_ref, &clip_drive, 512)?;
@@ -412,6 +447,7 @@ pub fn run(
     // ---- decode -------------------------------------------------------------
     let t0 = Instant::now();
     let clip = latents.narrow(2, 1, lat_t - 1)?.to_dtype(dtype)?;
+    let vae = WanVideoVae::from_safetensors(&paths.vae, WanVaeConfig::v2_1(), &device, dtype)?;
     let video = vae.decode(&clip)?;
     let (x0, y0, kw, kh) = keep;
     let mut out = Vec::new();

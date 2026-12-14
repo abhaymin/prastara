@@ -4164,6 +4164,31 @@ fn reset_pool_high_water(
     }
 }
 
+/// Return the stream-ordered pool's idle pages to the driver (am2Strata, for
+/// Wan-Animate-2). After an 11 GB text encoder is dropped its pages stay
+/// reserved by the pool; a later large allocation can then fail on
+/// fragmentation even though the bytes are free. Best effort: a no-op off
+/// pool-backed CUDA.
+#[cfg(feature = "cuda")]
+pub fn trim_cuda_pool(ordinal: usize) {
+    use candle_core::cuda_backend::cudarc::driver::{result, CudaContext};
+    let Ok(context) = CudaContext::new(ordinal) else { return };
+    if !context.has_async_alloc() || context.preflight_raw_call().is_err() {
+        return;
+    }
+    let _ = context.synchronize();
+    // SAFETY: `context.cu_device()` is the live device this retained context
+    // owns, and this is the pool `cuMemAllocAsync` draws from.
+    if let Ok(pool) = unsafe { result::device::get_mem_pool(context.cu_device()) } {
+        // SAFETY: `pool` is the live default pool just returned by the driver.
+        let _ = unsafe { result::mem_pool::trim_to(pool, 0) };
+    }
+}
+
+/// [`trim_cuda_pool`] without CUDA: nothing to trim.
+#[cfg(not(feature = "cuda"))]
+pub fn trim_cuda_pool(_ordinal: usize) {}
+
 /// Non-CUDA builds have no per-phase GPU memory authority.
 #[cfg(not(feature = "cuda"))]
 fn sample_phase_vram(_ordinal: usize, _rearm_high_water: bool) -> VramSample {
