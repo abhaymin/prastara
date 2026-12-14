@@ -75,12 +75,14 @@ pub struct Opts {
     pub near_max_s: f64,
     /// video fps for the length/near-static seconds (probed from the video when known; 24 otherwise)
     pub fps: f64,
+    /// the sound is a song ("kind": "song"): the speech checks (longest pause, quiet ending) are reported, not judged
+    pub song: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
         Opts { max_s: DEFAULT_MAX_S, gap_db: GAP_DB, clip_tol: CLIP_TOL, ending_floor: ENDING_FLOOR, words_ok: WORDS_OK,
-               jump_floor: JUMP_FLOOR, jump_iso: JUMP_ISO, near_floor: NEAR_FLOOR, near_max_s: NEAR_MAX_S, fps: 24.0 }
+               jump_floor: JUMP_FLOOR, jump_iso: JUMP_ISO, near_floor: NEAR_FLOOR, near_max_s: NEAR_MAX_S, fps: 24.0, song: false }
     }
 }
 
@@ -97,6 +99,7 @@ impl Opts {
         if let Some(x) = v["near_floor"].as_f64() { o.near_floor = x; }
         if let Some(x) = v["near_max_s"].as_f64() { o.near_max_s = x; }
         if let Some(x) = v["fps"].as_f64().filter(|&x| x > 0.0) { o.fps = x; }
+        o.song = v["kind"] == "song" || v["song"] == true;
         o
     }
 }
@@ -403,6 +406,13 @@ pub fn check(audio: Option<&[u8]>, gray: Option<&[Vec<u8>]>, expected: &str, hea
                 let end = ending_peak_ratio(&samples);
                 audio_obj["ending"] = json!({"peak_ratio": r2(end as f64), "ok": (end as f64) <= o.ending_floor as f64,
                     "threshold": r2(o.ending_floor as f64), "note": if end <= o.ending_floor { "ends quiet" } else { "still loud at the end" }});
+                if o.song {
+                    // a song breathes and ends on its last note: both are speech checks, reported but not judged
+                    for k in ["longest_pause", "ending"] {
+                        audio_obj[k]["ok"] = Value::Null;
+                        audio_obj[k]["note"] = json!("not judged: a song (a speech check)");
+                    }
+                }
             }
             Err(e) => audio_obj["error"] = json!(e),
         }
@@ -462,6 +472,19 @@ async fn video_source(req: &Value) -> Option<Result<Vec<u8>, String>> {
     Some(crate::media::load_source(src).await.map_err(|e| format!("{e:#}")))
 }
 
+/// A video's sound track as a mono 16-bit WAV, by ffmpeg when it is installed; None for a silent video or without ffmpeg.
+async fn sound_of_video(video: &[u8]) -> Option<Vec<u8>> {
+    if !crate::media::ffmpeg_available() { return None; }
+    let dir = crate::media::tempdir().ok()?;
+    let f = dir.join("v.mp4");
+    std::fs::write(&f, video).ok()?;
+    let o = tokio::process::Command::new(crate::server_tls::program("ffmpeg"))
+        .args(["-v", "error", "-i"]).arg(&f).args(["-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", "-f", "wav", "-"])
+        .output().await.ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    o.filter(|o| o.status.success() && o.stdout.len() > 44).map(|o| o.stdout)
+}
+
 /// A chat's audio attachment or the request's `audio` → its Whisper transcript, when no `heard_text` was given.
 async fn words_from(s: &AppState, audio: Option<&[u8]>, heard: &str, lang: &str) -> String {
     if !heard.trim().is_empty() { return heard.to_string(); }
@@ -476,7 +499,7 @@ async fn words_from(s: &AppState, audio: Option<&[u8]>, heard: &str, lang: &str)
 async fn run_check(s: &AppState, audio: Option<Vec<u8>>, gray: Option<&[Vec<u8>]>, req: &Value) -> Result<Value, String> {
     let expected = req["expected_text"].as_str().unwrap_or("").to_string();
     let lang = req.get("language").or_else(|| req.get("lang")).and_then(Value::as_str).unwrap_or("en").to_lowercase();
-    let heard = words_from(s, audio.as_deref(), req["heard_text"].as_str().unwrap_or(""), &lang).await;
+    let heard = if req["skip_words"] == true { String::new() } else { words_from(s, audio.as_deref(), req["heard_text"].as_str().unwrap_or(""), &lang).await };
     let o = Opts::from_value(req);
     Ok(check(audio.as_deref(), gray, &expected, &heard, &lang, &o))
 }
@@ -490,12 +513,24 @@ pub async fn check_endpoint(State(s): State<AppState>, headers: HeaderMap, Json(
     if !api_authorized(&s, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
     }
-    let audio = match load_audio(&req).await { Ok(x) => x, Err(e) => return bad(e) };
+    let mut audio = match load_audio(&req).await { Ok(x) => x, Err(e) => return bad(e) };
     let mut gray: Option<Vec<Vec<u8>>> = None;
     let mut lengths: Option<(Option<f64>, Option<f64>)> = None;
     if let Some(src) = video_source(&req).await {
         match src {
-            Ok(b) => match { lengths = stream_lengths(&b).await; video_grey_frames_any(&b, req["fps"].as_f64()).await } {
+            Ok(b) => match {
+                lengths = stream_lengths(&b).await;
+                // no "audio" sent: the video's own sound is checked (before, a video alone said "no audio")
+                if audio.is_none() {
+                    audio = sound_of_video(&b).await;
+                    if audio.is_some() && req["expected_text"].as_str().is_none_or(|t| t.trim().is_empty()) && req["heard_text"].is_null() {
+                        // nothing to compare the words with: no Whisper run over a whole video's sound
+                        req["heard_text"] = json!("");
+                        req["skip_words"] = json!(true);
+                    }
+                }
+                video_grey_frames_any(&b, req["fps"].as_f64()).await
+            } {
                 Ok((g, fps)) => { gray = Some(g); req["fps"] = json!(fps); }
                 Err(e) => return Json(json!({"audio": null, "video": {"note": e}})).into_response(),
             },
@@ -642,6 +677,23 @@ mod tests {
         let p = longest_pause_s(&s, rate, o.gap_db);
         assert!((p - 2.0).abs() < 0.1, "a 2 s interior pause should measure ~2 s (got {p})");
         assert!(!(p <= o.max_s), "2 s exceeds the 0.25 s cap -> not ok");
+    }
+
+    /// A song is not judged by the speech checks: a long breath and a loud last note leave their "ok" null, while
+    /// speech with the same sound fails both.
+    #[test]
+    fn a_song_reports_the_speech_checks_without_judging_them() {
+        let rate = 24000;
+        let mut x = tone(220.0, 1.0, rate, 0.8);
+        x.extend(vec![0.0; rate as usize]);
+        x.extend(tone(220.0, 1.0, rate, 0.8));
+        let wav = crate::media_dub::write_wav(&x);
+        let speech = check(Some(&wav), None, "", "", "en", &Opts::default());
+        assert_eq!(speech["audio"]["longest_pause"]["ok"], false, "{speech}");
+        let song = check(Some(&wav), None, "", "", "en", &Opts::from_value(&json!({"kind": "song"})));
+        assert!(song["audio"]["longest_pause"]["ok"].is_null(), "{song}");
+        assert!(song["audio"]["ending"]["ok"].is_null(), "{song}");
+        assert!(song["audio"]["longest_pause"]["seconds"].as_f64().unwrap() > 0.25, "the number is still reported: {song}");
     }
 
     #[test]

@@ -232,6 +232,10 @@ pub struct MediaOpts {
     /// expected words for the check, so words_heard can be measured
     #[arg(long)]
     expect: Option<String>,
+    /// check only: what the sound is, "speech" (default) or "song"; a song skips the speech checks (longest pause,
+    /// quiet ending), which music fails by design
+    #[arg(long)]
+    kind: Option<String>,
     /// print the raw server answer as JSON instead of a friendly rendering
     #[arg(long)]
     json: bool,
@@ -476,7 +480,13 @@ fn cmd_check(client: &reqwest::blocking::Client, send: &dyn Fn(RB) -> Result<req
     let file = expand_path(Path::new(first.ok_or("check needs a file")?));
     let url_ = data_url(&file)?;
     // a video goes in "video" (its frames are checked, and its picture against its sound); a take in "audio"
-    let body = if url_.starts_with("data:video/") { json!({"video": url_, "near_floor": 0.15}) } else { check_body(&url_, o.expect.as_deref(), o.language.as_deref()) };
+    let mut body = if url_.starts_with("data:video/") { json!({"video": url_, "near_floor": 0.15}) } else { check_body(&url_, o.expect.as_deref(), o.language.as_deref()) };
+    if body.get("video").is_some() {
+        // a video's own sound is read on the server; the words are compared when they were given
+        if let Some(e) = &o.expect { body["expected_text"] = json!(e); }
+        if let Some(l) = &o.language { body["language"] = json!(l); }
+    }
+    if let Some(k) = &o.kind { body["kind"] = json!(k); }
     let r = send(client.post(format!("{url}/v1/media/check")).json(&body))?;
     let j: Value = r.json().map_err(|e| e.to_string())?;
     // --json: every number (words heard and its rate, pause seconds, clip ratio, frames), not just pass/fail
