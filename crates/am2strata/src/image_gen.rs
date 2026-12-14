@@ -1246,6 +1246,109 @@ async fn video_generations_now(State(s): State<AppState>, headers: HeaderMap, Js
                            "engine": "am2strata-media (Rust, candle)", "frames_note": frames_note}})).into_response()
 }
 
+/// POST /v1/videos/animate {"image": <the character, base64 PNG/JPEG or a data URL>, "video": <the motion, base64 MP4
+/// or a data URL>, "prompt"?: <what the picture shows>, "prompt_ref"?, "frames"? (4n+1, <= 81), "fps"? (16), "steps"?
+/// (10), "guidance"? (1), "seed"?, "area"? (pixels, default 832*480)}: Wan-Animate-2 moves the picture the way the
+/// person in the video moves, one clip (up to ~5 s). Same answer shape as /v1/videos/generations.
+pub async fn video_animate(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    crate::run_detached(video_animate_now(State(s), headers, Json(req))).await
+}
+
+async fn video_animate_now(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    if !crate::api_authorized(&s, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+    }
+    if !s.media.available() {
+        return error(StatusCode::NOT_IMPLEMENTED, "not_available", "the media engine is not built");
+    }
+    let image = match image_field(&req, &["image", "reference_image"], "image") {
+        Ok(Some(b)) => b,
+        Ok(None) => return bad("send {\"image\": <the character>, \"video\": <the motion, an MP4>}"),
+        Err(e) => return bad(e),
+    };
+    let Some(video) = req["video"].as_str().map(|v| v.split_once(";base64,").map(|(_, b)| b).unwrap_or(v).trim().to_string())
+        .filter(|v| !v.is_empty()) else {
+        return bad("video: the driving MP4, base64 or a data: URL");
+    };
+    if video.len() > 200 << 20 {
+        return bad("video: at most ~150 MB");
+    }
+    let frames = req["frames"].as_u64().unwrap_or(81);
+    if !(5..=81).contains(&frames) {
+        return bad("frames: 5 to 81 (one clip)");
+    }
+    let fps = req["fps"].as_u64().unwrap_or(16).clamp(8, 30);
+    let steps = req["steps"].as_u64().unwrap_or(10).clamp(1, 60);
+    let guidance = req["guidance"].as_f64().unwrap_or(1.0).clamp(1.0, 10.0);
+    let area = req["area"].as_u64().unwrap_or(832 * 480).clamp(256 * 256, 1280 * 720);
+    let seed = req["seed"].as_u64().unwrap_or_else(|| (crate::now() ^ (std::process::id() as u64) << 20) % 4_294_967_295);
+    if let Err(e) = crate::clients::video_allowed(&s.clients, frames as f64 / fps as f64) {
+        return error(StatusCode::FORBIDDEN, "permission_error", e);
+    }
+    let prompt = req["prompt"].as_str().unwrap_or("").to_string();
+    let t0 = Instant::now();
+    let label = s.media_jobs.label(&req["strata_label"]);
+    let _gpu = match s.mgr.gpu_exclusive_needing(!s.media.keep_text_model, "media", &label, crate::manager::VIDEO_JOB_GB).await {
+        Ok(g) => g,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, "busy", format!("{e:#}")),
+    };
+    let model = "wan22-animate2-14b:q5";
+    let mon = s.mgr.monitor.clone();
+    let job = mon.media_begin("video", model);
+    mon.media_seed(job, seed);
+    mon.media_prompt(job, &prompt);
+    let _row = crate::monitor::MediaRow::new(&mon, job);
+    let mut cmd = json!({"op": "animate", "image": image, "video": video, "prompt": prompt, "frames": frames, "fps": fps,
+                         "steps": steps, "guidance": guidance, "area": area, "seed": seed});
+    for k in ["prompt_ref", "negative"] {
+        if let Some(v) = req[k].as_str() {
+            cmd[k] = json!(v);
+        }
+    }
+    let mut clip = None;
+    let mut step = 0u64;
+    let res = s.media.call(cmd, |ev| {
+        if ev["event"] == "video" && clip.is_none() {
+            clip = Some(ev.clone());
+        }
+        if ev["event"] == "progress" && ev["message"].as_str().is_some_and(|m| m.starts_with("step ")) {
+            step += 1;
+            mon.media_step(job, step, steps);
+        }
+    }).await;
+    if let Err(e) = s.media.call(json!({"op": "unload"}), |_| {}).await {
+        tracing::warn!("the media engine did not unload: {e:#}");
+    }
+    let v = match (res, clip) {
+        (Ok(_), Some(v)) => v,
+        (Ok(_), None) => {
+            mon.media_end(job, "error", "no video returned");
+            return error(StatusCode::BAD_GATEWAY, "video_error", "the media engine returned no video");
+        }
+        (Err(e), _) => {
+            mon.media_end(job, "error", &format!("{e:#}"));
+            return error(StatusCode::BAD_GATEWAY, "video_error", format!("{e:#}"));
+        }
+    };
+    let mut file_id = Value::Null;
+    if let Ok(bytes) = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or(""))
+    } {
+        if let Some(id) = mon.media_file_add(job, "mp4", bytes) {
+            if let (Some(o), Some(l)) = (crate::media_files::owner_of(&s, &headers), crate::media_files::FILES.get()) {
+                l.own(&id, &o);
+            }
+            file_id = json!(id);
+        }
+    }
+    mon.media_end(job, "stop", &format!("{}x{}, {} frames at {} fps", v["width"], v["height"], v["frames"], v["fps"]));
+    Json(json!({"created": crate::now(), "data": [{"b64": v["data"], "format": "mp4", "seed": seed, "file_id": file_id}],
+                "size": format!("{}x{}", v["width"], v["height"]), "frames": v["frames"], "fps": v["fps"], "clips": 1,
+                "strata": {"seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "steps": steps, "model": model,
+                           "engine": "am2strata-media (Rust, candle)"}})).into_response()
+}
+
 /// The longest chained video: 10 minutes at 24 fps.
 pub const MAX_CHAIN_FRAMES: u64 = 14_400;
 

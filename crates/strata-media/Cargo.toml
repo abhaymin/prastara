@@ -77,6 +77,10 @@ path = "src/bin/am2strata-maya2.rs"
 name = "am2strata-textgate"
 path = "src/bin/am2strata-textgate.rs"
 
+[[bin]]
+name = "am2strata-wan-gguf"
+path = "src/bin/am2strata-wan-gguf.rs"
+
 [workspace]
 members = ["."]
 

@@ -8,6 +8,7 @@
 //!                                                         <- {"event":"image","index":0,"width":..,"height":..,"png":"<base64>"}
 //!                                                         <- {"event":"video","format":"mp4","frames":..,"fps":..,"data":"<base64>"}
 //!                                                         <- {"event":"done","ms":...}
+//!   -> {"op":"animate","image","video","prompt",...}      <- {"event":"progress"} ... {"event":"video"} (Wan-Animate-2)
 //!   -> {"op":"unload"}                                    <- {"event":"unloaded"}
 //!   -> {"op":"list"}                                      <- {"event":"models","models":[{name,kind,family,...}]}
 //!   -> {"op":"accept_license","id":"qwen-research"}       <- {"event":"accepted","id":...}  (the user agreed, in the app)
@@ -1168,6 +1169,80 @@ fn chain(st: &mut State, req: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Wan-Animate-2: {"op": "animate", "image": <base64 PNG/JPEG of the character>, "video": <base64 MP4 of the motion>
+/// (or "video_path"), "prompt": <what the picture shows>, "prompt_ref"?, "negative"?, "frames"? (4n+1, <= 81, default
+/// 81), "fps"? (16), "steps"? (10), "shift"? (5), "guidance"? (1; >1 adds an unconditional pass), "seed"?, "area"?
+/// (pixels, default 832*480; the output keeps the picture's aspect), "base"? (true: the base weights' score bias)}
+/// -> {"event": "progress", "message"}... then {"event": "video", ...} and {"event": "done"}, as "chain" gives.
+fn animate(st: &mut State, cmd: &Value) -> Result<()> {
+    use base64::Engine as _;
+    let t0 = std::time::Instant::now();
+    // the DiT takes most of the card: nothing else stays loaded
+    if let Some(mut e) = st.engine.take() {
+        e.unload();
+    }
+    st.model = None;
+    st.drop_audio();
+    st.song = None;
+    let home = mold_home().ok_or_else(|| anyhow!("no MOLD_HOME"))?;
+    let models = home.join("models");
+    let dir = models.join("wan-animate2-14b");
+    let pick = |name: &str| -> Result<std::path::PathBuf> {
+        let p = dir.join(name);
+        if p.exists() { Ok(p) } else { Err(anyhow!("{} is missing (Wan-Animate-2 is not installed)", p.display())) }
+    };
+    let gguf = cmd["weights"].as_str().unwrap_or("wan-animate2-14b-distill-q5k.gguf");
+    let shared = models.join("shared").join("wan");
+    let paths = mold_inference::wan::animate2::Animate2Paths {
+        transformer: pick(gguf)?,
+        umt5: vec![shared.join("split_files/text_encoders/umt5_xxl_fp16.safetensors")],
+        tokenizer: shared.join("tokenizer.json"),
+        vae: shared.join("split_files/vae/wan_2.1_vae.safetensors"),
+        clip: pick("clip_vision_h.safetensors")?,
+    };
+    let b64 = |v: &Value, what: &str| -> Result<Vec<u8>> {
+        let raw = v.as_str().ok_or_else(|| anyhow!("{what} is required"))?;
+        let raw = raw.split_once(";base64,").map(|(_, b)| b).unwrap_or(raw);
+        base64::engine::general_purpose::STANDARD.decode(raw.trim()).with_context(|| format!("{what}: base64"))
+    };
+    let image = b64(&cmd["image"], "image")?;
+    let tmp;
+    let video = match cmd["video_path"].as_str() {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let bytes = b64(&cmd["video"], "video")?;
+            tmp = std::env::temp_dir().join(format!("am2strata-animate-{}.mp4", std::process::id()));
+            std::fs::write(&tmp, bytes)?;
+            tmp.clone()
+        }
+    };
+    let prompt = cmd["prompt"].as_str().unwrap_or("").to_string();
+    let mut req = mold_inference::wan::animate2::Animate2Request::defaults(image, video.clone(), prompt);
+    req.prompt_ref = cmd["prompt_ref"].as_str().map(str::to_string);
+    req.negative = cmd["negative"].as_str().map(str::to_string);
+    if let Some(v) = cmd["frames"].as_u64() { req.frames = v as usize; }
+    if let Some(v) = cmd["fps"].as_u64() { req.fps = v as u32; }
+    if let Some(v) = cmd["steps"].as_u64() { req.steps = v as usize; }
+    if let Some(v) = cmd["shift"].as_f64() { req.shift = v; }
+    if let Some(v) = cmd["guidance"].as_f64() { req.guidance = v; }
+    if let Some(v) = cmd["area"].as_u64() { req.area = v as u32; }
+    req.seed = cmd["seed"].as_u64().unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0));
+    req.distilled = !cmd["base"].as_bool().unwrap_or(false);
+    let gpu = cmd["gpu"].as_u64().unwrap_or(0) as usize;
+    let result = mold_inference::wan::animate2::run(&paths, &req, gpu, &mut |m: &str| {
+        emit(json!({"event": "progress", "message": m}));
+    });
+    if cmd["video_path"].as_str().is_none() {
+        let _ = std::fs::remove_file(&video);
+    }
+    let out = result?;
+    let enc = mold_inference::chain::encode::encode_chain_frames(&out.frames, out.fps, mold_core::OutputFormat::Mp4, None)?;
+    emit(json!({"event": "video", "format": "mp4", "width": out.width, "height": out.height, "frames": out.frames.len(),
+                "fps": out.fps, "clips": 1, "data": base64::engine::general_purpose::STANDARD.encode(&enc.bytes)}));
+    emit(json!({"event": "done", "ms": t0.elapsed().as_millis() as u64, "seed": req.seed}));
+    Ok(())
+}
+
 // --------------------------------------------------------------- video (A14): MP4/H.264 in Rust, no ffmpeg
 
 /// A length-prefixed sample payload back into its individual (raw) NAL payloads, each one carrying its own length.
@@ -1421,6 +1496,7 @@ fn main() {
                 }
                 "generate" => generate(&mut st, cmd.get("request").unwrap_or(&Value::Null))?,
                 "chain" => chain(&mut st, cmd.get("request").unwrap_or(&Value::Null))?,
+                "animate" => animate(&mut st, &cmd)?,
                 "unload" => {
                     if let Some(mut e) = st.engine.take() {
                         e.unload();

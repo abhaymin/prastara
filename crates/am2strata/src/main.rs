@@ -720,6 +720,7 @@ async fn main() -> Result<()> {
         .route("/v1/images/generations", post(image_gen::generations))
         .route("/v1/images/edits", post(image_gen::edits))
         .route("/v1/videos/generations", post(image_gen::video_generations))
+        .route("/v1/videos/animate", post(image_gen::video_animate))
         .route("/v1/audio/transcriptions", post(audio_api::transcriptions))
         .route("/v1/audio/translations", post(audio_api::translations))
         .route("/v1/audio/speech", post(audio_api::speech))

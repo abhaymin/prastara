@@ -109,9 +109,24 @@ impl WanRope {
         width: usize,
         device: &Device,
     ) -> Result<(Tensor, Tensor)> {
+        self.freqs_offset(frames, height, width, [0, 0, 0], device)
+    }
+
+    /// [`Self::freqs`] with every axis position shifted by `offset`
+    /// (am2Strata, Wan-Animate-2: the driving video's tokens sit one frame
+    /// later and one grid-width to the right of the generated clip's,
+    /// `wan_animate_2_model.py` `rope_params(..., offset=refer_offset_*)`).
+    pub fn freqs_offset(
+        &self,
+        frames: usize,
+        height: usize,
+        width: usize,
+        offset: [usize; 3],
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
         for (axis, len) in ["frames", "height", "width"]
             .iter()
-            .zip([frames, height, width])
+            .zip([frames + offset[0], height + offset[1], width + offset[2]])
         {
             if len > self.max_seq_len {
                 bail!(
@@ -128,7 +143,10 @@ impl WanRope {
         for f in 0..frames {
             for h in 0..height {
                 for w in 0..width {
-                    for (axis, pos) in [f, h, w].into_iter().enumerate() {
+                    for (axis, pos) in [f + offset[0], h + offset[1], w + offset[2]]
+                        .into_iter()
+                        .enumerate()
+                    {
                         let half = halves[axis];
                         let start = pos * half;
                         let slice = start..start + half;

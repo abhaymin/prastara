@@ -33,3 +33,23 @@ with `device mismatch in add, lhs: Cpu, rhs: Cuda { gpu_id: 0 }` after the whole
 
 **Remove it** when upstream mold fixes `WanVideoVae::decode_tiled` and strata-media moves to that revision: delete
 this folder and the `[patch."https://github.com/utensils/mold.git"]` section, then run `cargo update -p mold-ai-inference`.
+
+## Wan-Animate-2 (am2Strata addition, 2026-12-14)
+
+A port of [Wan-Video/Wan-Animate-2](https://github.com/Wan-Video/Wan-Animate-2) (Apache-2.0): a reference picture
+moved the way the person in a driving video moves. Not in upstream mold; nothing in mold's own paths changes behaviour.
+
+- `wan/model/rope.rs`: `freqs()` now calls a new `freqs_offset(frames, height, width, offset, device)`; with offset
+  `[0, 0, 0]` it gives exactly the old table. The driving stream's tokens sit at `(t+1, h, w + grid_w)`.
+- `wan/model/transformer/animate2.rs` (new, a child module so it reuses the private Wan blocks): the CLIP branch
+  (`k_img`, `v_img`, `norm_k_img`, `img_emb`), one reference pass that caches every block's keys and values in host
+  RAM, and the in-context attention (generated frame f also sees driving frame f-1, with the distilled release's
+  -1.3 score bias on generated latent frame 1, done as 8 extra head channels so it stays one plain attention call).
+  A unit test checks it against an explicit mask built the way upstream builds it.
+- `wan/animate2.rs` (new, `pub`): the pipeline, one clip of up to 81 frames: letterbox, CLIP-ViT-H penultimate
+  states, UMT5, Wan 2.1 VAE, reference pass, DPM++ (mold's `FlowDpmPp`), decode, crop.
+- `encoders/openclip_vision.rs`: `visual_projection` is optional (Wan's `CLIPVisionModel` export has none) and
+  `penultimate()` returns `hidden_states[-2]`.
+
+Weights: `am2strata-wan-gguf` (strata-media) writes the GGUF from the BF16 safetensors. **Remove it** only if upstream
+mold gains its own Animate-2 support; nothing else depends on it.

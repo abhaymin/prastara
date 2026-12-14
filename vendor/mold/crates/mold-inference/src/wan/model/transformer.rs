@@ -1965,6 +1965,9 @@ impl WanTransformer {
     }
 }
 
+/// Wan-Animate-2 (am2Strata addition).
+pub(crate) mod animate2;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -373,7 +373,9 @@ pub(crate) struct OpenClipVisionTower {
     pre_layrnorm: LayerNorm,
     layers: Vec<EncoderLayer>,
     post_layernorm: LayerNorm,
-    visual_projection: Linear,
+    /// `None` for a `CLIPVisionModel` export (no projection head), which is
+    /// how Wan's image encoder ships (am2Strata).
+    visual_projection: Option<Linear>,
     config: OpenClipVisionConfig,
     device: Device,
     dtype: DType,
@@ -428,17 +430,52 @@ impl OpenClipVisionTower {
             layers,
             post_layernorm: layer_norm(config.embed_dim, vision.pp("post_layernorm"))?,
             // `:1108` — `nn.Linear(hidden_size, projection_dim, bias=False)`.
-            visual_projection: Linear::new(
-                vb.get(
-                    (config.projection_dim, config.embed_dim),
-                    "visual_projection.weight",
-                )?,
-                None,
-            ),
+            visual_projection: if vb.contains_tensor("visual_projection.weight") {
+                Some(Linear::new(
+                    vb.get(
+                        (config.projection_dim, config.embed_dim),
+                        "visual_projection.weight",
+                    )?,
+                    None,
+                ))
+            } else {
+                None
+            },
             config,
             device: device.clone(),
             dtype,
         })
+    }
+
+    /// [`Self::from_installed`] for a projection-less `CLIPVisionModel` export
+    /// (Wan's `image_encoder`). Only [`Self::penultimate`] is available.
+    pub(crate) fn from_installed_vision_only<P: AsRef<std::path::Path>>(
+        paths: &[P],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::from_installed(paths, dtype, device)
+    }
+
+    /// `hidden_states[-2]` only, `[batch, 257, 1280]`: runs the first
+    /// `num_hidden_layers - 1` layers and stops (what Wan's `clip.visual(...,
+    /// use_31_block=True)` returns). `pixels` as for [`Self::forward`].
+    pub(crate) fn penultimate(&self, pixels: &Tensor) -> Result<Tensor> {
+        let edge = self.config.image_size;
+        let (_, channels, height, width) = pixels.dims4()?;
+        ensure!(
+            channels == 3 && height == edge && width == edge,
+            "CLIP-ViT-H-14 expects [batch, 3, {edge}, {edge}]"
+        );
+        let pixels = pixels.to_dtype(self.dtype)?.to_device(&self.device)?;
+        let mut hidden = self
+            .pre_layrnorm
+            .forward(&self.embeddings.forward(&pixels)?)?;
+        let keep = self.config.num_hidden_layers - 1;
+        for layer in self.layers.iter().take(keep) {
+            hidden = layer.forward(&hidden)?;
+        }
+        Ok(hidden)
     }
 
     pub(crate) fn config(&self) -> &OpenClipVisionConfig {
@@ -499,7 +536,11 @@ impl OpenClipVisionTower {
         // per-token, so normalizing the whole sequence first would agree; this
         // way the final norm runs on one token instead of 257.
         let pooled = self.post_layernorm.forward(&hidden.i((.., 0, ..))?)?;
-        let image_embeds = self.visual_projection.forward(&pooled)?;
+        let image_embeds = self
+            .visual_projection
+            .as_ref()
+            .context("this CLIP export has no visual_projection; use penultimate()")?
+            .forward(&pooled)?;
 
         Ok(OpenClipVisionOutput {
             image_embeds,

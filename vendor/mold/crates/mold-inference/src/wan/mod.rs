@@ -6,6 +6,8 @@
 //! <https://github.com/Wan-Video/Wan2.1> and <https://github.com/Wan-Video/Wan2.2>
 //! (cloned under gitignored `tmp/`).
 
+/// Wan-Animate-2: a reference picture moved by a driving video (am2Strata addition).
+pub mod animate2;
 pub(crate) mod backend;
 pub mod block_offload;
 pub(crate) mod conditioning;
