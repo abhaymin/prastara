@@ -904,27 +904,38 @@ fn chrono_now() -> u64 {
 /// `image_url` (a string or {"url": ...}), as base64 or a data URL. A web address is refused: send the image itself.
 /// -> its base64 (PNG or JPEG), checked.
 fn starting_image(req: &Value) -> Result<Option<String>, String> {
+    image_field(req, &["image", "input_reference", "image_url"], "image")
+}
+
+/// The closing picture of a first-and-last-frame clip ("last_image" or "end_image"): the clip ends on it.
+fn closing_image(req: &Value) -> Result<Option<String>, String> {
+    image_field(req, &["last_image", "end_image"], "last_image")
+}
+
+/// A picture from the first of `keys` the request carries (base64, a data URL, or {"url": ...}), checked to be a PNG
+/// or JPEG of at most 20 MB, as plain base64. `label` names it in errors.
+fn image_field(req: &Value, keys: &[&str], label: &str) -> Result<Option<String>, String> {
     let pick = |v: &Value| -> Option<String> {
         v.as_str().map(str::to_string)
             .or_else(|| v["url"].as_str().map(str::to_string))
             .or_else(|| v["image_url"].as_str().map(str::to_string))
             .or_else(|| v["image_url"]["url"].as_str().map(str::to_string))
     };
-    let Some(raw) = ["image", "input_reference", "image_url"].iter().find_map(|k| pick(&req[*k])) else { return Ok(None) };
+    let Some(raw) = keys.iter().find_map(|k| pick(&req[*k])) else { return Ok(None) };
     let raw = raw.trim();
     if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Err("image: send the image itself (base64 or a data: URL); the server does not fetch web addresses".into());
+        return Err(format!("{label}: send the image itself (base64 or a data: URL); the server does not fetch web addresses"));
     }
     let b64 = raw.split_once(";base64,").map(|(_, b)| b).unwrap_or(raw);
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "image: not valid base64".to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| format!("{label}: not valid base64"))?;
     if bytes.len() > 20 << 20 {
-        return Err("image: at most 20 MB".into());
+        return Err(format!("{label}: at most 20 MB"));
     }
     let png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
     let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
     if !png && !jpeg {
-        return Err("image: a PNG or JPEG".into());
+        return Err(format!("{label}: a PNG or JPEG"));
     }
     Ok(Some(base64::engine::general_purpose::STANDARD.encode(&bytes)))
 }
@@ -998,6 +1009,15 @@ async fn video_generations_now(State(s): State<AppState>, headers: HeaderMap, Js
         Ok(x) => x,
         Err(e) => return bad(e),
     };
+    // a closing picture: the clip goes from "image" to "last_image" (Wan's first-and-last-frame), for a seamless cut
+    // between two shots. One clip only, and the starting picture is needed too.
+    let last = match closing_image(&req) {
+        Ok(x) => x,
+        Err(e) => return bad(e),
+    };
+    if last.is_some() && start.is_none() {
+        return bad("last_image needs \"image\" too: the clip goes from the first picture to the last");
+    }
     let takes_image = |x: &Value| x["continues"] != false && !x["family"].as_str().unwrap_or("").starts_with("ltx-video");
     if start.is_some() && m["kind"] == "video" && !takes_image(&m) {
         let other = list["models"].as_array().and_then(|a| a.iter()
@@ -1103,6 +1123,24 @@ async fn video_generations_now(State(s): State<AppState>, headers: HeaderMap, Js
     let mut r = r;
     if let Some(b) = &start {
         r["source_image"] = json!(b);
+    }
+    if let Some(l) = &last {
+        if !m["family"].as_str().unwrap_or("").starts_with("wan") {
+            return bad(format!("last_image: {model} cannot end on a picture; a Wan model can (wan22-ti2v-5b, wan22-i2v-a14b)"));
+        }
+        let long = req["total_frames"].as_u64().or(req["seconds"].as_f64().map(|x| (x * fps as f64).round() as u64)).is_some_and(|t| t > frames)
+            || stages.len() > 1 || stage_frames > frames;
+        if long {
+            return bad("last_image is for one clip; for a longer video, make each clip with its own first and last picture");
+        }
+        if frames < 9 {
+            return bad("last_image needs a clip of at least 9 frames");
+        }
+        // mold takes the pair as keyframes 0 and frames-1, and the first frame from them, not from source_image
+        if let Some(o) = r.as_object_mut() {
+            o.remove("source_image");
+        }
+        r["keyframes"] = json!([{"frame": 0, "image": start.clone().unwrap_or_default()}, {"frame": frames - 1, "image": l}]);
     }
     // longer than one clip: a chain of clips. The carry between clips is the family's: Wan continues from the last
     // frame alone (mold's WAN_HANDOFF_DUPLICATED_FRAMES), LTX from a 17-frame motion tail

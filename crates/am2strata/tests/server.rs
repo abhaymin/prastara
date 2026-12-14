@@ -3092,6 +3092,28 @@ fn a_video_starts_from_an_image() {
     assert_eq!(c, 400);
 }
 
+/// First and last frame: "image" plus "last_image" on a Wan model becomes mold's two keyframes (frame 0 and the
+/// clip's last frame) with no source image; without "image", on a chain, or on a non-Wan model it is refused.
+#[test]
+fn a_video_goes_from_a_first_to_a_last_image() {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 0]);
+    let jpg = base64::engine::general_purpose::STANDARD.encode([0xFFu8, 0xD8, 0xFF, 0xE0, 0, 0]);
+    let s = Server::start(&[Model::default()], &[ids("ok")], json!({}));
+    let (c, r) = s.post("/v1/videos/generations", &json!({"prompt": "snow", "frames": 33, "image": png, "last_image": format!("data:image/jpeg;base64,{jpg}")}));
+    assert_eq!(c, 200, "{r}");
+    let rec = std::fs::read_to_string(s.dir.join("media-record.txt")).unwrap();
+    let g = rec.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["op"] == "generate").last().unwrap();
+    assert!(g["request"].get("source_image").is_none(), "the first frame comes from the keyframes: {g}");
+    assert_eq!(g["request"]["keyframes"], json!([{"frame": 0, "image": png}, {"frame": 32, "image": jpg}]), "{g}");
+    let (c, e) = s.post("/v1/videos/generations", &json!({"prompt": "snow", "frames": 33, "last_image": jpg}));
+    assert_eq!(c, 400, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("needs \"image\""), "{e}");
+    let (c, e) = s.post("/v1/videos/generations", &json!({"prompt": "snow", "frames": 81, "seconds": 10, "image": png, "last_image": jpg}));
+    assert_eq!(c, 400, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("one clip"), "{e}");
+}
+
 /// Qwen Image's VAE decode runs out of graphics memory from about a megapixel on a 16 GB card: a big picture decodes on
 /// the CPU from the start, and a smaller one that still runs out is made again with the decode on the CPU, said so in
 /// the answer; an error is logged and told plainly.
