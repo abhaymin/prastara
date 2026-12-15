@@ -53,3 +53,8 @@ moved the way the person in a driving video moves. Not in upstream mold; nothing
 
 Weights: `am2strata-wan-gguf` (strata-media) writes the GGUF from the BF16 safetensors. **Remove it** only if upstream
 mold gains its own Animate-2 support; nothing else depends on it.
+
+Animate-2 fixes (2026-12-15): the driving clip is padded up to 4n+1 by playing its tail back (upstream
+`zigzag_padding`) and the padding is trimmed after decode, instead of cutting the last frames; the distilled
+model is sampled with flow Euler (its README), the base with DPM++. `examples/wan21_vae_roundtrip.rs` and
+`animate2::vae_roundtrip` encode/decode real frames on the CPU to check the VAE adds no temporal stutter (it does not).

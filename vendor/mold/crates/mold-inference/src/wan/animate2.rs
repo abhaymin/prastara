@@ -23,7 +23,7 @@ use crate::engine::seeded_randn;
 use crate::wan::model::transformer::animate2::{Animate2Config, Animate2Transformer};
 use crate::wan::model::transformer::WanTransformerConfig;
 use crate::wan::model::vae::{WanVaeConfig, WanVideoVae};
-use crate::wan::sampler::{FlowDpmPp, WanSchedule, WanScheduleConfig};
+use crate::wan::sampler::{FlowDpmPp, FlowEuler, WanSchedule, WanScheduleConfig, WanSolver};
 use crate::wan::text::umt5::WanTextEncoder;
 
 /// Default driving-stream prompt (upstream: "the person in the video is moving,
@@ -149,6 +149,33 @@ pub fn four_n_plus_one(n: usize) -> usize {
         return 5;
     }
     ((n - 1) / 4) * 4 + 1
+}
+
+/// Smallest 4n+1 not below `n` (at least 5).
+pub fn pad_four_n_plus_one(n: usize) -> usize {
+    if n <= 5 {
+        return 5;
+    }
+    (n - 1).div_ceil(4) * 4 + 1
+}
+
+/// Upstream `zigzag_padding`: walk `items` forward, bounce at each end, until
+/// `len` entries.
+pub fn zigzag(items: &[usize], len: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(len);
+    if items.len() == 1 {
+        out.resize(len, items[0]);
+        return out;
+    }
+    let (mut i, mut back) = (0usize, false);
+    while out.len() < len {
+        out.push(items[i]);
+        if back { i -= 1 } else { i += 1 }
+        if i == 0 || i == items.len() - 1 {
+            back = !back;
+        }
+    }
+    out
 }
 
 /// RGB frames to `[1, 3, F, H, W]` in [-1, 1].
@@ -279,12 +306,16 @@ pub fn run(
     }
     let source_fps = f64::from(meta.fps.max(1));
     let available = ((source.len() as f64) / source_fps * req.fps as f64).floor() as usize;
-    let frames = four_n_plus_one(req.frames.min(81).min(available.max(5)));
-    let idx = frame_indices(source.len(), source_fps, frames, req.fps as f64);
+    // Real frames to keep, then padded UP to 4n+1 by playing the tail back
+    // (upstream `zigzag_padding`) instead of cutting it: the last gesture of a
+    // clip is often the point of it. The padded frames are dropped after decode.
+    let real = req.frames.min(81).min(available).max(1);
+    let frames = pad_four_n_plus_one(real);
+    let idx = zigzag(&frame_indices(source.len(), source_fps, real, req.fps as f64), frames);
     let driving: Vec<RgbImage> = idx.iter().map(|&i| letterbox(&source[i], width, height).0).collect();
     drop(source);
     progress(&format!(
-        "Wan-Animate-2: {width}x{height}, {frames} frames at {} fps, {} steps, guidance {}, seed {}",
+        "Wan-Animate-2: {width}x{height}, {real} frames (run as {frames}) at {} fps, {} steps, guidance {}, seed {}",
         req.fps, req.steps, req.guidance, req.seed
     ));
 
@@ -421,7 +452,13 @@ pub fn run(
 
     let schedule = WanSchedule::dpmpp(WanScheduleConfig::new(req.steps, req.shift))?;
     let timesteps = schedule.timesteps.clone();
-    let mut solver = FlowDpmPp::new(schedule);
+    // The distilled release is sampled with flow Euler (its README:
+    // `flow_solver="euler"`); the base model with DPM++ on the same grid.
+    let mut solver = if req.distilled {
+        WanSolver::Euler(FlowEuler::new(schedule))
+    } else {
+        WanSolver::DpmPp(FlowDpmPp::new(schedule))
+    };
     let mut latents = seeded_randn(req.seed, &[1, 16, lat_t, lat_h, lat_w], &device, DType::F32)?;
     let probe = Tensor::cat(&[latents.to_dtype(dtype)?, y.clone()], 1)?;
     let rope = model.rope_freqs_for(&probe)?;
@@ -454,7 +491,7 @@ pub fn run(
     let bytes = ((video.to_dtype(DType::F32)?.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?
         .to_dtype(DType::U8)?
         .i(0)?;
-    for index in 0..bytes.dim(1)? {
+    for index in 0..bytes.dim(1)?.min(real) {
         let frame = bytes.i((.., index, .., ..))?.contiguous()?.permute((1, 2, 0))?;
         let data: Vec<u8> = frame.flatten_all()?.to_vec1()?;
         let rgb = RgbImage::from_raw(width, height, data).ok_or_else(|| anyhow!("frame {index}"))?;
@@ -502,6 +539,26 @@ mod tests {
         assert_eq!(four_n_plus_one(81), 81);
         assert_eq!(four_n_plus_one(80), 77);
         assert_eq!(four_n_plus_one(3), 5);
+        assert_eq!(pad_four_n_plus_one(80), 81);
+        assert_eq!(pad_four_n_plus_one(77), 77);
+        assert_eq!(zigzag(&[0, 1, 2, 3], 9), vec![0, 1, 2, 3, 2, 1, 0, 1, 2]);
         assert_eq!(frame_indices(60, 30.0, 4, 16.0), vec![0, 2, 4, 6]);
     }
+}
+
+/// Encode then decode real frames through the Wan 2.1 VAE (a diagnostic: does
+/// the decoder itself add temporal stutter?). Frames must be 4k+1, sides /16.
+pub fn vae_roundtrip(vae_path: &std::path::Path, frames: &[RgbImage], device: &Device, dtype: DType) -> Result<Vec<RgbImage>> {
+    let (w, h) = frames[0].dimensions();
+    let vae = WanVideoVae::from_safetensors(vae_path, WanVaeConfig::v2_1(), device, dtype)?;
+    let lat = vae.encode(&frames_to_tensor(frames, device, dtype)?)?;
+    let video = vae.decode(&lat)?;
+    let bytes = ((video.to_dtype(DType::F32)?.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?.to_dtype(DType::U8)?.i(0)?;
+    let mut out = Vec::new();
+    for i in 0..bytes.dim(1)? {
+        let f = bytes.i((.., i, .., ..))?.contiguous()?.permute((1, 2, 0))?;
+        let data: Vec<u8> = f.flatten_all()?.to_vec1()?;
+        out.push(RgbImage::from_raw(w, h, data).ok_or_else(|| anyhow!("frame {i}"))?);
+    }
+    Ok(out)
 }
