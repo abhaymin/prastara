@@ -1,7 +1,7 @@
-//! Per-block recompute and the GPU devices: both must give the plain CPU backward pass's loss and gradients.
+//! Gradient checkpointing and the GPU devices: both must give the plain CPU backward pass's loss and gradients.
 //! The GPU half runs only in a build with `--features metal` (or `cuda`) on a machine that has that GPU.
 
-use candle_core::{Device, Tensor};
+use candle_core::{Device, Tensor, Var};
 use strata_workshop::model::{BaseDtype, Ctx, LlamaModel, LoraSpec, Target};
 use strata_workshop::testmodel::{write_chat_model, TinyLlama};
 
@@ -16,9 +16,23 @@ fn model_dir() -> tempfile_dir::Dir {
     d
 }
 
-/// Loss and every adapter gradient, plain or recomputed, on `dev`.
-fn run(dir: &std::path::Path, dev: &Device, dtype: BaseDtype, recompute: bool, head_rows: usize, train_layers: Option<usize>) -> (f64, Vec<(String, Vec<f32>)>) {
+/// The loss and each variable's gradient, with checkpointing's own gradients added to the graph's.
+fn loss_and_grads(model: &LlamaModel, h: &Tensor, tokens: &[u32], supervised: &[bool], ctx: &Ctx, vars: &[Var]) -> (f64, Vec<Option<Tensor>>) {
+    let loss = model.loss_from_hidden(h, tokens, supervised, ctx).unwrap();
+    let store = loss.backward().unwrap();
+    let extra = model.take_checkpoint_grads();
+    let grads = vars.iter().map(|v| {
+        let id = v.as_tensor().id();
+        store.get(v).cloned().into_iter().chain(extra.iter().filter(|(x, _)| x.as_tensor().id() == id).map(|(_, g)| g.clone()))
+            .reduce(|a, b| (a + b).unwrap())
+    }).collect();
+    (loss.to_scalar::<f32>().unwrap() as f64, grads)
+}
+
+/// Loss and every adapter gradient, plain or checkpointed, on `dev`.
+fn run(dir: &std::path::Path, dev: &Device, dtype: BaseDtype, recompute: bool, train_layers: Option<usize>) -> (f64, Vec<(String, Vec<f32>)>) {
     let mut model = LlamaModel::load(dir, dtype, dev).unwrap();
+    model.set_checkpointing(recompute);
     // dropout on: the recomputed blocks must draw the very same masks
     model.add_lora(&LoraSpec { r: 4, alpha: 8.0, dropout: 0.1, use_rslora: false, targets: Target::ALL.to_vec(), train_layers, seed: 7 }).unwrap();
     for (name, var) in model.lora_vars() {
@@ -33,13 +47,7 @@ fn run(dir: &std::path::Path, dev: &Device, dtype: BaseDtype, recompute: bool, h
     let (names, vars): (Vec<String>, Vec<_>) = model.lora_vars().into_iter().unzip();
     let h = model.lower(&tokens).unwrap();
     let ctx = Ctx::train(1234);
-    let (loss, grads) = if recompute {
-        model.loss_and_grads_recompute(&h, &tokens, &supervised, &ctx, &vars, head_rows).unwrap()
-    } else {
-        let loss = model.loss_from_hidden(&h, &tokens, &supervised, &ctx).unwrap();
-        let store = loss.backward().unwrap();
-        (loss.to_scalar::<f32>().unwrap() as f64, vars.iter().map(|v| store.get(v).cloned()).collect())
-    };
+    let (loss, grads) = loss_and_grads(&model, &h, &tokens, &supervised, &ctx, &vars);
     let g = names.into_iter().zip(grads)
         .map(|(n, g)| (n.clone(), g.unwrap_or_else(|| panic!("{n}: no gradient")).to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()))
         .collect();
@@ -60,9 +68,8 @@ fn worst(a: &[(String, Vec<f32>)], b: &[(String, Vec<f32>)]) -> f32 {
 fn recompute_gives_the_plain_backward_pass() {
     let d = model_dir();
     for train_layers in [None, Some(2)] {
-        let (l0, g0) = run(d.path(), &Device::Cpu, BaseDtype::F32, false, 0, train_layers);
-        // head rows 7: the 34 scored rows split unevenly
-        let (l1, g1) = run(d.path(), &Device::Cpu, BaseDtype::F32, true, 7, train_layers);
+        let (l0, g0) = run(d.path(), &Device::Cpu, BaseDtype::F32, false, train_layers);
+        let (l1, g1) = run(d.path(), &Device::Cpu, BaseDtype::F32, true, train_layers);
         let w = worst(&g0, &g1);
         println!("train_layers {train_layers:?}: loss {l0:.6} vs {l1:.6}; gradients differ by {w:.2e} of their largest value");
         assert!((l0 - l1).abs() < 1e-5, "loss {l0} vs {l1}");
@@ -81,10 +88,6 @@ fn gpu_named() -> Option<(&'static str, Device)> {
     }
 }
 
-fn gpu() -> Option<Device> {
-    gpu_named().map(|(_, d)| d)
-}
-
 #[test]
 fn the_gpu_trains_like_the_cpu() {
     let Some((name, dev)) = gpu_named() else {
@@ -93,8 +96,8 @@ fn the_gpu_trains_like_the_cpu() {
     };
     let d = model_dir();
     for (dtype, recompute) in [(BaseDtype::F32, false), (BaseDtype::F32, true), (BaseDtype::BF16, true)] {
-        let (l0, g0) = run(d.path(), &Device::Cpu, dtype, recompute, 16, None);
-        let (l1, g1) = run(d.path(), &dev, dtype, recompute, 16, None);
+        let (l0, g0) = run(d.path(), &Device::Cpu, dtype, recompute, None);
+        let (l1, g1) = run(d.path(), &dev, dtype, recompute, None);
         let w = worst(&g0, &g1);
         println!("{dtype:?} recompute {recompute}: CPU loss {l0:.6}, {name} {l1:.6}; gradients differ by {w:.2e} of their largest value");
         assert!((l0 - l1).abs() < 1e-3, "loss {l0} vs {l1}");
@@ -142,6 +145,7 @@ fn step_time_cpu_against_gpu() {
     for (label, dev) in devs {
         for recompute in [false, true] {
             let mut model = LlamaModel::load(d.path(), BaseDtype::BF16, &dev).unwrap();
+            model.set_checkpointing(recompute);
             model.add_lora(&LoraSpec { r: 16, alpha: 32.0, dropout, use_rslora: false, targets: Target::ALL.to_vec(), train_layers: None, seed: 1 }).unwrap();
             let vars: Vec<_> = model.lora_vars().into_iter().map(|(_, v)| v).collect();
             let h = model.lower(&tokens).unwrap();
@@ -149,12 +153,7 @@ fn step_time_cpu_against_gpu() {
             for i in 0..4 {
                 let t = std::time::Instant::now();
                 let ctx = Ctx::train(i);
-                let g = if recompute {
-                    model.loss_and_grads_recompute(&h, &tokens, &supervised, &ctx, &vars, 256).unwrap().1
-                } else {
-                    let s = model.loss_from_hidden(&h, &tokens, &supervised, &ctx).unwrap().backward().unwrap();
-                    vars.iter().map(|v| s.get(v).cloned()).collect()
-                };
+                let g = loss_and_grads(&model, &h, &tokens, &supervised, &ctx, &vars).1;
                 // wait for the GPU: read one value back
                 let _ = g[0].as_ref().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
                 times.push(t.elapsed().as_secs_f64());

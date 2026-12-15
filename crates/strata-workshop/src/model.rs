@@ -30,8 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use candle_core::backend::BackendStorage;
-use candle_core::{CpuStorage, CudaStorage, CustomOp1, DType, Device, Layout, MetalStorage, Shape, Storage, Tensor, Var, D};
+use candle_core::{CpuStorage, CustomOp1, CustomOp3, DType, Device, Layout, Shape, Tensor, Var, D};
 use serde_json::Value;
 
 /// The decoder families this forward pass covers (each checked against transformers).
@@ -70,6 +69,109 @@ pub struct ModelConfig {
     pub rope_theta: f64,
     pub max_position_embeddings: usize,
     pub tie_word_embeddings: bool,
+    /// Avarta: blocks `start..end` run `passes` times with the same weights (`"prastara_loop"` in config.json)
+    pub loop_: Option<LoopSpec>,
+    /// YaRN position scaling (`rope_scaling` / `rope_parameters` with `rope_type: yarn`)
+    pub yarn: Option<Yarn>,
+    /// the window of the sliding-attention layers (`sliding_window`), with `layer_types` naming which layers slide
+    pub sliding_window: Option<usize>,
+    /// per layer: true for `sliding_attention` (empty: every layer attends to everything)
+    pub layer_sliding: Vec<bool>,
+}
+
+/// YaRN (transformers' `_compute_yarn_parameters`): rotary frequencies past the original length are interpolated
+/// by `factor`, the fast ones kept, a linear ramp between `beta_fast` and `beta_slow` rotations; cos and sin are
+/// scaled by `attention_factor` (0.1 ln(factor) + 1 unless given).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarn {
+    pub factor: f64,
+    pub original_max_position_embeddings: usize,
+    pub beta_fast: f64,
+    pub beta_slow: f64,
+    pub attention_factor: f64,
+    pub truncate: bool,
+}
+
+impl Yarn {
+    pub fn new(factor: f64, original: usize) -> Yarn {
+        Yarn { factor, original_max_position_embeddings: original, beta_fast: 32.0, beta_slow: 1.0,
+               attention_factor: if factor <= 1.0 { 1.0 } else { 0.1 * factor.ln() + 1.0 }, truncate: true }
+    }
+
+    fn from_json(r: &Value, max_pos: usize) -> Result<Yarn> {
+        let factor = r["factor"].as_f64().ok_or_else(|| anyhow!("rope_scaling yarn: no factor"))?;
+        if factor < 1.0 {
+            bail!("rope_scaling yarn: factor {factor} is below 1");
+        }
+        let mut y = Yarn::new(factor, r["original_max_position_embeddings"].as_u64().map_or(max_pos, |x| x as usize));
+        if let Some(b) = r["beta_fast"].as_f64() { y.beta_fast = b; }
+        if let Some(b) = r["beta_slow"].as_f64() { y.beta_slow = b; }
+        if let Some(a) = r["attention_factor"].as_f64() { y.attention_factor = a; }
+        if r.get("mscale").is_some_and(|v| !v.is_null()) || r.get("mscale_all_dim").is_some_and(|v| !v.is_null()) {
+            bail!("rope_scaling yarn with mscale / mscale_all_dim (DeepSeek's form) is not implemented");
+        }
+        if let Some(t) = r["truncate"].as_bool() { y.truncate = t; }
+        Ok(y)
+    }
+
+    /// The rotary inverse frequencies for a head of `dim` with base `theta`.
+    pub fn inv_freq(&self, dim: usize, theta: f64) -> Vec<f64> {
+        let correction = |rot: f64| dim as f64 * (self.original_max_position_embeddings as f64 / (rot * 2.0 * std::f64::consts::PI)).ln() / (2.0 * theta.ln());
+        let (mut low, mut high) = (correction(self.beta_fast), correction(self.beta_slow));
+        if self.truncate {
+            low = low.floor();
+            high = high.ceil();
+        }
+        let (low, high) = (low.max(0.0), high.min(dim as f64 - 1.0));
+        let high = if low == high { high + 0.001 } else { high };
+        (0..dim / 2).map(|i| {
+            let pos = theta.powf(2.0 * i as f64 / dim as f64);
+            let (extra, inter) = (1.0 / pos, 1.0 / (self.factor * pos));
+            let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+            let keep = 1.0 - ramp;
+            inter * (1.0 - keep) + extra * keep
+        }).collect()
+    }
+}
+
+/// A loop over the core blocks (Avarta, docs/MULA-PLAN.md M1). Pass 1 is the base's own pass; every later pass p
+/// takes the previous pass's output x, runs the core again to y, and keeps `x + g_p ⊙ (y - x)`, where the gate g_p
+/// (one value per hidden channel, `loop.gate.<p>` in `loop.safetensors`) starts at zero: a model just converted
+/// gives exactly the base's logits, and training opens the gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopSpec {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+}
+
+/// The file beside the weights that holds the loop's gates.
+pub const LOOP_FILE: &str = "loop.safetensors";
+
+impl LoopSpec {
+    pub fn from_json(v: &Value, layers: usize) -> Result<Option<LoopSpec>> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let n = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| anyhow!("config.prastara_loop.{k} is missing or not a number"));
+        let l = LoopSpec { start: n("start")?, end: n("end")?, passes: n("passes")? };
+        l.check(layers)?;
+        Ok(Some(l))
+    }
+
+    pub fn check(&self, layers: usize) -> Result<()> {
+        if self.start >= self.end || self.end > layers {
+            bail!("the loop's blocks {}..{} must be a non-empty range inside the model's {layers}", self.start, self.end);
+        }
+        if self.passes < 2 || self.passes > 16 {
+            bail!("the loop's passes must be 2 to 16 (got {})", self.passes);
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({"start": self.start, "end": self.end, "passes": self.passes})
+    }
 }
 
 impl ModelConfig {
@@ -108,12 +210,40 @@ impl ModelConfig {
         let n = |k: &str| c[k].as_u64().map(|x| x as usize).ok_or_else(|| anyhow!("config.{k} is missing or not a number"));
         // transformers 5 writes rope_parameters {rope_theta, rope_type}; before that rope_theta and rope_scaling
         let rope = &c["rope_parameters"];
-        if let Some(t) = rope["rope_type"].as_str().or(c["rope_scaling"]["rope_type"].as_str()).or(c["rope_scaling"]["type"].as_str()) {
-            if t != "default" {
-                bail!("rope scaling of type {t:?} is not implemented in this forward pass");
+        let mut yarn = None;
+        let max_pos_cfg = c["max_position_embeddings"].as_u64().map(|x| x as usize).unwrap_or(2048);
+        // rope_scaling (transformers 4) wins over rope_parameters (transformers 5) when both are written
+        let scaling = &c["rope_scaling"];
+        let (src, kind) = match scaling["rope_type"].as_str().or(scaling["type"].as_str()) {
+            Some(t) => (scaling, Some(t)),
+            None => (rope, rope["rope_type"].as_str()),
+        };
+        if let Some(t) = kind {
+            match t {
+                "default" => {}
+                "yarn" => yarn = Some(Yarn::from_json(src, max_pos_cfg)?),
+                _ => bail!("rope scaling of type {t:?} is not implemented in this forward pass (default and yarn are)"),
             }
         } else if c.get("rope_scaling").is_some_and(|v| !v.is_null()) {
             bail!("config.rope_scaling is set, which this forward pass does not implement");
+        }
+        let layers_n = n("num_hidden_layers")?;
+        let layer_sliding: Vec<bool> = match c["layer_types"].as_array() {
+            Some(a) => {
+                if a.len() != layers_n {
+                    bail!("config.layer_types names {} layers, the model has {layers_n}", a.len());
+                }
+                a.iter().map(|t| match t.as_str() {
+                    Some("full_attention") => Ok(false),
+                    Some("sliding_attention") => Ok(true),
+                    other => bail!("layer type {other:?}: full_attention or sliding_attention"),
+                }).collect::<Result<_>>()?
+            }
+            None => Vec::new(),
+        };
+        let sliding_window = c["sliding_window"].as_u64().map(|x| x as usize).filter(|_| layer_sliding.iter().any(|s| *s));
+        if layer_sliding.iter().any(|s| *s) && sliding_window.unwrap_or(0) == 0 {
+            bail!("config.layer_types has sliding layers but no sliding_window");
         }
         if let Some(act) = c["hidden_act"].as_str() {
             if act != "silu" {
@@ -146,6 +276,8 @@ impl ModelConfig {
             rope_theta: rope["rope_theta"].as_f64().or(c["rope_theta"].as_f64()).unwrap_or(10000.0),
             max_position_embeddings: c["max_position_embeddings"].as_u64().map(|x| x as usize).unwrap_or(2048),
             tie_word_embeddings: c["tie_word_embeddings"].as_bool().unwrap_or(false),
+            loop_: LoopSpec::from_json(&c["prastara_loop"], n("num_hidden_layers")?)?,
+            yarn, sliding_window, layer_sliding,
         })
     }
 
@@ -337,18 +469,40 @@ impl CustomOp1 for FrozenLinear {
         take_value(&self.y, "frozen-half-linear")
     }
 
-    fn metal_fwd(&self, _storage: &MetalStorage, _layout: &Layout) -> candle_core::Result<(MetalStorage, Shape)> {
-        take_device_value(&self.y, "frozen-half-linear", |s| match s { Storage::Metal(m) => Some(m), _ => None })
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(&self, _storage: &candle_core::CudaStorage, _layout: &Layout) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        take_cuda(&self.y, "frozen-half-linear")
     }
 
-    fn cuda_fwd(&self, _storage: &CudaStorage, _layout: &Layout) -> candle_core::Result<(CudaStorage, Shape)> {
-        take_device_value(&self.y, "frozen-half-linear", |s| match s { Storage::Cuda(c) => Some(c), _ => None })
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "frozen-half-linear")
     }
 
     fn bwd(&self, _arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {
-        let w = if self.w.dtype() == DType::F32 { self.w.clone() } else { self.w.to_dtype(DType::F32)? };
-        Ok(Some(grad_res.matmul(&w)?))
+        // grad · W, a slice of W's rows at a time when W is large (see `WIDEN_ROWS_MAX`)
+        let rows = self.w.dim(0)?;
+        let step = widen_rows(&self.w);
+        let mut acc: Option<Tensor> = None;
+        for r0 in (0..rows).step_by(step) {
+            let n = step.min(rows - r0);
+            let w = self.w.narrow(0, r0, n)?;
+            let w = if w.dtype() == DType::F32 { w } else { w.to_dtype(DType::F32)? };
+            let part = grad_res.narrow(D::Minus1, r0, n)?.contiguous()?.matmul(&w)?;
+            acc = Some(match acc { Some(a) => (a + part)?, None => part });
+        }
+        Ok(acc)
     }
+}
+
+/// The most values of a 16-bit matrix widened to f32 at once (256 MB): a larger one (the output head: 152k x 4096
+/// for Qwen3-8B, 2.5 GB as f32) is multiplied a slice of rows at a time, each row's dot product as before.
+static WIDEN_VALUES_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64 << 20);
+
+fn widen_rows(w: &Tensor) -> usize {
+    let max = WIDEN_VALUES_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    let (rows, cols) = (w.dim(0).unwrap_or(1), w.elem_count() / w.dim(0).unwrap_or(1).max(1));
+    if w.dtype() == DType::F32 || rows * cols <= max { rows.max(1) } else { (max / cols.max(1)).max(1) }
 }
 
 /// `softmax(x · scale + mask)` over the last dimension as ONE node of the graph. Built from candle's differentiable
@@ -370,12 +524,14 @@ impl CustomOp1 for MaskedSoftmax {
         take_value(&self.y, "masked-softmax")
     }
 
-    fn metal_fwd(&self, _storage: &MetalStorage, _layout: &Layout) -> candle_core::Result<(MetalStorage, Shape)> {
-        take_device_value(&self.y, "masked-softmax", |s| match s { Storage::Metal(m) => Some(m), _ => None })
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(&self, _storage: &candle_core::CudaStorage, _layout: &Layout) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        take_cuda(&self.y, "masked-softmax")
     }
 
-    fn cuda_fwd(&self, _storage: &CudaStorage, _layout: &Layout) -> candle_core::Result<(CudaStorage, Shape)> {
-        take_device_value(&self.y, "masked-softmax", |s| match s { Storage::Cuda(c) => Some(c), _ => None })
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "masked-softmax")
     }
 
     fn bwd(&self, _arg: &Tensor, res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {
@@ -395,9 +551,11 @@ fn take_value(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(
 }
 
 /// The same on a GPU: the value already sits in device memory, so it is handed over as one device-side copy of its
-/// buffer (made contiguous from offset 0 first when it is a view), never through the CPU.
-fn take_device_value<S: BackendStorage>(slot: &Mutex<Option<Tensor>>, name: &str, pick: impl Fn(&Storage) -> Option<&S>)
-                                        -> candle_core::Result<(S, Shape)> {
+/// buffer, never through the CPU. `try_clone` copies the whole buffer, so a view (or a contiguous tensor that starts
+/// past offset 0) is first copied into a fresh buffer of its own.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn take_device<S: candle_core::backend::BackendStorage>(slot: &Mutex<Option<Tensor>>, name: &str,
+                                                        pick: impl Fn(&candle_core::Storage) -> Option<&S>) -> candle_core::Result<(S, Shape)> {
     let y = slot.lock().map_err(|_| candle_core::Error::Msg(format!("{name}: lock")))?.take()
         .ok_or_else(|| candle_core::Error::Msg(format!("{name}: forward ran twice")))?;
     let y = if y.is_contiguous() && y.layout().start_offset() == 0 { y } else { y.affine(1.0, 0.0)? };
@@ -405,6 +563,27 @@ fn take_device_value<S: BackendStorage>(slot: &Mutex<Option<Tensor>>, name: &str
     let (storage, layout) = y.storage_and_layout();
     let s = pick(&storage).ok_or_else(|| candle_core::Error::Msg(format!("{name}: the value is on another device than its input")))?;
     Ok((s.try_clone(layout)?, shape))
+}
+
+#[cfg(feature = "cuda")]
+fn take_cuda(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+    take_device(slot, name, |s| match s { candle_core::Storage::Cuda(c) => Some(c), _ => None })
+}
+
+#[cfg(feature = "metal")]
+fn take_metal(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+    take_device(slot, name, |s| match s { candle_core::Storage::Metal(m) => Some(m), _ => None })
+}
+
+/// `x` on `dev`, its gradient sent back the same way. Between two GPUs the move goes through host memory: candle's
+/// direct copy from one card to another is not ordered against the next kernel, and in the backward pass that gave
+/// gradients a few percent wrong (the forward values were right), measured on two RTX 5060 Ti. The host copy waits
+/// for the card, so the hop is ordered; the hidden state is small next to the work of a block.
+pub fn move_to(x: &Tensor, dev: &Device) -> Result<Tensor> {
+    if x.device().same_device(dev) {
+        return Ok(x.clone());
+    }
+    Ok(if x.device().is_cuda() && dev.is_cuda() { x.to_device(&Device::Cpu)?.to_device(dev)? } else { x.to_device(dev)? })
 }
 
 /// The plain version, from differentiable operations (what [`masked_softmax`] is checked against).
@@ -419,6 +598,110 @@ pub fn masked_softmax(x: &Tensor, scale: f64, mask: &Tensor) -> Result<Tensor> {
         return Ok(value);
     }
     Ok(x.apply_op1(MaskedSoftmax { y: Mutex::new(Some(value)), scale })?)
+}
+
+/// Which keys a query sees: as a table (short sequences), or as a rule, for sequences too long for a seq x seq table.
+#[derive(Debug, Clone)]
+pub enum Mask {
+    Table(Tensor),
+    /// causal, and only the last `window` keys (usize::MAX: all of them)
+    Causal { window: usize },
+}
+
+/// Sequences longer than this use [`chunked_attention`] (set lower in tests).
+pub static CHUNKED_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2048);
+/// Queries per chunk of [`chunked_attention`].
+pub static ATTENTION_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512);
+
+/// The key range `[k0, k1)` query rows `[r0, r1)` see under a causal rule with `window`, and its mask `[r1-r0, k1-k0]`.
+fn chunk_keys(r0: usize, r1: usize, window: usize, dev: &Device) -> Result<(usize, usize, Tensor)> {
+    let k1 = r1;
+    let k0 = if window == usize::MAX { 0 } else { (r0 + 1).saturating_sub(window) };
+    let m: Vec<f32> = (r0..r1).flat_map(|i| (k0..k1).map(move |j| if j > i || (window != usize::MAX && i - j >= window) { f32::NEG_INFINITY } else { 0.0 })).collect();
+    Ok((k0, k1, Tensor::from_vec(m, (r1 - r0, k1 - k0), dev)?))
+}
+
+/// softmax(q kᵀ · scale + mask) v for `[heads, seq, hd]`, a chunk of queries at a time against only the keys the
+/// rule lets them see. The value is computed outside the graph; the backward pass recomputes each chunk's
+/// probabilities and sends exact gradients to q, k and v. Memory: one chunk's `[heads, chunk, keys]`, never seq x seq.
+struct ChunkedAttention {
+    y: Mutex<Option<Tensor>>,
+    scale: f64,
+    window: usize,
+    chunk: usize,
+}
+
+fn chunk_probs(q: &Tensor, k: &Tensor, r0: usize, r1: usize, window: usize, scale: f64) -> Result<(usize, usize, Tensor)> {
+    let (k0, k1, mask) = chunk_keys(r0, r1, window, q.device())?;
+    let qc = q.narrow(1, r0, r1 - r0)?;
+    let kc = k.narrow(1, k0, k1 - k0)?;
+    let s = (qc.matmul(&kc.transpose(1, 2)?.contiguous()?)? * scale)?.broadcast_add(&mask)?;
+    Ok((k0, k1, candle_nn::ops::softmax_last_dim(&s)?))
+}
+
+impl CustomOp3 for ChunkedAttention {
+    fn name(&self) -> &'static str {
+        "chunked-attention"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> candle_core::Result<(CpuStorage, Shape)> {
+        take_value(&self.y, "chunked-attention")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(&self, _: &candle_core::CudaStorage, _: &Layout, _: &candle_core::CudaStorage, _: &Layout, _: &candle_core::CudaStorage, _: &Layout)
+        -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        take_cuda(&self.y, "chunked-attention")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _: &candle_core::MetalStorage, _: &Layout, _: &candle_core::MetalStorage, _: &Layout, _: &candle_core::MetalStorage, _: &Layout)
+        -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "chunked-attention")
+    }
+
+    fn bwd(&self, q: &Tensor, k: &Tensor, v: &Tensor, res: &Tensor, grad: &Tensor) -> candle_core::Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+        let err = |e: anyhow::Error| candle_core::Error::Msg(format!("chunked attention: {e}"));
+        let (q, k, v, o, g) = (q.detach(), k.detach(), v.detach(), res.detach(), grad.detach());
+        let seq = q.dim(1)?;
+        let dq = q.zeros_like()?;
+        let dk = k.zeros_like()?;
+        let dv = v.zeros_like()?;
+        for r0 in (0..seq).step_by(self.chunk) {
+            let r1 = (r0 + self.chunk).min(seq);
+            let (k0, k1, p) = chunk_probs(&q, &k, r0, r1, self.window, self.scale).map_err(err)?;
+            let (gc, oc) = (g.narrow(1, r0, r1 - r0)?, o.narrow(1, r0, r1 - r0)?);
+            let (kc, vc) = (k.narrow(1, k0, k1 - k0)?, v.narrow(1, k0, k1 - k0)?);
+            // dV += Pᵀ dO; dP = dO Vᵀ; dS = P (dP - rowsum(dO ∘ O)); dQ = dS K s; dK += dSᵀ Q s
+            let dv_part = p.transpose(1, 2)?.contiguous()?.matmul(&gc.contiguous()?)?;
+            dv.slice_set(&(dv.narrow(1, k0, k1 - k0)? + dv_part)?.contiguous()?, 1, k0)?;
+            let dp = gc.contiguous()?.matmul(&vc.transpose(1, 2)?.contiguous()?)?;
+            let d = (&gc * &oc)?.sum_keepdim(D::Minus1)?;
+            let ds = (p * dp.broadcast_sub(&d)?)?;
+            dq.slice_set(&(ds.matmul(&kc.contiguous()?)? * self.scale)?.contiguous()?, 1, r0)?;
+            let dk_part = (ds.transpose(1, 2)?.contiguous()?.matmul(&q.narrow(1, r0, r1 - r0)?.contiguous()?)? * self.scale)?;
+            dk.slice_set(&(dk.narrow(1, k0, k1 - k0)? + dk_part)?.contiguous()?, 1, k0)?;
+        }
+        Ok((Some(dq), Some(dk), Some(dv)))
+    }
+}
+
+/// See [`ChunkedAttention`]: `[heads, seq, hd]` in, `[heads, seq, hd]` out.
+pub fn chunked_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64, window: usize) -> Result<Tensor> {
+    let seq = q.dim(1)?;
+    let chunk = ATTENTION_CHUNK.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    let (qd, kd, vd) = (q.detach(), k.detach(), v.detach());
+    let mut parts = Vec::new();
+    for r0 in (0..seq).step_by(chunk) {
+        let r1 = (r0 + chunk).min(seq);
+        let (k0, k1, p) = chunk_probs(&qd, &kd, r0, r1, window, scale)?;
+        parts.push(p.matmul(&vd.narrow(1, k0, k1 - k0)?.contiguous()?)?);
+    }
+    let value = Tensor::cat(&parts, 1)?;
+    if !(q.track_op() || k.track_op() || v.track_op()) {
+        return Ok(value);
+    }
+    Ok(q.apply_op3(k, v, ChunkedAttention { y: Mutex::new(Some(value)), scale, window, chunk })?)
 }
 
 /// One LoRA adapter: `A` `[r, in]`, `B` `[out, r]`.
@@ -475,11 +758,19 @@ impl Linear {
         // computes the gradient of BOTH operands whether or not they need one: a full `[out, in]` f32 gradient for
         // every frozen weight on the path, every step (measured: 542 MB peak against 180 MB on a 12-block model).
         // FrozenLinear sends the gradient to the input only.
-        let wide = if self.w.dtype() == DType::F32 { self.w.clone() } else { self.w.to_dtype(DType::F32)? };
-        let value = x.detach().matmul(&wide.t()?)?;
-        // not redundant: `wide` would otherwise live to the end of this function; for a 16-bit base it is a fresh f32
-        // copy of the whole weight, freed here before the graph node and the bias add allocate (a lower peak)
-        drop(wide);
+        let value = {
+            let rows = self.w.dim(0)?;
+            let step = widen_rows(&self.w);
+            let xd = x.detach();
+            let mut parts = Vec::new();
+            for r0 in (0..rows).step_by(step) {
+                let w = self.w.narrow(0, r0, step.min(rows - r0))?;
+                // each slice's f32 copy is freed before the next is made (a lower peak than the whole matrix)
+                let wide = if w.dtype() == DType::F32 { w } else { w.to_dtype(DType::F32)? };
+                parts.push(xd.matmul(&wide.t()?)?);
+            }
+            if parts.len() == 1 { parts.pop().unwrap() } else { Tensor::cat(&parts, D::Minus1)? }
+        };
         let y = if x.track_op() { x.apply_op1(FrozenLinear { y: Mutex::new(Some(value)), w: self.w.clone() })? } else { value };
         Ok(match &self.bias {
             Some(b) => y.broadcast_add(b)?,
@@ -510,12 +801,84 @@ impl Linear {
 /// One decoder block.
 #[derive(Debug, Clone)]
 struct Block {
-    /// q, k, v, o, gate, up, down — in [`Target::ALL`] order
+    /// q, k, v, o, gate, up, down - in [`Target::ALL`] order
     lin: Vec<Linear>,
     norm1: Tensor,
     norm2: Tensor,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
+}
+
+impl Block {
+    fn has_lora(&self) -> bool {
+        self.lin.iter().any(|l| l.lora.is_some())
+    }
+    fn lora_vars(&self) -> Vec<Var> {
+        self.lin.iter().filter_map(|l| l.lora.as_ref()).flat_map(|l| [l.a.clone(), l.b.clone()]).collect()
+    }
+}
+
+/// A block run without keeping its activations: the forward value is computed and its graph dropped; the backward
+/// pass runs the block again from its saved input, with the same dropout masks, and returns the input's gradient,
+/// leaving the adapters' gradients in `grads`.
+struct CheckpointBlock {
+    y: Mutex<Option<Tensor>>,
+    cfg: ModelConfig,
+    block: Block,
+    rope: (Tensor, Tensor),
+    mask: Mask,
+    train: bool,
+    seed: u64,
+    calls: u64,
+    grads: CkptGrads,
+}
+
+impl CustomOp1 for CheckpointBlock {
+    fn name(&self) -> &'static str {
+        "checkpointed-block"
+    }
+
+    fn cpu_fwd(&self, _storage: &CpuStorage, _layout: &Layout) -> candle_core::Result<(CpuStorage, Shape)> {
+        take_value(&self.y, "checkpointed-block")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(&self, _storage: &candle_core::CudaStorage, _layout: &Layout) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        take_cuda(&self.y, "checkpointed-block")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "checkpointed-block")
+    }
+
+    fn bwd(&self, arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {
+        let err = |e: anyhow::Error| candle_core::Error::Msg(format!("checkpointed block: {e}"));
+        let x = Var::from_tensor(&arg.detach())?;
+        let ctx = Ctx { train: self.train, seed: self.seed, calls: Cell::new(self.calls) };
+        let y = block_forward(&self.cfg, &self.block, x.as_tensor(), &self.rope, &self.mask, &ctx).map_err(err)?;
+        let grads = (y * grad_res.detach())?.sum_all()?.backward()?;
+        let mut out = self.grads.lock().map_err(|_| candle_core::Error::Msg("checkpoint gradients: lock".into()))?;
+        for v in self.block.lora_vars() {
+            if let Some(g) = grads.get(&v) {
+                out.push((v, g.clone()));
+            }
+        }
+        Ok(grads.get(&x).cloned())
+    }
+}
+
+/// See [`CheckpointBlock`].
+fn checkpointed(cfg: &ModelConfig, block: &Block, x: &Tensor, rope: &(Tensor, Tensor), mask: &Mask, ctx: &Ctx, grads: &CkptGrads) -> Result<Tensor> {
+    let calls = ctx.calls.get();
+    let value = block_forward(cfg, block, &x.detach(), rope, mask, ctx)?.detach();
+    if !x.track_op() && !block.has_lora() {
+        return Ok(value);
+    }
+    // the input may not descend from a variable (the first trained block): give the node something to hang from
+    let x_in = if x.track_op() { x.clone() } else { Var::from_tensor(&x.detach())?.as_tensor().clone() };
+    Ok(x_in.apply_op1(CheckpointBlock { y: Mutex::new(Some(value)), cfg: cfg.clone(), block: block.clone(), rope: rope.clone(), mask: mask.clone(),
+                                        train: ctx.train, seed: ctx.seed, calls, grads: grads.clone() })?)
 }
 
 /// The decoder: frozen base, adapters in the trained blocks.
@@ -531,7 +894,20 @@ pub struct LlamaModel {
     first_trained: usize,
     spec: Option<LoraSpec>,
     dev: Device,
+    /// the loop's gates, one `[hidden]` vector per pass after the first (empty without a loop)
+    loop_gates: Vec<Var>,
+    /// every device the model is spread over (one, unless loaded with [`LlamaModel::load_on`]); `dev` is the first
+    devs: Vec<Device>,
+    /// the index into `devs` of each block's device; the embeddings sit on the first, the final norm and head on the last
+    block_dev: Vec<usize>,
+    /// gradient checkpointing ([`LlamaModel::set_checkpointing`])
+    checkpoint: bool,
+    /// the adapter gradients a checkpointed block's backward pass computes, waiting for [`LlamaModel::take_checkpoint_grads`]
+    ckpt_grads: CkptGrads,
 }
+
+/// Gradients of adapter variables found while recomputing checkpointed blocks: (variable, gradient).
+type CkptGrads = std::sync::Arc<Mutex<Vec<(Var, Tensor)>>>;
 
 /// The weight files of a model folder, in order: `model.safetensors`, or the `model-0000i-of-0000n` shards.
 pub fn weight_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -575,21 +951,47 @@ impl LlamaModel {
     /// Load only some of the model: the blocks in `blocks`, the embeddings and the output head each on request (a
     /// tied head needs the embeddings and loads them). The activation cache is filled this way, one block at a time.
     pub fn load_parts(dir: &Path, base_dtype: BaseDtype, dev: &Device, blocks_wanted: std::ops::Range<usize>, with_embeddings: bool, with_head: bool) -> Result<Self> {
+        Self::load_parts_on(dir, base_dtype, std::slice::from_ref(dev), blocks_wanted, with_embeddings, with_head)
+    }
+
+    /// The whole model spread over `devs` (e.g. two GPUs): the blocks are split into equal runs in order, the first
+    /// run with the embeddings on the first device, the last with the final norm and the head on the last. Hidden
+    /// states move between devices, and so do their gradients.
+    pub fn load_on(dir: &Path, base_dtype: BaseDtype, devs: &[Device]) -> Result<Self> {
+        let layers = ModelConfig::load(dir)?.num_hidden_layers;
+        Self::load_parts_on(dir, base_dtype, devs, 0..layers, true, true)
+    }
+
+    pub fn load_parts_on(dir: &Path, base_dtype: BaseDtype, devs: &[Device], blocks_wanted: std::ops::Range<usize>, with_embeddings: bool, with_head: bool) -> Result<Self> {
+        if devs.is_empty() {
+            bail!("no device to load the model on");
+        }
+        let dev = &devs[0];
+        let last = &devs[devs.len() - 1];
         let cfg = ModelConfig::load(dir)?;
+        // the last device also holds the output head (and the final logits): it takes that many blocks' worth fewer
+        let block_dev: Vec<usize> = {
+            let (n, d) = (cfg.num_hidden_layers.max(1), devs.len());
+            let block = (cfg.block_params() - cfg.block_small_params()).max(1) as f64;
+            let head = if d > 1 { ((cfg.vocab_size * cfg.hidden_size) as f64 / block).round() as usize } else { 0 };
+            let units = n + head;
+            (0..n).map(|i| (i * d / units).min(d - 1)).collect()
+        };
         let files = weight_files(dir)?;
         // mapped, not read: each tensor is copied out (and narrowed to the base dtype) one at a time
         let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&files) }.with_context(|| format!("{}", dir.display()))?;
         let names: HashMap<String, ()> = st.tensors().into_iter().map(|(n, _)| (n, ())).collect();
         let prefix = if names.contains_key("model.embed_tokens.weight") { "model." } else if names.contains_key("embed_tokens.weight") { "" }
             else { bail!("{}: no model.embed_tokens.weight (not a Llama-family checkpoint)", dir.display()) };
-        let matrix = |name: &str| -> Result<Tensor> {
+        let matrix_on = |name: &str, dev: &Device| -> Result<Tensor> {
             let t = st.load(name, dev).with_context(|| format!("{}: tensor {name}", dir.display()))?;
             if !matches!(t.dtype(), DType::F32 | DType::F16 | DType::BF16) {
                 bail!("{name} is {:?}: the base must be F32, F16 or BF16 safetensors", t.dtype());
             }
             Ok(t.to_dtype(base_dtype.dtype())?)
         };
-        let vector = |name: &str| -> Result<Tensor> { Ok(st.load(name, dev).with_context(|| format!("{}: tensor {name}", dir.display()))?.to_dtype(DType::F32)?) };
+        let matrix = |name: &str| matrix_on(name, dev);
+        let vector_on = |name: &str, dev: &Device| -> Result<Tensor> { Ok(st.load(name, dev).with_context(|| format!("{}: tensor {name}", dir.display()))?.to_dtype(DType::F32)?) };
         let expect = |t: &Tensor, dims: &[usize], name: &str| -> Result<()> {
             if t.dims() != dims { bail!("{name} has shape {:?}, the config says {dims:?}", t.dims()) } else { Ok(()) }
         };
@@ -601,6 +1003,9 @@ impl LlamaModel {
                 continue;
             }
             let p = |k: &str| format!("{prefix}layers.{i}.{k}");
+            let bdev = &devs[block_dev[i]];
+            let matrix = |name: &str| matrix_on(name, bdev);
+            let vector = |name: &str| vector_on(name, bdev);
             let mut lin = Vec::with_capacity(7);
             for t in Target::ALL {
                 let name = p(&format!("{}.{}.weight", t.module(), t.as_str()));
@@ -629,9 +1034,23 @@ impl LlamaModel {
         } else {
             None
         };
-        let lm_head = if has_head && with_head { Some(matrix("lm_head.weight")?) } else { None };
-        let norm = vector(&format!("{prefix}norm.weight"))?;
-        Ok(Self { cfg, base_dtype, embed, blocks, norm, lm_head, first_trained: 0, spec: None, dev: dev.clone() })
+        let lm_head = if has_head && with_head { Some(matrix_on("lm_head.weight", last)?) } else { None };
+        let norm = vector_on(&format!("{prefix}norm.weight"), last)?;
+        let gate_dev = cfg.loop_.map_or(dev, |l| &devs[block_dev[l.end - 1]]);
+        let mut loop_gates = Vec::new();
+        if let Some(l) = cfg.loop_ {
+            let saved = if dir.join(LOOP_FILE).exists() { candle_core::safetensors::load(dir.join(LOOP_FILE), dev)? } else { HashMap::new() };
+            for p in 1..l.passes {
+                let g = match saved.get(&format!("loop.gate.{p}")) {
+                    Some(t) => { expect(t, &[cfg.hidden_size], "loop gate")?; t.to_dtype(DType::F32)? }
+                    None => Tensor::zeros(cfg.hidden_size, DType::F32, gate_dev)?,
+                };
+                let g = g.to_device(gate_dev)?;
+                loop_gates.push(Var::from_tensor(&g)?);
+            }
+        }
+        Ok(Self { cfg, base_dtype, embed, blocks, norm, lm_head, first_trained: 0, spec: None, dev: dev.clone(), loop_gates,
+                  devs: devs.to_vec(), block_dev, checkpoint: false, ckpt_grads: Default::default() })
     }
 
     pub fn device(&self) -> &Device {
@@ -662,6 +1081,12 @@ impl LlamaModel {
             }
         }
         let first = spec.first_trained(self.cfg.num_hidden_layers);
+        if let Some(l) = self.cfg.loop_ {
+            if first > l.start && first < l.end {
+                bail!("--train-layers {}: the first trained block {first} falls inside the loop {}..{}; train from block {} or above {}",
+                      spec.train_layers.unwrap_or(0), l.start, l.end, l.start, l.end - 1);
+            }
+        }
         for (i, block) in self.blocks.iter_mut().enumerate() {
             let Some(block) = block else { continue };
             for (ti, t) in Target::ALL.into_iter().enumerate() {
@@ -674,8 +1099,8 @@ impl LlamaModel {
                 let bound = 1.0 / (in_ as f32).sqrt();
                 let a: Vec<f32> = (0..spec.r * in_).map(|_| bound * (2.0 * unit(&mut state) - 1.0)).collect();
                 block.lin[ti].lora = Some(Lora {
-                    a: Var::from_tensor(&Tensor::from_vec(a, (spec.r, in_), &self.dev)?)?,
-                    b: Var::from_tensor(&Tensor::zeros((out, spec.r), DType::F32, &self.dev)?)?,
+                    a: Var::from_tensor(&Tensor::from_vec(a, (spec.r, in_), &self.devs[self.block_dev[i]])?)?,
+                    b: Var::from_tensor(&Tensor::zeros((out, spec.r), DType::F32, &self.devs[self.block_dev[i]])?)?,
                     scaling: spec.scaling(),
                     dropout: spec.dropout,
                 });
@@ -700,7 +1125,36 @@ impl LlamaModel {
                 }
             }
         }
+        out.extend(self.trained_loop_gates());
         out
+    }
+
+    /// The loop's gates under their adapter names (`base_model.model.model.loop.gate.<p>`), when an adapter is
+    /// attached and the loop lies in its trained blocks: they train with it.
+    pub fn trained_loop_gates(&self) -> Vec<(String, Var)> {
+        match (self.cfg.loop_, &self.spec) {
+            (Some(l), Some(_)) if l.start >= self.first_trained => self.loop_gates.iter().enumerate()
+                .map(|(p, g)| (format!("base_model.model.model.loop.gate.{}", p + 1), g.clone())).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gradient checkpointing: each trained block keeps only its input for the backward pass, and its activations
+    /// are recomputed there, one block at a time. The adapters' gradients from that recomputation are collected by
+    /// [`LlamaModel::take_checkpoint_grads`]; add them to the graph's own. Memory falls from every block's activations
+    /// to one block's plus each block's input, for about one more forward pass of work.
+    pub fn set_checkpointing(&mut self, on: bool) {
+        self.checkpoint = on;
+    }
+
+    /// The adapter gradients the last backward pass computed inside checkpointed blocks (emptied by the call).
+    pub fn take_checkpoint_grads(&self) -> Vec<(Var, Tensor)> {
+        std::mem::take(&mut *self.ckpt_grads.lock().unwrap())
+    }
+
+    /// The loop's gates as they are now, under their `loop.safetensors` names.
+    pub fn loop_gate_tensors(&self) -> BTreeMap<String, Tensor> {
+        self.loop_gates.iter().enumerate().map(|(p, g)| (format!("loop.gate.{}", p + 1), g.as_tensor().detach())).collect()
     }
 
     /// Attach a PEFT adapter folder (`adapter_config.json` + `adapter_model.safetensors`) as it is: the blocks and
@@ -734,11 +1188,23 @@ impl LlamaModel {
                         if !spec.targets.contains(&t) {
                             spec.targets.push(t);
                         }
-                        Some(Lora { a: Var::from_tensor(&a.to_dtype(DType::F32)?)?, b: Var::from_tensor(&b.to_dtype(DType::F32)?)?, scaling: spec.scaling(), dropout: spec.dropout })
+                        let bdev = &self.devs[self.block_dev[i]];
+                        Some(Lora { a: Var::from_tensor(&a.to_dtype(DType::F32)?.to_device(bdev)?)?, b: Var::from_tensor(&b.to_dtype(DType::F32)?.to_device(bdev)?)?,
+                                    scaling: spec.scaling(), dropout: spec.dropout })
                     }
                     (None, None) => None,
                     _ => bail!("{stem}: the adapter has only one of lora_A and lora_B"),
                 };
+            }
+        }
+        for p in 1..self.cfg.loop_.map_or(0, |l| l.passes) {
+            if let Some(g) = tensors.get(&format!("base_model.model.model.loop.gate.{p}")) {
+                if g.dims() != [self.cfg.hidden_size] {
+                    bail!("loop gate {p} has shape {:?}, the model's hidden size is {}", g.dims(), self.cfg.hidden_size);
+                }
+                let gdev = self.loop_gates[p - 1].as_tensor().device().clone();
+                self.loop_gates[p - 1] = Var::from_tensor(&g.to_dtype(DType::F32)?.to_device(&gdev)?)?;
+                used += 1;
             }
         }
         if used != tensors.len() {
@@ -781,10 +1247,13 @@ impl LlamaModel {
         self.embed.is_some() && self.blocks.iter().take(self.first_trained).all(Option::is_some)
     }
 
-    fn rope(&self, seq: usize) -> Result<(Tensor, Tensor)> {
+    fn rope(&self, seq: usize, dev: &Device) -> Result<(Tensor, Tensor)> {
         let hd = self.cfg.head_dim;
         // as transformers: inv_freq in f32, angles = position × inv_freq, each repeated over both halves
-        let inv: Vec<f32> = (0..hd / 2).map(|i| 1.0 / (self.cfg.rope_theta as f32).powf(2.0 * i as f32 / hd as f32)).collect();
+        let (inv, scale): (Vec<f32>, f32) = match self.cfg.yarn {
+            Some(y) => (y.inv_freq(hd, self.cfg.rope_theta).into_iter().map(|f| f as f32).collect(), y.attention_factor as f32),
+            None => ((0..hd / 2).map(|i| 1.0 / (self.cfg.rope_theta as f32).powf(2.0 * i as f32 / hd as f32)).collect(), 1.0),
+        };
         let mut cos = Vec::with_capacity(seq * hd);
         let mut sin = Vec::with_capacity(seq * hd);
         for p in 0..seq {
@@ -792,16 +1261,26 @@ impl LlamaModel {
                 let _ = half;
                 for f in &inv {
                     let a = p as f32 * f;
-                    cos.push(a.cos());
-                    sin.push(a.sin());
+                    cos.push(a.cos() * scale);
+                    sin.push(a.sin() * scale);
                 }
             }
         }
-        Ok((Tensor::from_vec(cos, (seq, hd), &self.dev)?, Tensor::from_vec(sin, (seq, hd), &self.dev)?))
+        Ok((Tensor::from_vec(cos, (seq, hd), dev)?, Tensor::from_vec(sin, (seq, hd), dev)?))
     }
 
-    fn block_forward(&self, block: &Block, x: &Tensor, rope: &(Tensor, Tensor), mask: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let c = &self.cfg;
+    fn block_forward(&self, block: &Block, x: &Tensor, rope: &(Tensor, Tensor), mask: &Mask, ctx: &Ctx) -> Result<Tensor> {
+        if self.checkpoint && x.track_op() || self.checkpoint && block.has_lora() {
+            return checkpointed(&self.cfg, block, x, rope, mask, ctx, &self.ckpt_grads);
+        }
+        block_forward(&self.cfg, block, x, rope, mask, ctx)
+    }
+}
+
+/// One decoder block, given the model's settings (what [`LlamaModel::block_forward`] and a checkpointed block's
+/// recomputation both run).
+fn block_forward(c: &ModelConfig, block: &Block, x: &Tensor, rope: &(Tensor, Tensor), mask: &Mask, ctx: &Ctx) -> Result<Tensor> {
+    {
         let (seq, hd, nh, nkv) = (x.dim(0)?, c.head_dim, c.num_attention_heads, c.num_key_value_heads);
         let h = rms_norm(x, &block.norm1, c.rms_norm_eps)?;
         // [seq, heads·hd] → [heads, seq, hd], with Qwen3's per-head norm before the rotation
@@ -827,18 +1306,31 @@ impl LlamaModel {
             if rep == 1 { Ok(t) } else { Ok(t.unsqueeze(1)?.broadcast_as((nkv, rep, seq, hd))?.reshape((nh, seq, hd))?) }
         };
         let (k, v) = (spread(k)?, spread(v)?);
-        let att = masked_softmax(&q.matmul(&k.transpose(1, 2)?.contiguous()?)?, 1.0 / (hd as f64).sqrt(), mask)?;
-        let out = att.matmul(&v)?.transpose(0, 1)?.reshape((seq, nh * hd))?;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let attended = match mask {
+            Mask::Table(m) => masked_softmax(&q.matmul(&k.transpose(1, 2)?.contiguous()?)?, scale, m)?.matmul(&v)?,
+            Mask::Causal { window } => chunked_attention(&q, &k.contiguous()?, &v.contiguous()?, scale, *window)?,
+        };
+        let out = attended.transpose(0, 1)?.reshape((seq, nh * hd))?;
         let x = (x + block.lin[3].forward(&out, ctx)?)?;
 
         let h = rms_norm(&x, &block.norm2, c.rms_norm_eps)?;
         let gated = (candle_nn::ops::silu(&block.lin[4].forward(&h, ctx)?)? * block.lin[5].forward(&h, ctx)?)?;
         Ok((x + block.lin[6].forward(&gated, ctx)?)?)
     }
+}
 
-    fn causal_mask(&self, seq: usize) -> Result<Tensor> {
-        let m: Vec<f32> = (0..seq).flat_map(|i| (0..seq).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0 })).collect();
-        Ok(Tensor::from_vec(m, (seq, seq), &self.dev)?)
+impl LlamaModel {
+
+    fn causal_mask(&self, seq: usize, dev: &Device) -> Result<Tensor> {
+        self.window_mask(seq, usize::MAX, dev)
+    }
+
+    /// Causal, and a key more than `window - 1` positions back is hidden (transformers' sliding window: query i sees
+    /// keys j with i - window < j <= i).
+    fn window_mask(&self, seq: usize, window: usize, dev: &Device) -> Result<Tensor> {
+        let m: Vec<f32> = (0..seq).flat_map(|i| (0..seq).map(move |j| if j > i || i - j >= window { f32::NEG_INFINITY } else { 0.0 })).collect();
+        Ok(Tensor::from_vec(m, (seq, seq), dev)?)
     }
 
     fn run_blocks(&self, mut x: Tensor, range: std::ops::Range<usize>, ctx: &Ctx) -> Result<Tensor> {
@@ -846,10 +1338,57 @@ impl LlamaModel {
         if seq == 0 {
             bail!("an empty token sequence");
         }
-        let (rope, mask) = (self.rope(seq)?, self.causal_mask(seq)?);
-        for i in range {
-            let block = self.blocks[i].as_ref().ok_or_else(|| anyhow!("block {i} is not in memory (the activation cache stands in for it)"))?;
-            x = self.block_forward(block, &x, &rope, &mask, ctx)?;
+        // the rotary tables and the mask, once per device the blocks sit on
+        // (rope, the causal mask, the sliding layers' mask when there are any) per device
+        let long = seq > CHUNKED_ABOVE.load(std::sync::atomic::Ordering::Relaxed);
+        let mut per_dev: Vec<Option<((Tensor, Tensor), Mask, Option<Mask>)>> = vec![None; self.devs.len()];
+        for i in range.clone() {
+            let d = self.block_dev[i];
+            if per_dev[d].is_none() {
+                // a long sequence never builds a seq x seq table: the chunked attention applies the rule itself
+                let (full, sw) = if long {
+                    (Mask::Causal { window: usize::MAX }, self.cfg.sliding_window.map(|w| Mask::Causal { window: w }))
+                } else {
+                    let sw = match self.cfg.sliding_window {
+                        Some(w) if w < seq => Some(Mask::Table(self.window_mask(seq, w, &self.devs[d])?)),
+                        _ => None,
+                    };
+                    (Mask::Table(self.causal_mask(seq, &self.devs[d])?), sw)
+                };
+                per_dev[d] = Some((self.rope(seq, &self.devs[d])?, full, sw));
+            }
+        }
+        // one block on its own device: the hidden state (and, backwards, its gradient) moves when the device changes
+        let step = |j: usize, x: &Tensor| -> Result<Tensor> {
+            let b = self.blocks[j].as_ref().ok_or_else(|| anyhow!("block {j} is not in memory (the activation cache stands in for it)"))?;
+            let (rope, full, sliding) = per_dev[self.block_dev[j]].as_ref().ok_or_else(|| anyhow!("block {j}: no tables for its device"))?;
+            let mask = match sliding {
+                Some(m) if self.cfg.layer_sliding.get(j) == Some(&true) => m,
+                _ => full,
+            };
+            self.block_forward(b, &move_to(x, &self.devs[self.block_dev[j]])?, rope, mask, ctx)
+        };
+        if let Some(l) = self.cfg.loop_ {
+            if range.start > l.start && range.start < l.end {
+                bail!("blocks {}.. start inside the loop {}..{}: the loop's blocks must be run together", range.start, l.start, l.end);
+            }
+        }
+        for i in range.clone() {
+            x = step(i, &x)?;
+            match self.cfg.loop_ {
+                Some(l) if i + 1 == l.end && range.start <= l.start => {
+                    for (p, g) in self.loop_gates.iter().enumerate() {
+                        let _ = p;
+                        let mut y = x.clone();
+                        for j in l.start..l.end {
+                            y = step(j, &y)?;
+                        }
+                        let y = move_to(&y, x.device())?;
+                        x = (&x + (y - &x)?.broadcast_mul(g.as_tensor())?)?;
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(x)
     }
@@ -866,7 +1405,7 @@ impl LlamaModel {
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.cfg.vocab_size) {
             bail!("token id {bad} is outside the vocabulary of {}", self.cfg.vocab_size);
         }
-        let ids = Tensor::from_vec(tokens.to_vec(), (tokens.len(),), &self.dev)?;
+        let ids = Tensor::from_vec(tokens.to_vec(), (tokens.len(),), embed.device())?;
         Ok(embed.index_select(&ids, 0)?.to_dtype(DType::F32)?)
     }
 
@@ -878,13 +1417,14 @@ impl LlamaModel {
     /// From that hidden state through the trained blocks to the final norm: `[seq, hidden]`.
     pub fn upper_hidden(&self, h: &Tensor, ctx: &Ctx) -> Result<Tensor> {
         let x = self.run_blocks(h.clone(), self.first_trained..self.cfg.num_hidden_layers, ctx)?;
-        rms_norm(&x, &self.norm, self.cfg.rms_norm_eps)
+        rms_norm(&move_to(&x, self.norm.device())?, &self.norm, self.cfg.rms_norm_eps)
     }
 
     /// The output head on `[rows, hidden]` → `[rows, vocab]`.
     pub fn head(&self, h: &Tensor) -> Result<Tensor> {
         let w = self.lm_head.as_ref().or(self.embed.as_ref()).ok_or_else(|| anyhow!("no output head in memory"))?.clone();
-        Linear { w, bias: None, lora: None }.forward(h, &Ctx::eval())
+        let h = move_to(h, w.device())?;
+        Linear { w, bias: None, lora: None }.forward(&h, &Ctx::eval())
     }
 
     /// From the cached hidden state to logits `[seq, vocab]`.
@@ -906,78 +1446,10 @@ impl LlamaModel {
         }
         let targets: Vec<u32> = rows.iter().map(|r| tokens[*r as usize + 1]).collect();
         let n = rows.len();
-        let hidden = self.upper_hidden(h, ctx)?.index_select(&Tensor::from_vec(rows, (n,), &self.dev)?, 0)?;
+        let hidden = self.upper_hidden(h, ctx)?;
+        let hidden = hidden.index_select(&Tensor::from_vec(rows, (n,), hidden.device())?, 0)?;
         let logits = self.head(&hidden)?;
-        Ok(candle_nn::loss::cross_entropy(&logits, &Tensor::from_vec(targets, (n,), &self.dev)?)?)
-    }
-
-    /// The same loss, and the gradient of every variable in `vars`, with each trained block **recomputed** in the
-    /// backward pass instead of kept: the forward pass keeps only the hidden state entering each trained block (and
-    /// where its dropout masks start), the head is scored `head_rows` rows at a time, and the backward pass then runs
-    /// one block at a time from the top, rebuilding that block's graph from its saved input and sending the gradient
-    /// on to the block below. Memory: one block's graph plus `[seq, hidden]` per trained block, instead of every
-    /// block's graph; time: about one more forward pass of the trained blocks. The dropout masks repeat exactly, so the
-    /// gradients are the plain backward pass's (up to the order of float additions).
-    pub fn loss_and_grads_recompute(&self, h: &Tensor, tokens: &[u32], supervised: &[bool], ctx: &Ctx, vars: &[Var], head_rows: usize)
-                                    -> Result<(f64, Vec<Option<Tensor>>)> {
-        let rows: Vec<u32> = (1..tokens.len()).filter(|p| supervised[*p]).map(|p| (p - 1) as u32).collect();
-        if rows.is_empty() {
-            bail!("an example with no supervised token");
-        }
-        let n = rows.len();
-        let seq = h.dim(0)?;
-        if seq == 0 {
-            bail!("an empty token sequence");
-        }
-        let (rope, mask) = (self.rope(seq)?, self.causal_mask(seq)?);
-        let range = self.first_trained..self.cfg.num_hidden_layers;
-        let block = |i: usize| self.blocks[i].as_ref().ok_or_else(|| anyhow!("block {i} is not in memory (the activation cache stands in for it)"));
-
-        // forward: each block's graph is dropped as soon as its (detached) output exists
-        let mut saved: Vec<(Tensor, u64)> = Vec::with_capacity(range.len());
-        let mut x = h.detach();
-        for i in range.clone() {
-            saved.push((x.clone(), ctx.calls.get()));
-            x = self.block_forward(block(i)?, &x, &rope, &mask, ctx)?.detach();
-        }
-
-        // the head and the loss, a chunk of rows at a time (the logits are [rows, vocab]: the biggest tensor of a step)
-        let top = Var::from_tensor(&x)?;
-        drop(x);
-        let normed = rms_norm(top.as_tensor(), &self.norm, self.cfg.rms_norm_eps)?;
-        let mut loss = 0.0f64;
-        let mut g: Option<Tensor> = None;
-        for chunk in rows.chunks(head_rows.max(1)) {
-            let idx = Tensor::from_vec(chunk.to_vec(), (chunk.len(),), &self.dev)?;
-            let targets: Vec<u32> = chunk.iter().map(|r| tokens[*r as usize + 1]).collect();
-            let logits = self.head(&normed.index_select(&idx, 0)?)?;
-            let part = (candle_nn::loss::cross_entropy(&logits, &Tensor::from_vec(targets, (chunk.len(),), &self.dev)?)? * (chunk.len() as f64 / n as f64))?;
-            loss += part.to_scalar::<f32>()? as f64;
-            let grads = part.backward()?;
-            let gt = grads.get(&top).ok_or_else(|| anyhow!("the loss sent no gradient to the last block"))?.clone();
-            g = Some(match g { Some(a) => (a + gt)?, None => gt });
-        }
-        drop(normed);
-        let mut g = g.ok_or_else(|| anyhow!("no row was scored"))?;
-
-        // backward: one block's graph at a time, from the top
-        let mut out: Vec<Option<Tensor>> = vec![None; vars.len()];
-        for (k, i) in range.enumerate().rev() {
-            let (input, calls) = &saved[k];
-            let input = Var::from_tensor(input)?;
-            ctx.calls.set(*calls);
-            let y = self.block_forward(block(i)?, input.as_tensor(), &rope, &mask, ctx)?;
-            let grads = y.mul(&g)?.sum_all()?.backward()?;
-            for (slot, var) in out.iter_mut().zip(vars) {
-                if let Some(gv) = grads.get(var) {
-                    *slot = Some(match slot.take() { Some(a) => (a + gv)?, None => gv.clone() });
-                }
-            }
-            if k > 0 {
-                g = grads.get(&input).ok_or_else(|| anyhow!("block {i} sent no gradient to its input"))?.clone();
-            }
-        }
-        Ok((loss, out))
+        Ok(candle_nn::loss::cross_entropy(&logits, &Tensor::from_vec(targets, (n,), logits.device())?)?)
     }
 
     pub fn loss(&self, tokens: &[u32], supervised: &[bool], ctx: &Ctx) -> Result<Tensor> {
@@ -1020,6 +1492,27 @@ mod tests {
     /// candle's `matmul` backward computes a gradient for both operands: through it, every frozen weight on the path
     /// got a full-size f32 gradient each step (542 MB peak instead of 228 MB on a 12-block model). No gradient may be
     /// bigger than the largest adapter matrix or activation; a weight-sized one means a frozen weight got one.
+    /// A large 16-bit matrix is widened a slice of rows at a time: the same values and input gradient as all at once.
+    #[test]
+    fn a_sliced_widening_gives_the_same_product_and_gradient() {
+        let (o, i, rows) = (37, 24, 5);
+        let w = Tensor::from_vec((0..o * i).map(|k| ((k * 7) % 31) as f32 / 31.0 - 0.5).collect::<Vec<f32>>(), (o, i), &Device::Cpu).unwrap()
+            .to_dtype(DType::BF16).unwrap();
+        let run = || {
+            let x = Var::from_tensor(&Tensor::from_vec((0..rows * i).map(|k| (k % 5) as f32 * 0.3 - 0.6).collect::<Vec<f32>>(), (rows, i), &Device::Cpu).unwrap()).unwrap();
+            let y = Linear { w: w.clone(), bias: None, lora: None }.forward(x.as_tensor(), &Ctx::eval()).unwrap();
+            let g = y.sqr().unwrap().sum_all().unwrap().backward().unwrap();
+            (y.to_vec2::<f32>().unwrap(), g.get(&x).unwrap().to_vec2::<f32>().unwrap())
+        };
+        let whole = run();
+        WIDEN_VALUES_MAX.store(10 * i, std::sync::atomic::Ordering::Relaxed); // slices of 10 rows: 4 slices, the last of 7
+        let sliced = run();
+        WIDEN_VALUES_MAX.store(64 << 20, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(whole.0, sliced.0, "each row's product is computed as before");
+        let d = whole.1.iter().flatten().zip(sliced.1.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(d < 1e-5, "the input gradient sums the slices: {d}");
+    }
+
     #[test]
     fn regress_frozen_weights_get_no_gradient() {
         let (o, i, rows) = (64, 48, 3);
@@ -1033,4 +1526,95 @@ mod tests {
             assert!(biggest <= rows * o, "{dtype:?}: a gradient of {biggest} values, the weight has {}", o * i);
         }
     }
+}
+
+/// Avarta conversion (docs/MULA-PLAN.md M1): `out` becomes a copy of the model folder `model` whose blocks
+/// `start..end` run `passes` times. The weights are linked, not copied (copied where links are not possible);
+/// `config.json` gains `"prastara_loop"`, and `loop.safetensors` holds the gates, all zero, so the converted model's
+/// logits are exactly the base's until training opens them.
+pub fn make_looped(model: &Path, out: &Path, l: LoopSpec) -> Result<()> {
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json"))
+        .with_context(|| format!("{}: no config.json", model.display()))?)?;
+    let parsed = ModelConfig::from_json(&cfg)?;
+    if parsed.loop_.is_some() {
+        bail!("{} is already looped ({:?}); convert its base instead", model.display(), parsed.loop_.unwrap());
+    }
+    l.check(parsed.num_hidden_layers)?;
+    if out.exists() && std::fs::read_dir(out)?.next().is_some() {
+        bail!("{} exists and is not empty", out.display());
+    }
+    std::fs::create_dir_all(out)?;
+    link_model_files(model, out, &["config.json", LOOP_FILE])?;
+    cfg["prastara_loop"] = l.to_json();
+    std::fs::write(out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    let zeros: HashMap<String, Tensor> = (1..l.passes)
+        .map(|p| Ok((format!("loop.gate.{p}"), Tensor::zeros(parsed.hidden_size, DType::F32, &Device::Cpu)?)))
+        .collect::<Result<_>>()?;
+    candle_core::safetensors::save(&zeros, out.join(LOOP_FILE))?;
+    Ok(())
+}
+
+/// Every file of `model` except `skip`, linked into `out` (copied where links are not possible).
+fn link_model_files(model: &Path, out: &Path, skip: &[&str]) -> Result<()> {
+    for e in std::fs::read_dir(model)? {
+        let e = e?;
+        let name = e.file_name();
+        if skip.iter().any(|s| name == *s) || !e.file_type()?.is_file() && !e.file_type()?.is_symlink() {
+            continue;
+        }
+        let src = std::fs::canonicalize(e.path())?;
+        let dst = out.join(&name);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&src, &dst).is_ok();
+        #[cfg(not(unix))]
+        let linked = std::fs::hard_link(&src, &dst).is_ok();
+        if !linked {
+            std::fs::copy(&src, &dst).with_context(|| format!("copying {}", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A long-context copy of a model folder (docs/MULA-PLAN.md L1, L2): YaRN positions stretched to `length` over the
+/// model's original training length, and every `full_every`-th layer kept at full attention while the others
+/// attend to the last `window` tokens. The weights are linked; a loop and its gates are kept. The copy still needs
+/// long-context training (L4) before it is used at that length.
+pub fn make_long_context(model: &Path, out: &Path, length: usize, original: Option<usize>, window: usize, full_every: usize) -> Result<()> {
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json"))
+        .with_context(|| format!("{}: no config.json", model.display()))?)?;
+    let parsed = ModelConfig::from_json(&cfg)?;
+    if parsed.yarn.is_some() || parsed.layer_sliding.iter().any(|x| *x) {
+        bail!("{} already has a position scaling or sliding layers; start from its base", model.display());
+    }
+    let original = original.unwrap_or(parsed.max_position_embeddings);
+    if length <= original {
+        bail!("{length} tokens is not past the model's {original}");
+    }
+    if full_every == 0 || window == 0 {
+        bail!("--full-every and --window must be above 0");
+    }
+    if out.exists() && std::fs::read_dir(out)?.next().is_some() {
+        bail!("{} exists and is not empty", out.display());
+    }
+    std::fs::create_dir_all(out)?;
+    link_model_files(model, out, &["config.json"])?;
+    let factor = length as f64 / original as f64;
+    let yarn = serde_json::json!({"rope_type": "yarn", "factor": factor, "original_max_position_embeddings": original});
+    cfg["rope_scaling"] = yarn.clone();
+    if cfg.get("rope_parameters").is_some_and(|v| v.is_object()) {
+        let theta = cfg["rope_parameters"]["rope_theta"].clone();
+        let mut rp = yarn;
+        rp["rope_theta"] = theta;
+        cfg["rope_parameters"] = rp;
+    }
+    cfg["max_position_embeddings"] = serde_json::json!(length);
+    // every full_every-th layer full, and the last one always (it reads the whole text before the output)
+    let n = parsed.num_hidden_layers;
+    let types: Vec<&str> = (0..n).map(|i| if (i + 1) % full_every == 0 || i + 1 == n { "full_attention" } else { "sliding_attention" }).collect();
+    cfg["layer_types"] = serde_json::json!(types);
+    cfg["sliding_window"] = serde_json::json!(window);
+    cfg["use_sliding_window"] = serde_json::json!(true);
+    std::fs::write(out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    ModelConfig::from_json(&cfg).context("the written config")?;
+    Ok(())
 }

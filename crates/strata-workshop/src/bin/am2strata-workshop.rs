@@ -26,13 +26,13 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use strata_workshop::chatdata::{self, ChatTokenizer, DataFormat};
-use strata_workshop::finetune::{self, Event, FindLr, Resume, TrainDevice, TrainSettings};
+use strata_workshop::finetune::{self, Event, FindLr, Resume, TrainSettings};
 use strata_workshop::model::{BaseDtype, ModelConfig, Target};
 use strata_workshop::profile::{self, AutopilotInput, Machine, ProfileInput};
 use strata_workshop::{convert, datagen, merge, quantize_gguf, soup};
 
 #[derive(Parser)]
-#[command(name = "am2strata-workshop", about = "Convert, quantize and merge models in Rust (am2Strata's Workshop)")]
+#[command(name = "am2strata-workshop", about = "Convert, quantize and merge models in Rust (Prastara's Workshop)")]
 struct Cli {
     /// one JSON event per line on stdout (for the server and scripts)
     #[arg(long, global = true)]
@@ -45,6 +45,39 @@ struct Cli {
 enum Cmd {
     /// what a GGUF or a Hugging Face model folder holds
     Info { path: PathBuf },
+    /// Avarta: a looped copy of a Hugging Face model folder; blocks start..end run `passes` times with the same
+    /// weights, each extra pass behind a gate that starts closed (the copy gives the base's logits until trained)
+    Loop {
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// the first block of the loop
+        #[arg(long)]
+        start: usize,
+        /// the block after the loop's last
+        #[arg(long)]
+        end: usize,
+        /// how many times the loop runs (2 to 16)
+        #[arg(long, default_value_t = 2)]
+        passes: usize,
+    },
+    /// a long-context copy of a model folder: YaRN positions to --length, every --full-every-th layer full
+    /// attention, the rest a --window of the last tokens (weights linked; it still needs long-context training)
+    Context {
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// the context it is set up for, in tokens (e.g. 1048576)
+        #[arg(long)]
+        length: usize,
+        /// the length the model was trained to (default: its max_position_embeddings)
+        #[arg(long)]
+        original: Option<usize>,
+        #[arg(long, default_value_t = 4096)]
+        window: usize,
+        #[arg(long, default_value_t = 4)]
+        full_every: usize,
+    },
     /// a Hugging Face model folder (safetensors + config + tokenizer) to one GGUF, as llama.cpp's converter writes it
     Convert {
         dir: PathBuf,
@@ -67,9 +100,10 @@ enum Cmd {
         ty: String,
     },
     /// training data written by the server's loaded model (AM2STRATA_URL, AM2STRATA_API_KEY): from documents (qa,
-    /// chat) or from seed examples (instruct), filtered, de-duplicated and optionally judged
+    /// chat), from seed examples (instruct), or from the built-in catalogues (code, indic, translate), filtered,
+    /// de-duplicated and optionally judged
     Datagen {
-        /// qa, chat or instruct
+        /// qa, chat, instruct, code, indic or translate
         #[arg(long, default_value = "qa")]
         recipe: String,
         /// documents: files or folders (text, Markdown, code, HTML, PDF)
@@ -95,8 +129,54 @@ enum Cmd {
         min_score: u8,
         #[arg(long)]
         topic: Option<String>,
+        /// qa/chat/instruct: the language to write in; indic/translate: Indian languages (codes or names,
+        /// comma-separated; all 15 when not given); code: programming languages (Rust, Python, ...)
         #[arg(long)]
         language: Option<String>,
+        /// code, indic, translate: the draw from the built-in catalogue (the same seed gives the same requests)
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// code: compile each self-contained Rust answer with rustc and drop those that fail
+        #[arg(long)]
+        check_code: bool,
+        /// let a thinking model think before it writes (slower)
+        #[arg(long)]
+        think: bool,
+        /// the model to write with (any the server lists, remote ones included); default: the loaded one
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// the model library: ready-made recipes (Soup's catalogue, ported, and Prastara's own) for text, code, tools,
+    /// vision, OCR, image, speech, music and video models:
+    /// list [--ability A] [--task T] [--origin soup|prastara] [--query Q] [--trains] | show <name> |
+    /// init <name> --out <folder> (soup.yaml and DATA.md) | import --catalog catalog.py [--archs archs.json] --commit SHA --out soup-recipes.json
+    Library {
+        action: String,
+        name: Option<String>,
+        /// text, code, tools, reasoning, translation, embedding, image-understanding, ocr, image-generation,
+        /// audio-understanding, speech-recognition, speech-generation, music-generation, video-generation
+        #[arg(long)]
+        ability: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        /// only the recipes this Workshop trains now
+        #[arg(long)]
+        trains: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// import: Soup's src/soup_cli/recipes/catalog.py
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// import: Soup's tests/fixtures/recipe_base_architectures.json
+        #[arg(long)]
+        archs: Option<PathBuf>,
+        /// import: the Soup commit the files are from
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// a LoRA adapter (PEFT or Unsloth: adapter_model.safetensors + adapter_config.json) into its base model
     Merge {
@@ -218,6 +298,13 @@ struct RunArgs {
     /// hold the frozen base as f32, f16 or bf16 (half the memory; LoRA and the loss stay f32)
     #[arg(long)]
     base_dtype: Option<String>,
+    /// where to train: cpu (default), metal (Apple's GPU; needs a metal build) or NVIDIA GPUs, e.g. cuda:0,cuda:1 (the
+    /// blocks split between them; needs a cuda build)
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// recompute each trained block's activations in the backward pass (less memory, about a third more time)
+    #[arg(long, alias = "recompute")]
+    gradient_checkpointing: bool,
     #[arg(long)]
     lr: Option<f64>,
     #[arg(long)]
@@ -257,23 +344,14 @@ struct RunArgs {
     /// CPU threads (all cores when not given)
     #[arg(long)]
     threads: Option<usize>,
-    /// cpu, metal (Apple GPU) or cuda / cuda:N (NVIDIA GPU); a GPU needs a build with that feature
+    /// one device: cpu (default), metal, cuda or cuda:N (gpu: this machine's kind); for several, --devices
     #[arg(long, default_value = "cpu")]
     device: String,
-    /// rebuild each trained block in the backward pass instead of keeping its tensors: far less memory, about one more
-    /// forward pass of time
-    #[arg(long)]
-    recompute: bool,
 }
 
 impl RunArgs {
     /// The settings these flags (and the Soup file) describe, and what to say about them.
     fn settings(&self, need_data: bool) -> Result<(TrainSettings, Vec<String>), String> {
-        let device = TrainDevice::from_s(&self.device).map_err(|e| e.to_string())?;
-        // a GPU that is not there (or not in this build) is refused before any data is read or anything written
-        if device != TrainDevice::Cpu {
-            device.open().map_err(|e| format!("{e:#}"))?;
-        }
         let (mut s, mut notes) = match &self.soup {
             Some(path) => {
                 let imp = soup::import_file(path, self.soup_relax).map_err(|e| e.to_string())?;
@@ -305,6 +383,12 @@ impl RunArgs {
         if let Some(n) = self.train_layers { s.lora.train_layers = Some(n); }
         if let Some(c) = &self.cache_activations { s.cache_dir = Some(c.clone()); }
         if let Some(d) = &self.base_dtype { s.base_dtype = BaseDtype::from_s(d).map_err(|e| e.to_string())?; }
+        s.devices = if self.devices.is_empty() && self.device != "cpu" { vec![self.device.clone()] } else { self.devices.clone() };
+        s.gradient_checkpointing = self.gradient_checkpointing;
+        // a GPU that is not there (or not in this build) is refused before any data is read or anything written
+        if s.devices.iter().any(|d| d.trim() != "cpu") {
+            strata_workshop::finetune::open_devices(&s.devices).map_err(|e| format!("{e:#}"))?;
+        }
         if let Some(v) = self.lr { s.lr = v; }
         if let Some(v) = self.epochs { s.epochs = v; }
         if let Some(v) = self.max_steps { s.max_steps = Some(v); }
@@ -320,8 +404,6 @@ impl RunArgs {
         if let Some(r) = &self.resume { s.resume = Some(if r == "auto" { Resume::Auto } else { Resume::Dir(PathBuf::from(r)) }); }
         if let Some(c) = &self.chat_template { s.chat_template = Some(c.clone()); }
         if self.score_everything { s.score_everything = true; }
-        s.device = device;
-        if self.recompute { s.recompute = true; }
         if s.cache_dir.is_some() && s.lora.train_layers.is_none() {
             notes.push("--cache-activations needs --train-layers N: with every block training there is no frozen part to cache".into());
         }
@@ -376,8 +458,8 @@ fn profile_input(s: &TrainSettings, cfg: ModelConfig, examples: Option<usize>, a
         (examples.unwrap_or(n - held), avg_tokens.unwrap_or(avg))
     };
     let max_len = s.max_len.min(cfg.max_position_embeddings.max(8));
-    Ok(ProfileInput { lora: s.lora.clone(), base_dtype: s.base_dtype, max_len, accumulation: s.accumulation,
-                      cache: s.cache_dir.is_some() && s.lora.first_trained(cfg.num_hidden_layers) > 0, recompute: s.recompute, examples: n, epochs: s.epochs, avg_tokens: avg.min(max_len), cfg })
+    Ok(ProfileInput { checkpointing: s.gradient_checkpointing, devices: s.devices.len().max(1), lora: s.lora.clone(), base_dtype: s.base_dtype, max_len, accumulation: s.accumulation,
+                      cache: s.cache_dir.is_some() && s.lora.first_trained(cfg.num_hidden_layers) > 0, examples: n, epochs: s.epochs, avg_tokens: avg.min(max_len), cfg })
 }
 
 fn os_threads() -> Option<u64> {
@@ -410,7 +492,7 @@ impl Out {
                                      v["output"].as_str().unwrap_or(""), human(v["bytes"].as_u64().unwrap_or(0))),
             Some("error") => eprintln!("error: {}", v["message"].as_str().unwrap_or("")),
             Some("info") => println!("{}", serde_json::to_string_pretty(&v["info"]).unwrap_or_default()),
-            Some("profile") | Some("plan") | Some("find-lr") => {
+            Some("profile") | Some("plan") | Some("find-lr") | Some("library") => {
                 for l in v["lines"].as_array().into_iter().flatten() {
                     println!("{}", l.as_str().unwrap_or(""));
                 }
@@ -520,7 +602,7 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             let (s, notes) = run.settings(true)?;
             let cfg = ModelConfig::load(&s.model).map_err(|e| format!("{e:#}"))?;
             out.event(json!({"event": "start", "what": format!("train a LoRA adapter on {} with {} into {}", s.model.display(), s.data.display(), s.out.display()),
-                             "threads": run.threads, "device": s.device.as_str(), "recompute": s.recompute, "base_dtype": s.base_dtype.as_str()}));
+                             "threads": run.threads, "device": if s.devices.is_empty() { "cpu".to_string() } else { s.devices.join(",") }, "base_dtype": s.base_dtype.as_str()}));
             for n in notes {
                 out.event(json!({"event": "log", "message": n}));
             }
@@ -600,7 +682,7 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
             }
             let mut lines = profile::report_lines(&p, &est, &machine);
             lines.extend(notes);
-            lines.push("a 4-bit base (QLoRA), expert adapters of mixture-of-experts models, several GPUs and vision towers are not done".into());
+            lines.push("a 4-bit base (QLoRA), expert adapters of mixture-of-experts models, and vision towers are not done; several GPUs need a cuda build (--devices)".into());
             let mut v = profile::estimate_json(&p, &est, &machine);
             v["event"] = json!("profile");
             v["lines"] = json!(lines);
@@ -660,6 +742,64 @@ fn run(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String, Value), String> {
 
 fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
     match cmd {
+        Cmd::Library { action, name, ability, task, origin, query, trains, out: dst, catalog, archs, commit } => {
+            use strata_workshop::library::{self, Ability, Query, Status};
+            let e = |s: String| s;
+            match action.as_str() {
+                "list" => {
+                    let q = Query { text: query.clone(), task: task.clone(), origin: origin.clone(), trains_only: *trains,
+                                    ability: ability.as_deref().map(Ability::from_s).transpose().map_err(|x| x.to_string())? };
+                    let found = library::search(&q);
+                    let mut lines: Vec<String> = found.iter().map(|r| format!("{:<34} {:<5} {:<8} {:<9} {:<38} {}",
+                        r.name, r.size, r.task, if r.status() == Status::Trains { "trains" } else { "not yet" },
+                        r.abilities().iter().map(|a| a.as_str()).collect::<Vec<_>>().join(","), r.model)).collect();
+                    let trains_n = found.iter().filter(|r| r.status() == Status::Trains).count();
+                    lines.insert(0, format!("{:<34} {:<5} {:<8} {:<9} {:<38} {}", "RECIPE", "SIZE", "TASK", "WORKSHOP", "ABILITIES", "BASE MODEL"));
+                    lines.push(format!("{} recipes ({trains_n} train in this Workshop now); `library show <name>` for one",
+                                       found.len()));
+                    out.event(json!({"event": "library", "lines": lines, "recipes": found.iter().map(|r| r.summary()).collect::<Vec<_>>(),
+                                     "sources": library::sources()}));
+                    Ok((PathBuf::new(), "info".into()))
+                }
+                "show" => {
+                    let n = name.as_deref().ok_or("library show <name>")?;
+                    let r = library::get(n).ok_or_else(|| format!("no recipe {n:?}: `library list --query ...` finds one"))?;
+                    let mut lines: Vec<String> = r.data_guide().lines().map(str::to_string).collect();
+                    lines.push(String::new());
+                    lines.push("## soup.yaml".into());
+                    lines.push(String::new());
+                    lines.extend(r.yaml.lines().map(str::to_string));
+                    out.event(json!({"event": "library", "lines": lines, "recipe": r.summary()}));
+                    Ok((PathBuf::new(), "info".into()))
+                }
+                "init" => {
+                    let n = name.as_deref().ok_or("library init <name> --out <folder>")?;
+                    let dir = dst.as_ref().ok_or("library init <name> --out <folder>")?;
+                    let r = library::get(n).ok_or_else(|| format!("no recipe {n:?}"))?;
+                    let files = library::init(&r, dir).map_err(|x| e(x.to_string()))?;
+                    out.event(json!({"event": "log", "message": format!("wrote {}", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" and "))}));
+                    Ok((dir.clone(), "recipe".into()))
+                }
+                "import" => {
+                    let cat = catalog.as_ref().ok_or("library import --catalog catalog.py")?;
+                    let dst = dst.as_ref().ok_or("library import ... --out soup-recipes.json")?;
+                    let py = std::fs::read_to_string(cat).map_err(|x| format!("{}: {x}", cat.display()))?;
+                    let a: Option<Value> = match archs {
+                        Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p).map_err(|x| format!("{}: {x}", p.display()))?)
+                            .map_err(|x| format!("{}: {x}", p.display()))?),
+                        None => None,
+                    };
+                    let recipes = library::import_catalog(&py, a.as_ref()).map_err(|x| x.to_string())?;
+                    let c = library::Catalogue { source: json!({"name": "Soup", "repository": "https://github.com/MakazhanAlpamys/Soup",
+                        "licence": "Apache-2.0", "commit": commit, "files": ["src/soup_cli/recipes/catalog.py", "tests/fixtures/recipe_base_architectures.json"],
+                        "note": "Soup's recipe catalogue, read as text and ported to this library; see NOTICE-soup.md"}), recipes };
+                    out.event(json!({"event": "log", "message": format!("{} recipes from {}", c.recipes.len(), cat.display())}));
+                    std::fs::write(dst, serde_json::to_string_pretty(&c).unwrap() + "\n").map_err(|x| format!("{}: {x}", dst.display()))?;
+                    Ok((dst.clone(), "recipes".into()))
+                }
+                other => Err(format!("library {other:?}: list, show, init or import")),
+            }
+        }
         Cmd::Train { .. } | Cmd::FindLr { .. } | Cmd::Profile { .. } | Cmd::Autopilot { .. } => unreachable!("handled by run"),
         Cmd::Info { path } => {
             out.event(json!({"event": "info", "info": info(path)?}));
@@ -667,7 +807,10 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
         }
         Cmd::Convert { dir, out: dst, outtype, pre_tokenizer } => {
             let ot = convert::OutType::from_s(outtype).map_err(|e| e.to_string())?;
-            fits(f32_bytes_of(dir), "converting this model")?;
+            // the Llama converter holds the model in f32; the Qwen3 one streams a tensor at a time
+            if !convert::is_qwen3(dir) {
+                fits(f32_bytes_of(dir), "converting this model")?;
+            }
             out.event(json!({"event": "start", "what": format!("convert {} to {} ({outtype})", dir.display(), dst.display())}));
             convert::convert(dir, dst, ot, pre_tokenizer.as_deref()).map_err(|e| e.to_string())?;
             Ok((dst.clone(), "gguf".into()))
@@ -679,14 +822,14 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
             quantize_gguf::quantize(input, dst, t).map_err(|e| e.to_string())?;
             Ok((dst.clone(), "gguf".into()))
         }
-        Cmd::Datagen { recipe, sources, seeds, out: dst, count, per_chunk, chunk_chars, overlap, temperature, min_score, topic, language } => {
+        Cmd::Datagen { recipe, sources, seeds, out: dst, count, per_chunk, chunk_chars, overlap, temperature, min_score, topic, language, seed, check_code, think, model: writer } => {
             let settings = datagen::Settings {
                 recipe: datagen::Recipe::from_s(recipe).map_err(|e| e.to_string())?, sources: sources.clone(), seeds: seeds.clone(),
                 count: *count, per_chunk: (*per_chunk).clamp(1, 20), chunk_chars: (*chunk_chars).clamp(500, 20_000),
                 overlap: *overlap, temperature: *temperature, min_score: (*min_score).min(5), topic: topic.clone(),
-                language: language.clone(), out: dst.clone(),
+                language: language.clone(), out: dst.clone(), seed: *seed, check_code: *check_code, think: *think,
             };
-            let model = datagen::Model::from_env().map_err(|e| e.to_string())?;
+            let model = datagen::Model::from_env_with(writer.as_deref()).map_err(|e| e.to_string())?;
             out.event(json!({"event": "start", "what": format!("{} data with {} into {}", recipe, model.name, dst.display())}));
             // a cancel (SIGTERM from the server) stops after the current request and still writes what was made
             #[cfg(unix)]
@@ -694,10 +837,15 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
             let r = datagen::run(&settings, &model,
                 |done, total, msg| out.event(json!({"event": "progress", "done": done, "total": total, "message": msg})),
                 || TERM.load(std::sync::atomic::Ordering::SeqCst)).map_err(|e| e.to_string())?;
-            out.event(json!({"event": "log", "message": format!("kept {} of {} written ({} filtered, {} duplicates, {} judged out)",
-                r.kept, r.generated, r.filtered.values().sum::<usize>(), r.duplicates, r.judged_out)}));
+            out.event(json!({"event": "log", "message": format!("kept {} of {} written ({} filtered, {} duplicates, {} judged out, {} requests failed)",
+                r.kept, r.generated, r.filtered.values().sum::<usize>(), r.duplicates, r.judged_out, r.failed)}));
+            if let Some(e) = &r.stopped {
+                out.event(json!({"event": "log", "message": format!("the model stopped answering ({e}); the records so far were kept")}));
+            }
             if r.kept == 0 && !TERM.load(std::sync::atomic::Ordering::SeqCst) {
-                let why = if r.generated == 0 {
+                let why = if let Some(e) = &r.stopped {
+                    format!("the model stopped answering before any record was kept: {e}")
+                } else if r.generated == 0 {
                     format!("{} of {} replies from {} held no records in the asked-for JSON: try a larger or instruction-tuned model",
                             r.unparsable, r.asked, model.name)
                 } else {
@@ -709,6 +857,17 @@ fn run_tools(cmd: &Cmd, out: &Out) -> Result<(PathBuf, String), String> {
                 return Err(format!("no records kept: {why}"));
             }
             Ok((dst.clone(), "dataset".into()))
+        }
+        Cmd::Loop { model, out: dst, start, end, passes } => {
+            out.event(json!({"event": "start", "what": format!("loop blocks {start}..{end} of {} x{passes} as {}", model.display(), dst.display())}));
+            strata_workshop::model::make_looped(model, dst, strata_workshop::model::LoopSpec { start: *start, end: *end, passes: *passes })
+                .map_err(|e| e.to_string())?;
+            Ok((dst.clone(), "hf-model".into()))
+        }
+        Cmd::Context { model, out: dst, length, original, window, full_every } => {
+            out.event(json!({"event": "start", "what": format!("{} set up for {length} tokens as {}", model.display(), dst.display())}));
+            strata_workshop::model::make_long_context(model, dst, *length, *original, *window, *full_every).map_err(|e| e.to_string())?;
+            Ok((dst.clone(), "hf-model".into()))
         }
         Cmd::Merge { base, adapter, out: dst } => {
             out.event(json!({"event": "start", "what": format!("merge {} into {} as {}", adapter.display(), base.display(), dst.display())}));

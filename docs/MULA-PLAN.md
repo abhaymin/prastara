@@ -1,0 +1,173 @@
+# Mula: Prastara's own model series
+
+**Request (owner, 2026-11-25):** a model series named **Mula**. It expands on looping models and on qwen4-based
+models, and covers top-tier coding, agentic work, tool calls and MCP, songs, narrative, vision (with OCR and the other
+key image tasks) and actions. The models are built with Prastara's own Workshop. Once refined, Mula should be able to
+code Prastara itself and grow the app with a stable set of features.
+
+The models are versioned **v0.1** onward. Prastara becomes **v1.0** when Mula v0.1 ships.
+
+**Mula** (मूल, *mūla*) is Sanskrit for root, origin, foundation: the models Prastara grows from.
+
+## Decisions (owner, 2026-11-25)
+
+| Question | Answer |
+|---|---|
+| Base | A looped **Qwen3-8B** (Apache-2.0); the qwen4 model (Qwen3.8 Flash Next) teaches |
+| First models | tool calls and MCP; code and agent; song and narrative; action; vision (with OCR and image features) |
+| Prastara v1.0 | ships with Mula v0.1 (v0.2.0 is the current release) |
+| Downloads | the base model; open datasets, each listed with its licence for the owner's yes before it is fetched; local models may write training data |
+
+## Why this shape
+
+- **The qwen4 model cannot be trained here.** Qwen3.8 Flash Next (`qwen4exp`) has 177B parameters and is 80 GB even
+  at IQ3, more than this PC's GPU and system memory together. It runs live at about 72 tokens/s, so it is the
+  **teacher**: it writes training examples, and Mula learns from them (distillation).
+- **A looped student.** Mula takes Qwen3-8B's middle layers and runs them more than once with the same weights
+  (Avarta). The model thinks deeper for the same size on disk, and the loop's pass count can be lowered per request
+  for speed. A loop added this way starts as an exact copy of the base: each extra pass enters through a gate that
+  starts at zero, so the first check is that the converted model gives the base's logits exactly.
+- **One base, one model per skill.** Each Mula model is the same looped base with its own trained adapter, merged and
+  packed (Kosha). The family is stored as one base plus variants (Kula and Rupa in the README).
+- **Teachers and licences.** Qwen3.8 Flash Next is Apache-2.0 and Cyber-Tiel Coder is MIT; both allow training on
+  their outputs. Every generated example passes the local content gate before it is kept. Public Mula models keep
+  the base's safety behaviour; any uncensored variant stays private, as decided for all models.
+
+## The series, v0.1
+
+| Model | Skill | Teacher and data | Gate (measured before release) |
+|---|---|---|---|
+| Mula Setu (सेतु, bridge) | tool calls and MCP: picking the tool, exact arguments, multi-call turns | Qwen3.8 Flash Next on Prastara's own tool and MCP schemas; open function-calling sets | schema-valid calls and the right tool on a held-out set; Prastara's tool suites |
+| Mula Code | coding: Rust first (Prastara's own code), then Python, TS, C++ | Cyber-Tiel Coder and Qwen3.8 Flash Next; open code sets; Prastara's history (commit → diff pairs) | `am2strata-run eval` jobs with locked checkers; tests pass on the repo's own tasks |
+| Mula Agent | agentic work: plan, act, check, recover | agent transcripts from Prastara's coding agents and eval jobs | eval job pass rate against the base |
+| Mula Gita (गीत, song) | lyrics with structure for the song engine, in English, Hindi and Sanskrit | Qwen3.8 Flash Next; public-domain verse | structure tags valid; the song engine's word check on the takes |
+| Mula Katha (कथा, story) | narrative, scripts and narration | Qwen3.8 Flash Next; public-domain stories | judged scripts; length and format kept |
+| Mula Karma (कर्म, action) | computer and browser use: read a screen, pick the click, key or tool | Prastara's browser and Computer tab sessions and site tests | the browser test suites and VM tasks |
+| Mula Drishti (दृष्टि, sight) | vision: pictures in, OCR, charts, screenshots, documents | an open vision encoder and projector trained in the Workshop; open OCR and captioning sets | OCR accuracy and image questions on a held-out set |
+
+The skill names are proposals for the owner; "Mula" is decided.
+
+## 1M-token context (owner, 2026-11-25: "increase context limit of the model to 1M and actually make the model accept 1M context")
+
+Accepting 1M tokens means the model still finds and uses what is in them, measured. Saying so in a config is not
+enough. Qwen3-8B is trained to 32K (its config allows 40,960 positions).
+
+**Why it cannot be done by a setting alone (Qwen3-8B, 36 layers, 8 key/value heads of 128):**
+- **Keys and values:** every layer keeps them for every token, 144 KB per token. At 1M that is 137 GiB, and 183 GiB
+  with the loop's second pass. This PC has 32 GB of VRAM and 59 GB of RAM.
+- **Training attention:** it keeps a seq x seq table per head. At 64K tokens that is 512 GB for one block.
+- **Positions:** beyond 32K the model has never seen them; stretching them (YaRN) needs training at long lengths
+  to hold up.
+
+**The design:**
+
+| Piece | What | Effect at 1M tokens |
+|---|---|---|
+| L1 YaRN positions | `rope_scaling: yarn`, factor 32 over the original 32,768 (the method Qwen documents for 128K), in the Workshop and the engine | positions up to 1,048,576 |
+| L2 Hybrid attention | one layer in four keeps full attention (9 of 36); the other 27 attend to a 4,096-token window (`layer_types`, `sliding_window`), then trained to recover | keys and values for 12 full layers (with the loop): 46 GiB in BF16, 23 GiB at 8 bits, about 12 GiB at 4 bits |
+| L3 Chunked attention in training | attention computed a block of queries at a time, storing only the output and one number per row; the backward pass recomputes each block (the flash-attention method), with exact gradients | memory grows with the length, not its square: 64K-token examples train |
+| L4 Long training | continued training at 16K, then 32K, then 64K, on long documents, code repositories and books, with the hybrid layers and YaRN | the model learns to use the far context |
+| L5 The engine at 1M | YaRN, sliding windows, the loop, 8-bit keys and values tiered across VRAM and RAM (Stara), prompts read in chunks | the cache fits (about 23 GiB); a 1M prompt reads in about an hour on these cards (estimate), decoding at a few tokens/s |
+| L6 The gates | passkey and needle-in-a-haystack retrieval at 32K, 128K, 256K, 512K and 1M, at several depths, and a multi-needle test; short-context quality kept | a model is called 1M only when the 1M needles are found |
+
+## What has to be built first
+
+| Step | What | Gate |
+|---|---|---|
+| M0 | Qwen3-8B downloaded and checked (licence, files, revision); runs in the Workshop's forward pass | logits equal the reference within the Workshop's parity gate |
+| M1 | **Loop conversion** in the Workshop: choose the core layers and the passes; each extra pass enters through a gate that starts at zero | the converted model's logits equal the base's exactly; the gate trains |
+| M2 | **GPU training** in the Workshop: the CUDA side of its two custom nodes, the base in BF16 across the two cards, LoRA on the looped model | the GPU run's loss and adapter match the CPU run's on a small model; 8B fits in 2×16 GB with measured peak memory |
+| M3 | **Data:** datagen from the teachers through the server queue (only when it is idle; the Workshop's built-in `code`, `indic` and `translate` recipes, with compile and script checks, plus `code` over Prastara's own source), the content gate, de-duplication, a licence log per source, held-out splits | every kept example has a source, a licence and a gate verdict |
+| M4 | **Evals** for each skill (the gates in the table above), run on the base first as the baseline | a report per skill |
+| M5 | Mula Setu, Code, Agent v0.1: train, merge, export to GGUF and Kosha | each beats the base on its gate; no regressions on the others |
+| M6 | Mula Gita, Katha, Karma v0.1 | as above |
+| M7 | **Vision** in the Workshop: an open encoder, projector training, OCR; then Mula Drishti v0.1 | as above |
+| M8 | **The engine runs Mula fast:** the looped Qwen3 on the GPU graph path, on one card | the same tokens as the Workshop's forward pass; speed reported |
+| M9 | Prastara v1.0: Mula v0.1 in the catalog, the Workshop's new steps in the UI and the CLI | the release gates |
+
+Later (v0.2 and on): Mula on a mixture of experts made from the looped base (qwen4-style experts, upcycled), longer
+contexts, and Mula refining itself on Prastara's own tasks.
+
+## Status
+
+- 2026-11-25: plan written. Qwen3-8B (revision b968826d, Apache-2.0) is in `Strata-data/models/Qwen3-8B`; every
+  shard's size checked against its header.
+- **M0 met:** the Workshop's forward pass runs Qwen3-8B in BF16 on the CPU (25 s for a 5-token prompt, 17 GB of RAM)
+  and answers "The capital of France is" with " Paris". A logit-level comparison against a reference engine is still
+  to do.
+- **M1 met:** `am2strata-workshop loop <model> --out <dir> --start S --end E --passes N` writes a looped copy (the
+  weights linked, `config.json` with `"prastara_loop"`, the gates in `loop.safetensors`, all zero). On the tiny Qwen3
+  fixture and on Qwen3-8B (blocks 12..24, two passes: `Strata-data/mula/mula-base-loop-v0.1`) the copy's logits equal
+  the base's bit for bit. The gates get a gradient while closed, train with a LoRA adapter, save in it
+  (`base_model.model.model.loop.gate.<p>`), load back, and survive `merge` (`tests/avarta.rs`). Training from a block
+  inside the loop is refused.
+- **M2, the code:** `am2strata-workshop train --devices cuda:0,cuda:1` (a `cuda` build) splits the blocks over the
+  cards. The two custom nodes have their GPU side, and hidden states and their gradients move between cards. Checked
+  on a tiny looped model: split over both cards, the logits and every gradient equal the CPU's to 1e-6, and a 6-step
+  training run gives the same losses (2.4e-7) and the same adapter (1.5e-8) as on the CPU.
+  - Found on the way: candle's direct card-to-card copy is not ordered against the next kernel in the backward pass,
+    so gradients came out a few percent wrong while the forward values were right. Moves between two GPUs now go
+    through host memory (`model::move_to`).
+- **M2, open:** the 8B on the cards. Training runs need the owner's yes for each run (owner, 2026-11-25: dedicated
+  runs, approved one at a time), since the cards hold the live model.
+  - Estimate, not measured: the BF16 weights are 8.2 GB per card. The activations kept for the backward pass, from
+    block 12 up with the loop's second pass, come to about 0.5 GB per block pass at 1,024 tokens, about 18 GB.
+    So 1,024-token examples need gradient checkpointing.
+- **M2, gradient checkpointing:** `--gradient-checkpointing` keeps only each trained block's input and recomputes
+  its activations in the backward pass, with the same dropout masks. Its gradients equal the plain ones to 6e-8 on
+  a looped model with dropout, and a checkpointed 6-step run on two GPUs gives the CPU's losses and adapter.
+- **M2, memory:** a 16-bit matrix larger than 64 M values (the output head: 152k x 4096) is widened to f32 a slice
+  of rows at a time, each row's product as before (2.5 GB to 256 MB). With several devices the last one, which holds
+  the head, takes three blocks fewer. `profile` now counts the loop's extra block passes, checkpointing and
+  the split. Its estimate for the looped 8B over two cards (rank 16 on all seven projections, top 24 blocks) is
+  12.2 GB on the busier card at 512 tokens, 15.2 GB at 1,024 and 21.8 GB at 2,048. These are estimates; the run
+  below measures.
+- **First run on the cards (owner's yes, 2026-11-25 06:41):**
+  - **Setup:** the looped 8B over both GPUs, BF16 base, rank 16 on all seven projections in the top 24 blocks, the
+    loop gate, checkpointing.
+  - **Result:** 4 steps trained. Peak 9.5 GB on GPU 0 and 8.1 GB on GPU 1. 4 steps plus loading took 14 s. Loss 3.53
+    to 1.89, held-out 2.84.
+  - **Live model:** Cyber-Tiel was off the server for about 1.5 minutes and reloaded in 30 s.
+  - **Not measured yet:** long examples. The smoke set's conversations are about 40 tokens, so the 512 and 1,024
+    limits were never reached. Long examples need a second run.
+- **1M context, the Workshop's part (2026-11-25):**
+  - **L1, YaRN:** `rope_scaling` / `rope_parameters` with `rope_type: yarn` are read. The frequencies equal
+    transformers' formula within 1e-12 on Qwen3's head (factor 32, 32,768 original).
+  - **L2, sliding windows:** `layer_types` and `sliding_window` are read; a sliding layer's query i sees the keys
+    i - window < j <= i.
+  - **The `context` command:** `am2strata-workshop context <model> --out <dir> --length 1048576 --original 32768
+    --window 4096 --full-every 4` writes the long-context copy with linked weights, keeping a loop. Every fourth
+    layer and the last stay full.
+    - `Strata-data/mula/mula-base-1m-loop-v0.1`: full attention at layers 3, 7, ..., 35, the loop 12..24 kept.
+    - Untrained, it still answers "The capital of France is" with " Paris", at 0.38 probability against the
+      looped base's 0.53. That is the cost of the stretched positions before L4's training.
+  - **L3, chunked attention:** sequences over 2,048 tokens never build a seq x seq table. A chunk of 512 queries is
+    computed at a time against the keys it may see, and the backward pass recomputes each chunk with exact
+    gradients.
+    - Against the table on a looped model: logits within 8e-7 and gradients within 9e-8, full and sliding layers,
+      chunks of 1 to 16, with and without checkpointing.
+    - On two GPUs the same training run matches the CPU (losses 3.6e-7).
+  - **Next:**
+    - L4 needs long data and GPU runs (each run approved).
+    - L5 is the engine: YaRN, sliding windows, the loop and an 8-bit tiered cache in `am2strata-hybrid` for
+      qwen3.
+    - L6, the needle tests, runs on the engine.
+- **What long training still needs (profile of the 1M copy over two cards, checkpointing on):**
+  - **Estimates:** 31 GB on the busier card at 4K tokens, 98 GB at 16K, 186 GB at 32K.
+  - **Where it goes:** the attention table is gone. The output head's logits for every position remain, 15 GB
+    at 4K. So does one block's working set while it is recomputed, and the saved block inputs (19 GB at 32K).
+  - **Three pieces before L4 can run at 16K to 64K:**
+    - the loss computed a chunk of rows at a time, with the head's recomputation in the backward pass;
+    - token-chunked recomputation inside a block (everything but attention works token by token);
+    - the checkpointed block inputs kept in RAM, not on the cards.
+- **The loop in the engine (2026-11-25), M8's first half:**
+  - **Convert:** Qwen3 folders now convert to a `qwen3` GGUF as llama.cpp's converter writes it, a tensor at a time
+    (the looped 8B: 56 s, 16.4 GB in F16, 8 GB of memory, mostly the mapped shards). The loop goes with it.
+  - **Engine:** `am2strata-hybrid` runs the loop on the CPU path, token by token and a chunk at a time, each pass
+    with its own attention cache. On the tiny looped Qwen3 with open gates, its logits equal the Workshop's within
+    2e-3 (the base alone is 6e-4 off, from the F16 cache; the loop moves the logits by 1.7).
+  - **The looped 8B** (`Strata-data/mula/gguf/mula-base-loop-v0.1-f16.gguf`, gates still closed) answers "The capital
+    of France is" with " Paris", the same 8 tokens with one pass or two. On the CPU in F16: 18.0 s with one pass,
+    23.5 s with two.
+  - **Open:** the GPU graph path for qwen3 and the loop (M8's second half); a per-request pass count.
+

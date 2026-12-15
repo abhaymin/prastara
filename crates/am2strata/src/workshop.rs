@@ -6,12 +6,16 @@
 //!   - convert: `"input"` (a Hugging Face model folder), `"output"`? (a .gguf), `"outtype"`? (f16 | f32), `"pre_tokenizer"`?
 //!   - quantize: `"input"` (a .gguf), `"output"`?, `"type"` (q8_0 | q6_k | q5_k | q4_k | q4_0 | f16)
 //!   - merge: `"base"` (an HF model folder), `"adapter"` (a PEFT/Unsloth adapter folder), `"output"`? (a folder)
+//!   - loop: `"input"` (an HF model folder), `"start"`, `"end"` (its blocks start..end), `"passes"`? (2-16, default 2),
+//!     `"output"`? (a folder) — a looped copy (Avarta): the core runs again behind gates that start closed, so the copy
+//!     is exactly its base until trained; convert carries the loop into the GGUF and the Rust engine runs it
 //!   - strata: `"input"` (a .gguf), `"name"`?, `"display_name"`?, `"overwrite"`? — make it a model the server runs: the
 //!     same run config and tokenizer folder a downloaded model gets (strata-hub's config writer, which picks the engine
 //!     for the architecture and refuses one no engine runs), so it appears in the model list
-//!   - datagen: `"recipe"` (qa | chat | instruct), `"sources"` (documents: files or folders; qa and chat), `"seeds"`? (a
-//!     JSONL of example chats; instruct), `"output"`? (a .jsonl), `"count"`?, `"per_chunk"`?, `"chunk_chars"`?,
-//!     `"temperature"`?, `"min_score"`? (1-5: a judge pass), `"topic"`?, `"language"`? — training data written by the
+//!   - datagen: `"recipe"` (qa | chat | instruct | code | indic | translate), `"sources"` (documents: files or
+//!     folders; needed for qa and chat, optional for code and translate), `"seeds"`? (a JSONL of example chats;
+//!     instruct), `"seed"`? and `"check_code"`? (the built-in recipes' draw, and compiling Rust answers),
+//!     `"output"`? (a .jsonl), `"count"`?, `"per_chunk"`?, `"chunk_chars"`?, `"temperature"`?, `"min_score"`? (1-5: a judge pass), `"topic"`?, `"language"`?, `"model"`? (the one to write with; default the loaded one) — training data written by the
 //!     loaded model, through this server's own chat API (its address and key reach the command in its environment,
 //!     never on its command line)
 //! - `POST /v1/workshop/uploads?name=notes.pdf` (the file as the body) saves a document into `<data>/workshop/uploads`.
@@ -19,6 +23,10 @@
 //!   `POST /v1/workshop/dataset` `{"path", "remove": [i, …], "replace": {"i": record}}` edits it in place.
 //! - `GET /v1/workshop/jobs` lists jobs, `GET /v1/workshop/jobs/{id}` one (with its log), `DELETE` cancels.
 //! - `GET /v1/workshop/files` lists the models and adapters the Workshop may use, for its pickers.
+//! - `GET /v1/workshop/library` lists the model library's recipes (abilities, and whether the Workshop trains each);
+//! - `PUT /v1/workshop/upload?name=…` streams a file of any size into the uploads folder; `POST upload-folder?name=…`
+//!   then `PUT upload?folder=…&rel=…` per file uploads a whole folder. `GET /v1/workshop/browse?path=…` lists a folder.
+//!   `POST /v1/workshop/library` `{"name"}` writes one's soup.yaml and DATA.md into `<data>/workshop/recipes/`.
 //!
 //! **Paths** must be inside the models folder, `<data>/workshop`, or a folder listed in the run config's
 //! `"workshop": {"dirs": [...]}` — the API cannot read or write anywhere else on the PC. Only the server's own key may
@@ -35,7 +43,7 @@ use serde_json::{json, Value};
 
 use crate::{authorized, error, AppState};
 
-const KINDS: [&str; 5] = ["convert", "quantize", "merge", "strata", "datagen"];
+const KINDS: [&str; 6] = ["convert", "quantize", "merge", "loop", "strata", "datagen"];
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -260,6 +268,33 @@ impl Workshop {
                 Ok((kind.into(), vec!["merge".into(), base.display().to_string(), adapter.display().to_string(),
                                       "--out".into(), output.display().to_string()], output))
             }
+            "loop" => {
+                let input = self.allowed(s("input").ok_or("loop needs \"input\": a Hugging Face model folder")?, true)?;
+                let cfg: Value = std::fs::read_to_string(input.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
+                    .ok_or_else(|| format!("{} has no config.json: loop takes a Hugging Face model folder", input.display()))?;
+                let layers = cfg["num_hidden_layers"].as_u64().ok_or("the model's config.json has no num_hidden_layers")?;
+                if !cfg["prastara_loop"].is_null() {
+                    return Err(format!("{} is already looped", input.display()));
+                }
+                let n = |k: &str| req[k].as_u64();
+                let (start, end) = (n("start").ok_or("loop needs \"start\": the loop's first block")?, n("end").ok_or("loop needs \"end\": the block after its last")?);
+                let passes = n("passes").unwrap_or(2);
+                if start >= end || end > layers {
+                    return Err(format!("the loop's blocks {start}..{end} must be a non-empty range inside the model's {layers}"));
+                }
+                if !(2..=16).contains(&passes) {
+                    return Err(format!("\"passes\" is 2 to 16 (got {passes})"));
+                }
+                let output = match s("output") {
+                    Some(o) => self.allowed(o, false)?,
+                    None => self.default_output(&input, &format!("-loop{start}-{end}x{passes}")),
+                };
+                if output.exists() {
+                    return Err(format!("{} already exists", output.display()));
+                }
+                Ok((kind.into(), vec!["loop".into(), input.display().to_string(), "--out".into(), output.display().to_string(),
+                                      "--start".into(), start.to_string(), "--end".into(), end.to_string(), "--passes".into(), passes.to_string()], output))
+            }
             "strata" => {
                 let input = self.allowed(s("input").ok_or("strata needs \"input\": a .gguf")?, true)?;
                 let file = input.file_name().and_then(|n| n.to_str()).unwrap_or("model.gguf");
@@ -275,8 +310,9 @@ impl Workshop {
             }
             "datagen" => {
                 let recipe = s("recipe").unwrap_or("qa");
-                if !["qa", "chat", "instruct"].contains(&recipe) {
-                    return Err("\"recipe\" is qa, chat or instruct".into());
+                const RECIPES: [&str; 6] = ["qa", "chat", "instruct", "code", "indic", "translate"];
+                if !RECIPES.contains(&recipe) {
+                    return Err(format!("\"recipe\" is one of {}", RECIPES.join(", ")));
                 }
                 let mut sources = vec![];
                 for v in req["sources"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
@@ -284,7 +320,7 @@ impl Workshop {
                     sources.push(self.allowed(p, true)?);
                 }
                 let seeds = s("seeds").map(|p| self.allowed(p, true)).transpose()?;
-                if recipe != "instruct" && sources.is_empty() {
+                if matches!(recipe, "qa" | "chat") && sources.is_empty() {
                     return Err(format!("{recipe} needs \"sources\": documents (files or folders) to write the data from"));
                 }
                 if recipe == "instruct" && seeds.is_none() {
@@ -312,7 +348,14 @@ impl Workshop {
                 if let Some(p) = &seeds {
                     args.extend(["--seeds".into(), p.display().to_string()]);
                 }
-                for (k, flag, lo, hi) in [("count", "--count", 1.0, 100_000.0), ("per_chunk", "--per-chunk", 1.0, 20.0),
+                if recipe == "indic" && !sources.is_empty() {
+                    return Err("indic writes from its built-in catalogue: leave out \"sources\"".into());
+                }
+                if req["check_code"] == true {
+                    if recipe != "code" { return Err("\"check_code\" is for the code recipe".into()); }
+                    args.push("--check-code".into());
+                }
+                for (k, flag, lo, hi) in [("seed", "--seed", 0.0, 1e15), ("count", "--count", 1.0, 100_000.0), ("per_chunk", "--per-chunk", 1.0, 20.0),
                                           ("chunk_chars", "--chunk-chars", 500.0, 20_000.0), ("temperature", "--temperature", 0.0, 2.0),
                                           ("min_score", "--min-score", 0.0, 5.0)] {
                     if let Some(v) = num(k, lo, hi)? {
@@ -321,7 +364,7 @@ impl Workshop {
                         args.extend([flag.into(), v]);
                     }
                 }
-                for k in ["topic", "language"] {
+                for k in ["topic", "language", "model"] {
                     if let Some(v) = s(k) {
                         args.extend([format!("--{k}"), v.chars().take(200).collect()]);
                     }
@@ -517,11 +560,16 @@ impl Workshop {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
+                    let modified = |p: &Path| p.metadata().ok().and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                     if p.join("adapter_config.json").exists() {
-                        adapters.push(json!(p.display().to_string()));
+                        adapters.push(json!({"path": p.display().to_string(), "modified": modified(&p.join("adapter_config.json"))}));
                     } else if p.join("config.json").exists() && std::fs::read_dir(&p).into_iter().flatten().flatten()
                         .any(|f| f.path().extension().and_then(|x| x.to_str()) == Some("safetensors")) {
-                        hf.push(json!(p.display().to_string()));
+                        // what the overview shows of a model folder: its architecture, a loop, a private mark
+                        let c: Value = std::fs::read_to_string(p.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                        hf.push(json!({"path": p.display().to_string(), "modified": modified(&p.join("config.json")),
+                                       "arch": c["model_type"], "loop": c["prastara_loop"], "private": c["prastara_private"] == true}));
                     } else if depth > 0 {
                         walk(&p, depth - 1, gguf, hf, adapters);
                     }
@@ -529,7 +577,9 @@ impl Workshop {
                     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     // shard 2+ of a split model is not a model of its own
                     if !n.contains("-of-") || n.contains("-00001-of-") {
-                        gguf.push(json!({"path": p.display().to_string(), "bytes": e.metadata().map(|m| m.len()).unwrap_or(0)}));
+                        let m = e.metadata().ok();
+                        gguf.push(json!({"path": p.display().to_string(), "bytes": m.as_ref().map_or(0, |m| m.len()),
+                                         "modified": m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())}));
                     }
                 }
             }
@@ -612,6 +662,50 @@ pub async fn files_get(State(s): State<AppState>, headers: HeaderMap) -> Respons
     Json(w.files()).into_response()
 }
 
+/// Runs `am2strata-workshop --json library <args>` and returns its event (the library is compiled into that command).
+async fn library_call(args: &[&str]) -> Result<Value, String> {
+    let exe = exe().ok_or("the am2strata-workshop command is not installed beside the server")?;
+    let o = tokio::process::Command::new(exe).arg("--json").arg("library").args(args).output().await
+        .map_err(|e| format!("am2strata-workshop: {e}"))?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    let events: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    if let Some(e) = events.iter().find(|e| e["event"] == "error") {
+        return Err(e["message"].as_str().unwrap_or("failed").to_string());
+    }
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+    }
+    events.into_iter().find(|e| e["event"] == "library" || e["event"] == "done").ok_or_else(|| "no answer from the library".into())
+}
+
+/// `GET /v1/workshop/library`: every recipe (Soup's catalogue, ported, and Prastara's own) with its abilities and
+/// whether this Workshop trains it.
+pub async fn library_get(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin(&s, &headers) { return r; }
+    match library_call(&["list"]).await {
+        Ok(v) => Json(json!({"recipes": v["recipes"], "sources": v["sources"]})).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    }
+}
+
+/// `POST /v1/workshop/library` `{"name"}`: the recipe's soup.yaml and DATA.md in `<data>/workshop/recipes/<name>`
+/// (a new folder each time).
+pub async fn library_post(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    let w = match admin(&s, &headers) { Ok(w) => w, Err(r) => return r };
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("recipes can be set up in the Workshop");
+    }
+    let Some(name) = req["name"].as_str().and_then(safe_name) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "give the recipe's \"name\"");
+    };
+    let dir = Workshop::fresh(&w.out_dir.join("recipes"), &name, "");
+    match library_call(&["init", &name, "--out", &dir.display().to_string()]).await {
+        Ok(_) => Json(json!({"folder": dir.display().to_string(), "config": dir.join("soup.yaml").display().to_string(),
+                             "guide": dir.join("DATA.md").display().to_string()})).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    }
+}
+
 /// A file name made safe: letters, digits, `.`, `-` and `_` only, no leading dot, at most 120 characters.
 fn safe_name(n: &str) -> Option<String> {
     let base = n.rsplit(['/', '\\']).next().unwrap_or("");
@@ -642,6 +736,166 @@ pub async fn upload_post(State(s): State<AppState>, headers: HeaderMap, axum::ex
         Ok(()) => Json(json!({"path": path.display().to_string(), "bytes": body.len()})).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("{}: {e}", path.display())),
     }
+}
+
+/// `POST /v1/workshop/upload-folder?name=…`: a new, empty folder in the uploads folder for a folder upload (a model
+/// or an adapter folder from another device); its files then come one by one to `PUT /v1/workshop/upload`.
+pub async fn upload_folder_post(State(s): State<AppState>, headers: HeaderMap,
+                                axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let w = match admin(&s, &headers) { Ok(w) => w, Err(r) => return r };
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("folders can be uploaded to the Workshop");
+    }
+    let Some(name) = q.get("name").and_then(|n| safe_name(n)) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "give the folder's name: ?name=my-model");
+    };
+    let dir = Workshop::fresh(&w.uploads_dir(), &name, "");
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => Json(json!({"folder": dir.display().to_string()})).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("{}: {e}", dir.display())),
+    }
+}
+
+/// Where a streamed upload goes: a new file in the uploads folder (`?name=`), or `?folder=` (one made by
+/// `upload-folder`) plus `?rel=` (the file's path inside the folder being uploaded: plain names, no "..").
+fn upload_target(w: &Workshop, q: &std::collections::HashMap<String, String>) -> Result<PathBuf, String> {
+    let uploads = w.uploads_dir();
+    std::fs::create_dir_all(&uploads).map_err(|e| e.to_string())?;
+    let uploads = uploads.canonicalize().map_err(|e| e.to_string())?;
+    match (q.get("folder"), q.get("rel")) {
+        (Some(folder), Some(rel)) => {
+            let folder = std::path::Path::new(folder).canonicalize().map_err(|_| format!("{folder}: no such upload folder"))?;
+            if !folder.starts_with(&uploads) || folder == uploads {
+                return Err("an upload folder is one made by upload-folder, inside the uploads folder".into());
+            }
+            if rel.starts_with(['/', '\\']) || rel.contains(':') {
+                return Err(format!("{rel}: a path inside the folder, not a full path"));
+            }
+            let mut p = folder;
+            let parts: Vec<&str> = rel.split(['/', '\\']).filter(|x| !x.is_empty()).collect();
+            if parts.is_empty() || parts.len() > 16 {
+                return Err("give the file's path inside the folder: ?rel=sub/file.safetensors".into());
+            }
+            for part in parts {
+                let safe = safe_name(part).ok_or_else(|| format!("{rel}: not a usable file name"))?;
+                if safe != part {
+                    return Err(format!("{rel}: use plain names (letters, digits, \".\", \"_\", \"-\")"));
+                }
+                p.push(part);
+            }
+            if p.exists() {
+                return Err(format!("{} is already there", p.display()));
+            }
+            Ok(p)
+        }
+        (None, None) => {
+            let name = q.get("name").and_then(|n| safe_name(n)).ok_or("give the file's name: ?name=model.gguf")?;
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+                _ => (name.clone(), String::new()),
+            };
+            Ok(Workshop::fresh(&uploads, &stem, &ext))
+        }
+        _ => Err("a folder upload gives both ?folder= and ?rel=".into()),
+    }
+}
+
+/// `PUT /v1/workshop/upload?name=…` (or `?folder=…&rel=…`): the body is the file, streamed to disk as it arrives, so
+/// a model file of any size never sits in memory. It is written beside its name as `.part` and renamed when whole.
+pub async fn upload_put(State(s): State<AppState>, headers: HeaderMap,
+                        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+                        body: axum::body::Body) -> Response {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let w = match admin(&s, &headers) { Ok(w) => w, Err(r) => return r };
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("files can be uploaded to the Workshop");
+    }
+    let path = match upload_target(&w, &q) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    if let Some(d) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("{}: {e}", d.display()));
+        }
+    }
+    let part = path.with_file_name(format!("{}.part", path.file_name().and_then(|n| n.to_str()).unwrap_or("upload")));
+    let mut f = match tokio::fs::File::create(&part).await {
+        Ok(f) => f,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("{}: {e}", part.display())),
+    };
+    let mut stream = body.into_data_stream();
+    let mut bytes = 0u64;
+    let fail = |m: String| { let _ = std::fs::remove_file(&part); error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", m) };
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => return fail(format!("the upload stopped: {e}")),
+        };
+        bytes += chunk.len() as u64;
+        if let Err(e) = f.write_all(&chunk).await {
+            return fail(format!("{}: {e}", part.display()));
+        }
+    }
+    if let Err(e) = f.flush().await {
+        return fail(format!("{}: {e}", part.display()));
+    }
+    drop(f);
+    if bytes == 0 {
+        let _ = std::fs::remove_file(&part);
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "the file is empty");
+    }
+    match std::fs::rename(&part, &path) {
+        Ok(()) => Json(json!({"path": path.display().to_string(), "bytes": bytes})).into_response(),
+        Err(e) => fail(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `GET /v1/workshop/browse[?path=…]`: the Workshop's folders, or one folder's entries (folders first), each marked
+/// with what it is to the Workshop: a Hugging Face model folder, an adapter, a GGUF or a dataset.
+pub async fn browse_get(State(s): State<AppState>, headers: HeaderMap,
+                        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let w = match admin(&s, &headers) { Ok(w) => w, Err(r) => return r };
+    let Some(p) = q.get("path").filter(|p| !p.is_empty()) else {
+        // each root by its own name, with where it is
+        let root = |r: &Path| json!({"name": r.file_name().map_or(r.display().to_string(), |n| n.to_string_lossy().to_string()),
+                                     "path": r.display().to_string(), "dir": true, "where": r.parent().map(|p| p.display().to_string())});
+        let roots: Vec<Value> = w.roots.iter().map(|r| root(r)).chain(std::iter::once(root(&w.uploads_dir()))).collect();
+        return Json(json!({"path": null, "parent": null, "entries": roots})).into_response();
+    };
+    let dir = match w.allowed(p, true) {
+        Ok(d) if d.is_dir() => d,
+        Ok(d) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("{} is not a folder", d.display())),
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    let kind = |p: &Path, is_dir: bool| -> &'static str {
+        if is_dir {
+            if p.join("adapter_config.json").exists() { return "adapter"; }
+            if p.join("config.json").exists() { return "hf-model"; }
+            return "";
+        }
+        match p.extension().and_then(|x| x.to_str()) {
+            Some("gguf") => "gguf",
+            Some("jsonl") => "dataset",
+            Some("safetensors") => "weights",
+            _ => "",
+        }
+    };
+    let mut entries: Vec<(bool, String, Value)> = std::fs::read_dir(&dir).into_iter().flatten().flatten().take(5000).filter_map(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.ends_with(".part") { return None; }
+        let p = e.path();
+        let m = e.metadata().ok();
+        let is_dir = p.is_dir();
+        let modified = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        Some((is_dir, name.to_lowercase(), json!({"name": name, "path": p.display().to_string(), "dir": is_dir, "kind": kind(&p, is_dir),
+            "bytes": if is_dir { 0 } else { m.map_or(0, |m| m.len()) }, "modified": modified})))
+    }).collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // the parent, while it is still one of the Workshop's folders
+    let parent = dir.parent().filter(|pp| w.allowed(&pp.display().to_string(), true).is_ok()).map(|pp| pp.display().to_string());
+    Json(json!({"path": dir.display().to_string(), "parent": parent, "entries": entries.into_iter().map(|e| e.2).collect::<Vec<_>>()})).into_response()
 }
 
 impl Workshop {

@@ -1,6 +1,6 @@
 [package]
 name = "strata-workshop"
-description = "Train, convert, quantize, and make models ready for am2Strata — all in Rust (no Python); the Workshop."
+description = "Train, convert, quantize, and make models ready for Prastara — all in Rust (no Python); the Workshop."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -33,6 +33,7 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 [features]
-# training on a GPU (`train --device metal` / `--device cuda`): candle's own backends; the CPU build stays the default
+# training on Apple's GPU (`train --device metal`): candle's Metal backend; the CPU build stays the default
 metal = ["candle-core/metal", "candle-nn/metal"]
+# training on NVIDIA GPUs (candle's CUDA backend; needs the CUDA toolkit at build time)
 cuda = ["candle-core/cuda", "candle-nn/cuda"]

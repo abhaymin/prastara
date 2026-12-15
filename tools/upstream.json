@@ -1,5 +1,5 @@
 {
- "about": "What am2Strata ports from upstream, and the git blob each port is current with. `am2strata-run upstream-check` compares these with the upstream repositories now. After porting a change, update the blob (git hash-object <file> in the upstream checkout) and `at`.",
+ "about": "What Prastara ports from upstream, and the git blob each port is current with. `am2strata-run upstream-check` compares these with the upstream repositories now. After porting a change, update the blob (git hash-object <file> in the upstream checkout) and `at`.",
  "repos": {
   "polystrata": {
    "github": "VecSzn/PolyStrata",
@@ -11,6 +11,12 @@
    "github": "Niko1221/Strata",
    "ref": "v0.2.8",
    "latest_tags": true
+  },
+  "basalt": {
+   "github": "jesdga95/basalt",
+   "ref": "main",
+   "latest_tags": true,
+   "note": "MIT downstream of Strata for Blackwell (sm_120) GPUs: MoE experts in RAM, peer expert tiers across GPUs, drafting (MTP, DSpark, DFlash 2, suffix). Ideas to port, not code to vendor (C++/CUDA + Python). Reviewed 2026-11-19."
   }
  },
  "files": [
@@ -51,7 +57,7 @@
    "rust": [
     "web/app.js"
    ],
-   "note": "am2Strata's web app has its own pages; upstream changes are adapted, not copied"
+   "note": "Prastara's web app has its own pages; upstream changes are adapted, not copied"
   },
   {
    "repo": "polystrata",
@@ -69,7 +75,7 @@
    "rust": [
     "crates/am2strata/src/mcp.rs"
    ],
-   "note": "its model catalog is setup's; am2Strata's own catalog is the Hub pull"
+   "note": "its model catalog is setup's; Prastara's own catalog is the Hub pull"
   },
   {
    "repo": "polystrata",

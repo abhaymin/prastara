@@ -64,7 +64,7 @@ fn jobs_run_one_at_a_time_report_cancel_and_stay_inside_their_folders() {
     assert_eq!(s.get("/v1/workshop/jobs", false).0, 401, "needs the key");
     let (code, f) = s.get("/v1/workshop/files", true);
     assert_eq!(code, 200);
-    assert!(f["hf_models"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("hf-model")), "{f}");
+    assert!(f["hf_models"].as_array().unwrap().iter().any(|p| p["path"].as_str().unwrap().ends_with("hf-model")), "{f}");
 
     // a convert job runs and reports its output, in the Workshop folder by default
     let (code, j) = s.post("/v1/workshop/jobs", &json!({"kind": "convert", "input": model}));
@@ -128,6 +128,22 @@ fn jobs_run_one_at_a_time_report_cancel_and_stay_inside_their_folders() {
     assert_eq!(s.post("/v1/workshop/jobs", &json!({"kind": "quantize", "input": out, "type": "q3_x"})).0, 400);
     assert_eq!(s.post("/v1/workshop/jobs", &json!({"kind": "merge", "base": model, "adapter": model})).0, 400, "not an adapter");
     assert_eq!(s.post("/v1/workshop/jobs", &json!({"kind": "train"})).0, 400);
+    // a loop: blocks inside the model, 2-16 passes, not a model that is looped already
+    let deep = s.dir.join("hf-deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("config.json"), r#"{"num_hidden_layers": 4}"#).unwrap();
+    for (bad, why) in [(json!({"start": 1, "end": 5}), "past the last block"), (json!({"start": 2, "end": 2}), "empty"),
+                       (json!({"start": 0, "end": 2, "passes": 17}), "too many passes"), (json!({"end": 2}), "no start")] {
+        let mut req = json!({"kind": "loop", "input": deep});
+        req.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(s.post("/v1/workshop/jobs", &req).0, 400, "{why}");
+    }
+    let looped = s.dir.join("hf-looped");
+    std::fs::create_dir_all(&looped).unwrap();
+    std::fs::write(looped.join("config.json"), r#"{"num_hidden_layers": 4, "prastara_loop": {"start": 1, "end": 3, "passes": 2}}"#).unwrap();
+    let (code, e) = s.post("/v1/workshop/jobs", &json!({"kind": "loop", "input": looped, "start": 0, "end": 2}));
+    assert_eq!(code, 400);
+    assert!(e["error"]["message"].as_str().unwrap().contains("already looped"), "{e}");
     let (_, list) = s.get("/v1/workshop/jobs", true);
     assert_eq!(list["jobs"].as_array().unwrap().len(), 4);
 }
@@ -199,6 +215,12 @@ fn fake_datagen(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(&p, r#"#!/bin/sh
 here="$(dirname "$0")"
+if [ "$1" = "--json" ] && [ "$2" = "library" ]; then
+  echo "$@" > "$here/library-args.txt"
+  [ "$3" = "init" ] && { mkdir -p "$6"; echo 'base: x' > "$6/soup.yaml"; echo '# x' > "$6/DATA.md"; }
+  echo '{"event":"library","recipes":[{"name":"qwen3-8b-sft","abilities":["text"],"workshop":{"status":"trains"}}],"sources":[{"name":"Soup"}]}'
+  exit 0
+fi
 echo "$@" > "$here/args.txt"
 printf '%s\n%s\n' "$AM2STRATA_URL" "$AM2STRATA_API_KEY" > "$here/env.txt"
 out=""; prev=""
@@ -250,7 +272,9 @@ fn training_data_jobs_get_the_server_by_environment_and_their_datasets_can_be_re
                        (json!({"kind": "datagen", "sources": ["/etc/hostname"]}), "/etc/hostname"),
                        (json!({"kind": "datagen", "sources": [doc], "count": 0}), "\"count\""),
                        (json!({"kind": "datagen", "recipe": "instruct"}), "\"seeds\""),
-                       (json!({"kind": "datagen", "recipe": "poems", "sources": [doc]}), "\"recipe\"")] {
+                       (json!({"kind": "datagen", "recipe": "poems", "sources": [doc]}), "\"recipe\""),
+                       (json!({"kind": "datagen", "recipe": "indic", "sources": [doc]}), "built-in catalogue"),
+                       (json!({"kind": "datagen", "recipe": "translate", "check_code": true}), "code recipe")] {
         let (code, e) = s.post("/v1/workshop/jobs", &bad);
         assert_eq!(code, 400, "{bad}: {e}");
         assert!(e["error"]["message"].as_str().unwrap().contains(why), "{bad}: {e}");
@@ -277,6 +301,37 @@ fn training_data_jobs_get_the_server_by_environment_and_their_datasets_can_be_re
     assert!(j2["output"].as_str().unwrap().ends_with("notes-qa-2.jsonl"), "{j2}");
     wait_state(&s, j2["id"].as_u64().unwrap(), "done");
 
+    // the built-in recipes need no documents; their draw, languages and compile check reach the command
+    let (code, j3) = s.post("/v1/workshop/jobs", &json!({"kind": "datagen", "recipe": "code", "seed": 7, "check_code": true,
+                                                         "language": "Rust", "count": 2}));
+    assert_eq!(code, 202, "{j3}");
+    assert!(j3["output"].as_str().unwrap().ends_with("/workshop/datasets/data-code.jsonl"), "{j3}");
+    wait_state(&s, j3["id"].as_u64().unwrap(), "done");
+    let args = std::fs::read_to_string(tools.join("args.txt")).unwrap();
+    assert!(args.contains("--recipe code") && args.contains("--seed 7") && args.contains("--check-code")
+            && args.contains("--language Rust") && !args.contains("--source"), "{args}");
+    for recipe in ["indic", "translate"] {
+        let (code, j) = s.post("/v1/workshop/jobs", &json!({"kind": "datagen", "recipe": recipe, "language": "hi,ta"}));
+        assert_eq!(code, 202, "{recipe}: {j}");
+        wait_state(&s, j["id"].as_u64().unwrap(), "done");
+    }
+    let args = std::fs::read_to_string(tools.join("args.txt")).unwrap();
+    assert!(args.contains("--recipe translate") && args.contains("--language hi,ta") && !args.contains("--check-code"), "{args}");
+
+    // the model library: listed through the workshop command, and a recipe set up in the Workshop's recipes folder
+    let (code, lib) = s.get("/v1/workshop/library", true);
+    assert_eq!(code, 200, "{lib}");
+    assert_eq!(lib["recipes"][0]["name"], "qwen3-8b-sft");
+    assert_eq!(s.get("/v1/workshop/library", false).0, 401);
+    let (code, made) = s.post("/v1/workshop/library", &json!({"name": "qwen3-8b-sft"}));
+    assert_eq!(code, 200, "{made}");
+    assert!(made["config"].as_str().unwrap().ends_with("/workshop/recipes/qwen3-8b-sft/soup.yaml"), "{made}");
+    assert!(std::path::Path::new(made["guide"].as_str().unwrap()).exists());
+    let (code, _) = s.post("/v1/workshop/library", &json!({"name": "../../etc"}));
+    assert!(code == 200 || code == 400);
+    let largs = std::fs::read_to_string(tools.join("library-args.txt")).unwrap();
+    assert!(!largs.contains(".."), "a name is made safe before it reaches the command: {largs}");
+
     // review: a page of records with the card
     let q = |p: &str| format!("/v1/workshop/dataset?path={}&{p}", urlencode(&out));
     let (code, page) = s.get(&q("offset=1&limit=1"), true);
@@ -301,4 +356,47 @@ fn training_data_jobs_get_the_server_by_environment_and_their_datasets_can_be_re
 
 fn urlencode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// From another device: a model file streamed to disk whatever its size, a whole folder file by file, and the
+/// server's folders browsed, all inside the Workshop's folders.
+#[test]
+fn uploads_stream_files_and_folders_and_the_workshop_folders_can_be_browsed() {
+    let s = Server::start(&[Model::default()], &[ids("hi")], json!({}));
+    let c = reqwest::blocking::Client::new();
+    let put = |q: &[(&str, &str)], body: Vec<u8>| {
+        let r = c.put(format!("{}/v1/workshop/upload", s.base)).query(q).bearer_auth(common::KEY).body(body).send().unwrap();
+        (r.status().as_u16(), r.json::<Value>().unwrap_or(Value::Null))
+    };
+    // a file larger than the server's 256 MB body limit for other requests: streamed, never held whole
+    let big = vec![7u8; (257 << 20) as usize];
+    let (code, j) = put(&[("name", "model.gguf")], big);
+    assert_eq!(code, 200, "{j}");
+    let p = std::path::PathBuf::from(j["path"].as_str().unwrap());
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), 257 << 20);
+    assert!(p.ends_with("workshop/uploads/model.gguf"), "{}", p.display());
+    assert!(!p.with_file_name("model.gguf.part").exists(), "the .part file is renamed when whole");
+    std::fs::remove_file(&p).unwrap();
+    // a folder: made empty, then its files by their paths inside it
+    let (code, f) = s.post("/v1/workshop/upload-folder?name=my-model", &json!({}));
+    assert_eq!(code, 200, "{f}");
+    let folder = f["folder"].as_str().unwrap().to_string();
+    assert_eq!(put(&[("folder", &folder), ("rel", "config.json")], b"{}".to_vec()).0, 200);
+    assert_eq!(put(&[("folder", &folder), ("rel", "sub/model.safetensors")], b"x".to_vec()).0, 200);
+    assert!(std::path::Path::new(&folder).join("sub/model.safetensors").exists());
+    for bad in ["../escape.txt", "a/../../b", "/etc/passwd", ""] {
+        assert_eq!(put(&[("folder", &folder), ("rel", bad)], b"x".to_vec()).0, 400, "{bad:?}");
+    }
+    assert_eq!(put(&[("folder", &folder), ("rel", "config.json")], b"{}".to_vec()).0, 400, "never over a file already there");
+    assert_eq!(put(&[("folder", "/tmp"), ("rel", "x.txt")], b"x".to_vec()).0, 400, "only into an upload folder");
+    assert_eq!(c.put(format!("{}/v1/workshop/upload?name=x.txt", s.base)).body("x").send().unwrap().status().as_u16(), 401, "needs the key");
+    // browsing: the roots, then a folder, its entries marked
+    let (code, roots) = s.get("/v1/workshop/browse", true);
+    assert_eq!(code, 200, "{roots}");
+    assert!(roots["entries"].as_array().unwrap().iter().any(|e| e["name"] == "uploads" && e["where"].as_str().unwrap().ends_with("workshop")), "{roots}");
+    let (code, up) = s.get(&format!("/v1/workshop/browse?path={}", urlencode(std::path::Path::new(&folder).parent().unwrap().to_str().unwrap())), true);
+    assert_eq!(code, 200, "{up}");
+    let e = up["entries"].as_array().unwrap().iter().find(|e| e["name"] == "my-model").expect("the uploaded folder");
+    assert_eq!((e["dir"].as_bool(), e["kind"].as_str()), (Some(true), Some("hf-model")));
+    assert_eq!(s.get("/v1/workshop/browse?path=/etc", true).0, 400, "nothing outside the Workshop's folders");
 }

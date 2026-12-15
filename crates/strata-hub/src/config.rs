@@ -11,8 +11,9 @@ pub const POLY_ARCHS: [(&str, &str); 9] = [("qwen35moe", "Qwen3.5/3.6 MoE"), ("c
                                            ("flint", "Flint 40B-A2.5B"), ("kolibri1", "Kolibri 1")];
 
 /// GGUF architectures am2strata-hybrid runs (crates/strata-hybrid, checked against llama.cpp), with their family.
-pub const HYBRID_ARCHS: [(&str, &str); 7] = [("nemotron_h_moe", "Nemotron-H MoE"), ("nemotron_h", "Nemotron-H"), ("deepseek2", "GLM-4.7-Flash / DeepSeek"),
-                                             ("llama", "Llama / Mistral / Mixtral"), ("mistral3", "Mistral 3"), ("qwen3", "Qwen3"), ("qwen3moe", "Qwen3 MoE")];
+pub const HYBRID_ARCHS: [(&str, &str); 9] = [("nemotron_h_moe", "Nemotron-H MoE"), ("nemotron_h", "Nemotron-H"), ("deepseek2", "GLM-4.7-Flash / DeepSeek"),
+                                             ("llama", "Llama / Mistral / Mixtral"), ("mistral3", "Mistral 3"), ("qwen3", "Qwen3"), ("qwen3moe", "Qwen3 MoE"),
+                                             ("inkling2", "Inkling 2"), ("inkling2_loop", "Inkling 2 (looped)")];
 
 /// Architectures the Rust engine also runs, which it runs only when strata-poly and strata are not here: a release without them.
 pub const RUST_FALLBACK_ARCHS: [(&str, &str); 2] = [("qwen35moe", "Qwen3.5/3.6 MoE"), ("qwen4exp", "Qwen3.8 Flash Next")];
@@ -147,7 +148,7 @@ pub fn write(models_dir: &Path, packs: &Path, model: &Path, g: &Gguf, mmproj: Op
     let bundled = bundled_engine();
     let no_poly = !poly.join(format!("strata-poly{}", std::env::consts::EXE_SUFFIX)).exists();
     if HYBRID_ARCHS.iter().any(|(a, _)| *a == arch) || (no_poly && bundled.is_some() && RUST_FALLBACK_ARCHS.iter().any(|(a, _)| *a == arch)) {
-        // the Rust engine: its pack is built on the first load (am2Strata runs iq-pack before starting the engine), the
+        // the Rust engine: its pack is built on the first load (Prastara runs iq-pack before starting the engine), the
         // expert profile is learned while it runs, and the hottest experts stay in RAM
         let ctx = context.unwrap_or(ctx.min(32768));
         let mut args = vec![json!("--model"), json!(model), json!("--max-context"), json!(ctx.to_string()), json!("--pack"), json!(pack)];

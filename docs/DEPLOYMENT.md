@@ -1,6 +1,6 @@
-# Deploying am2Strata
+# Deploying Prastara
 
-This guide sets up am2Strata on a Linux PC with an NVIDIA GPU, with three ready run configs:
+This guide sets up Prastara on a Linux PC with an NVIDIA GPU, with three ready run configs:
 
 | Model | Config | Engine | Download |
 |---|---|---|---|
@@ -42,7 +42,7 @@ default folders are the ones the configs and scripts expect; others work, see "F
 
 ```bash
 mkdir -p ~/Development && cd ~/Development
-git clone https://github.com/abhaymin/am2strata
+git clone https://github.com/abhaymin/prastara
 git clone --recursive https://github.com/VecSzn/PolyStrata
 ```
 
@@ -98,7 +98,7 @@ deploy/install.sh --host 0.0.0.0 --new-key --service --model tiel   # ... and st
 ```
 
 The script does four things:
-- **Builds** am2Strata.
+- **Builds** Prastara.
 - **Copies the configs** into the engines' folder (`~/Development/PolyStrata/strata-*.json`), with your folders, port,
   address and key filled in. Each file is readable only by you, and an existing file is kept unless you pass `--force`.
 - **Checks** the GPU and the optional tools.
@@ -134,10 +134,10 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -
 
 `/v1/models` lists the model a request reaches. With `"switch_on_request": true` in the config the server starts with, it lists every installed model and a request giving one's whole name loads it, the loaded one stopped first. Other names go to the loaded model.
 
-**Unsloth:** am2Strata works as an external endpoint for Unsloth, in two ways.
+**Unsloth:** Prastara works as an external endpoint for Unsloth, in two ways.
 
 - **Unsloth Studio's chat:** Settings › Connections › Add Provider › llama.cpp, with base URL `http://<host>:8000/v1` and the server's API key.
-- **`unsloth start`:** the agent runs on am2Strata instead of Studio:
+- **`unsloth start`:** the agent runs on Prastara instead of Studio:
 
   ```bash
   export UNSLOTH_STUDIO_URL=http://127.0.0.1:8000
@@ -145,7 +145,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -
   unsloth start claude
   ```
 
-  Unsloth remembers the key per server, so later runs need only `UNSLOTH_STUDIO_URL`. A server without an API key still needs some `UNSLOTH_API_KEY` value, because Unsloth's automatic key works only with its own server. `--model <name>` loads another installed model. Context length and the other load settings come from the run config, so `unsloth start` flags for them are refused. When the agent exits, Unsloth's message about `unsloth studio stop` doesn't apply: am2Strata keeps running.
+  Unsloth remembers the key per server, so later runs need only `UNSLOTH_STUDIO_URL`. A server without an API key still needs some `UNSLOTH_API_KEY` value, because Unsloth's automatic key works only with its own server. `--model <name>` loads another installed model. Context length and the other load settings come from the run config, so `unsloth start` flags for them are refused. When the agent exits, Unsloth's message about `unsloth studio stop` doesn't apply: Prastara keeps running.
 
   This relies on what the `unsloth` CLI checks in `/api/health` (`crates/am2strata/src/unsloth.rs`, read from Unsloth 2026.9.11). If an Unsloth update reports no running server, look there first.
 
@@ -159,7 +159,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -
 | `am2strata-run temp-service --model X` | a temporary service, e.g. to try a model; it stops on reboot |
 | `am2strata-run stop-temp-service` | stops the temporary service |
 
-When a `strata-orca` user service is installed on this PC, these swap with it and give it back when am2Strata stops.
+When a `strata-orca` user service is installed on this PC, these swap with it and give it back when Prastara stops.
 
 ## Keeping up with upstream
 
@@ -179,7 +179,7 @@ it changed upstream.
 Updating the engines (what was done on 2026-10-26): back up `engine-poly/` and `engine/`, `git pull --ff-only` in
 PolyStrata, rebuild with its own `setup.py` routine (`build_engine_poly`: build-poly, CUDA 13, sm_86 and sm_120) and,
 when the shared sources changed, `cmake --build build-dual --target strata` for Orca's engine; swap the binaries with a
-rename, never a copy over a running engine; restart am2Strata only when idle (`am2strata-run temp-service`).
+rename, never a copy over a running engine; restart Prastara only when idle (`am2strata-run temp-service`).
 
 ## Security
 
@@ -327,7 +327,7 @@ Neither download holds the media engine, whose audio and video codecs have their
 
 ## HTTPS and secure WebSockets
 
-am2Strata can answer over HTTPS (and `wss://` for streams) on its own port, **8001** by default, next to the API's
+Prastara can answer over HTTPS (and `wss://` for streams) on its own port, **8001** by default, next to the API's
 plain-HTTP port. Turn it on in the web app (**Settings › Secure connection**), from a terminal, or in the run config.
 It applies at once, without a restart, and is kept in the run config.
 
@@ -364,7 +364,7 @@ the server at start with the reason, so it never runs on plain HTTP by surprise.
 `<data>/server-tls/` (the key readable by its owner only).
 
 **Alternative:** `tailscale serve --https=443 http://127.0.0.1:8000` puts Tailscale's own HTTPS in front of
-am2Strata without changing it.
+Prastara without changing it.
 
 ## The live channel: ws:// and wss://
 
@@ -501,8 +501,59 @@ am2strata-run workshop datagen --source ~/Development/Strata-data/workshop/uploa
 am2strata-run workshop dataset ~/Development/Strata-data/workshop/datasets/manual-qa.jsonl --limit 5
 ```
 
+**Built-in recipes** need no documents: each has its own catalogue of task kinds, languages and topics compiled into the
+Workshop, draws one plan per request (the same **Draw** number gives the same plans), and adds its own checks.
+
+| Recipe | Writes | Its own checks | Options |
+|---|---|---|---|
+| `code` | programming requests and expert answers: write, fix, explain, test, refactor, review, design, error messages, CLI tools, agentic plans; Rust drawn most | a task that asks for code has a fenced code block; with **Compile** (`--check-code`), every standard-library-only Rust block must compile with `rustc` | **Languages**: Rust, Python, TypeScript, Go, C, SQL, Bash, HTML and CSS; **Documents**: your own code, to make requests about it |
+| `indic` | native writing in 15 Indian languages: explanations, stories, poems, letters, conversations, instructions, proverbs, summaries | the request and the answer are in the language's own script (70% of the letters, code aside), not transliterated | **Languages**: hi, bn, mr, te, ta, gu, ur, kn, or, ml, pa, as, sa, ne, kok (codes or names; all when empty) |
+| `translate` | translation pairs, half from English into the language and half out of it, with the request worded several ways | the translation is in the target's script, not a copy of the source, and of a plausible length; the judge scores faithfulness | **Languages** as for `indic`; **Documents**: your own texts, translated passage by passage |
+
+```bash
+am2strata-run workshop datagen --recipe code --check-code --count 500 --wait
+am2strata-run workshop datagen --recipe indic --language hi,ta,te,bn --count 1000 --wait
+am2strata-run workshop datagen --recipe translate --language hi,ta --min-score 4 --count 1000 --wait
+am2strata-run workshop datagen --recipe code --source ~/Development/prastara/crates --count 300 --wait
+```
+
+Each record's `meta` holds its plan (the language, or `from` and `to`, and the kind and topic), so a dataset can be
+split or balanced by language afterwards.
+
 A small or base model may not write the JSON the recipe asks for. The job then fails, saying so, and leaves no empty
 file. An instruction-tuned model of 7B or more works best. The judge roughly doubles the time.
+
+**Looped models (Avarta):** a copy of a Llama or Qwen3 model whose middle blocks run more than once with the same
+weights, so it thinks deeper at the same size on disk. Each extra pass enters through a gate (one value per hidden
+channel) that starts closed: the copy answers exactly as its base until it is trained, and the gates train with the
+adapter. Convert carries the loop into the GGUF (`<arch>.loop.start`, `.end`, `.count` and the `loop.gate.<p>`
+tensors), and the Rust engine runs it, each pass with its own attention cache; `--loop-passes 1` on the engine runs
+the base alone, faster. The GPU graph path does not run a loop yet: a looped model runs matrix by matrix. In the web
+app: Workshop › Train › Loop a model.
+
+```bash
+am2strata-run workshop loop ~/models/Qwen3-8B 12..24x2      # blocks 12 to 23 run twice
+am2strata-run workshop convert ~/Development/Strata-data/workshop/Qwen3-8B-loop12-24x2
+```
+
+**Model library:** ready-made recipes (a base model, a task and a `soup.yaml`) for text, code, tools, reasoning,
+vision, OCR, image, speech, music and video models: Soup's recipe catalogue (Apache-2.0), ported to Rust and compiled
+into the Workshop, and Prastara's own (the Mula series, and the speech, music, image and video models Prastara runs).
+Each recipe lists its abilities and whether this Workshop trains it now. The Workshop trains supervised fine-tuning of
+Llama, Mistral, Qwen2 and Qwen3 text models; every other recipe names what is missing, and its config runs in Soup
+itself. In the web app: Workshop › Train › Model library.
+
+```bash
+am2strata-workshop library list --ability ocr
+am2strata-workshop library list --trains
+am2strata-workshop library show mula-code-v0.1
+am2strata-workshop library init qwen3-8b-sft --out ~/runs/qwen3-sft      # soup.yaml and DATA.md
+am2strata-workshop train --soup ~/runs/qwen3-sft/soup.yaml --model ~/models/Qwen3-8B
+am2strata-run workshop library whisper
+```
+
+To take in a newer Soup catalogue: `am2strata-workshop library import --catalog catalog.py --archs
+recipe_base_architectures.json --commit <sha> --out crates/strata-workshop/data/soup-recipes.json`, then rebuild.
 
 **Models:** merge a LoRA adapter (PEFT or Unsloth) into its base, convert a Hugging Face Llama-family model to GGUF
 (byte for byte as llama.cpp's converter), quantize it (as `llama-quantize --pure`), and install it so it appears in the
@@ -573,10 +624,10 @@ through the queue, then a post-training report (Soup's `diagnose`) and sweeps.
 ## The Computer tab: see and use the desktop
 
 With computer use on in sandbox mode (Settings › Computer and browser use), the **Computer** tab shows the private
-desktop am2Strata works on — a virtual X display of its own, never this PC's screen — live, and lets you use it:
+desktop Prastara works on — a virtual X display of its own, never this PC's screen — live, and lets you use it:
 
 - **Take control** to use it with your own mouse and keyboard (for a sign-in, a setting, a fix the job needs). While
-  you have it, am2Strata's computer steps wait; **Hand back** lets the job go on. Closing the tab hands it back.
+  you have it, Prastara's computer steps wait; **Hand back** lets the job go on. Closing the tab hands it back.
 - **Paste to desktop** / **Copy from desktop** move text between your clipboard and the desktop's. The browser lets a
   page use your clipboard only over HTTPS (see above); on plain HTTP you get a box to paste into instead.
 - **Open an app** starts one of the allowed apps (Settings › Computer and browser use › Allowed apps) on that desktop.
@@ -590,11 +641,11 @@ Editor, Files, Calculator) work as they are.
 
 From a terminal: `am2strata-run computer status | screenshot desk.png | take | give | copy | paste "text" |
 type "text" | open <app>`. The stream is a WebSocket (`wss://` on the HTTPS port); only the server's own key opens it,
-and only from am2Strata's own page.
+and only from Prastara's own page.
 
 ## The sandbox VM: a whole computer for computer use
 
-Computer use can run in its own small **Debian 13 virtual machine** that am2Strata creates and runs itself (QEMU with
+Computer use can run in its own small **Debian 13 virtual machine** that Prastara creates and runs itself (QEMU with
 KVM; no root, no Docker). Inside it the agent is root: it installs and removes software, runs a shell and uses a
 desktop, and nothing in it can touch this PC. Turn it on in **Settings › Computer and browser use › Mode: Sandbox VM**
 (`"computer": {"use": true, "mode": "vm"}`); you can also use the VM yourself from the **Computer** tab without that.
@@ -630,7 +681,7 @@ device; Mullvad and Surfshark have their apps; any other provider works with its
 (`sudo wg-quick up ./provider.conf`). Only the VM's traffic goes through the VPN, never this PC's.
 
 **Private.** The VM's network is QEMU's user-mode network: it can reach the internet, nothing can reach it. Its screen
-and shell go over SSH on this PC's loopback with keys am2Strata made (the VM's host key is checked), into Unix
+and shell go over SSH on this PC's loopback with keys Prastara made (the VM's host key is checked), into Unix
 sockets in a private folder. Everything is in `<data>/sandbox`; **Reset** deletes the VM and the next start makes a
 new one.
 
@@ -696,7 +747,7 @@ reads a page's main text, like any media source (public addresses only).
 `ask_expert(expert, question, context?)` lets the main model send one sub-question to a specialist model that answers
 within the same turn — the result comes back and the chat continues with it, like a web search or a media tool. Unlike
 those, an expert is not among this PC's default tools: you name them in the run config, each as an OpenAI-compatible
-endpoint (another am2Strata, a cluster node, or llama-server). The specialist also gets the user's original request (the
+endpoint (another Prastara, a cluster node, or llama-server). The specialist also gets the user's original request (the
 last message of the chat), so it sees the whole job and not only the planner's brief.
 
 ```json
@@ -750,10 +801,10 @@ Then add to the run config (`strata-<model>.json`):
 "browser": { "connect": "http://127.0.0.1:9222" }
 ```
 
-am2Strata attaches to that Chrome: it opens and drives tabs there, and when it stops it closes only the tabs it opened,
+Prastara attaches to that Chrome: it opens and drives tabs there, and when it stops it closes only the tabs it opened,
 never your browser. Downloads are still denied, private and LAN addresses are still blocked unless `allow_private_urls`,
 and typing a password or submitting a form still waits for your Allow. Sign in to that Chrome once and the sessions stay in
-its profile folder. This is your own session, used by your choice; am2Strata does nothing to defeat a site's checks.
+its profile folder. This is your own session, used by your choice; Prastara does nothing to defeat a site's checks.
 
 ## Installing a release (Linux, macOS, Windows)
 
@@ -767,11 +818,11 @@ without that: the GPU kernels' build needs a prebuilt LLVM (tracel-llvm 20.1.4-7
 or Windows Arm64 and does not unpack on Linux arm64.
 
 ```bash
-curl -fsSL https://github.com/abhaymin/am2strata/releases/latest/download/install.sh | sh       # Linux, macOS
+curl -fsSL https://github.com/abhaymin/prastara/releases/latest/download/install.sh | sh       # Linux, macOS
 ```
 
 ```powershell
-irm https://github.com/abhaymin/am2strata/releases/latest/download/install.ps1 | iex            # Windows
+irm https://github.com/abhaymin/prastara/releases/latest/download/install.ps1 | iex            # Windows
 ```
 
 **What they do:**
@@ -807,7 +858,7 @@ Options follow `sh -s --` (`curl -fsSL .../install.sh | sh -s -- --service --wit
 |---|---|---|
 | Linux | the systemd user service `am2strata-app.service` (`~/.config/systemd/user`) | `systemctl --user status am2strata-app`, `journalctl --user -u am2strata-app` |
 | macOS | the launchd agent `io.github.abhaymin.am2strata` (`~/Library/LaunchAgents`) | `launchctl print gui/$UID/io.github.abhaymin.am2strata`; log in `~/.local/share/am2strata/service.log` |
-| Windows | a shortcut in your Startup folder, "am2Strata server" | delete the shortcut, or `-NoService` |
+| Windows | a shortcut in your Startup folder, "Prastara server" | delete the shortcut, or `-NoService` |
 
 It starts once a model is there (`am2strata pull ...`). On Linux, `loginctl enable-linger $USER` starts it at boot,
 before you sign in. This is not the `am2strata-boot` service of the build from source (section 5), which drives
@@ -836,7 +887,7 @@ am2strata doctor                          # or: am2strata-run doctor
 ```
 
 ```text
-am2Strata 0.1.8 on linux x86_64
+Prastara 0.1.8 on linux x86_64
 
   ready     HTTPS                           built in (am2strata-run tls self-signed)
   ready     Workshop                        included (convert, quantize, merge, training data)

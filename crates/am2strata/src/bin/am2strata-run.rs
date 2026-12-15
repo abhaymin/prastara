@@ -1,4 +1,4 @@
-//! am2strata-run: the launcher (it replaced run.py; am2Strata has no Python).
+//! am2strata-run: the launcher (it replaced run.py; Prastara has no Python).
 //!
 //!   cargo run -q --release --bin am2strata-run -- serve --port 8001          in the foreground
 //!   cargo run -q --release --bin am2strata-run -- serve --take-over --port 8000
@@ -8,7 +8,7 @@
 //!                                       it stops (however it stops: a crash, stop-temp-service, a reboot)
 //!   cargo run -q --release --bin am2strata-run -- stop-temp-service
 //!   cargo run -q --release --bin am2strata-run -- install --port 8000
-//!                                       make am2Strata the service that starts at boot in place of strata-orca
+//!                                       make Prastara the service that starts at boot in place of strata-orca
 //!   cargo run -q --release --bin am2strata-run -- uninstall      give the boot service back to strata-orca
 //!   cargo run -q --release --bin am2strata-run -- test           the whole test suite (no GPU)
 //!   cargo run -q --release --bin am2strata-run -- pull unsloth/Qwen3.6-35B-A3B-GGUF            list its quantizations
@@ -46,7 +46,7 @@ const TEMP_UNIT: &str = "am2strata";
 const BOOT_UNIT: &str = "am2strata-boot";
 
 #[derive(Parser)]
-#[command(name = "am2strata-run", version, about = "Run am2Strata: in the foreground, as a temporary service, or as the boot service")]
+#[command(name = "am2strata-run", version, about = "Run Prastara: in the foreground, as a temporary service, or as the boot service")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -69,12 +69,12 @@ enum Cmd {
     },
     /// stop the temporary service; strata-orca starts again
     StopTempService,
-    /// make am2Strata the service that starts at boot, in place of strata-orca
+    /// make Prastara the service that starts at boot, in place of strata-orca
     Install {
         #[command(flatten)]
         s: ServerArgs,
     },
-    /// remove am2Strata's boot service and enable strata-orca again
+    /// remove Prastara's boot service and enable strata-orca again
     Uninstall,
     /// run the whole test suite (no GPU)
     Test,
@@ -91,15 +91,22 @@ enum Cmd {
     },
     /// download a model from Hugging Face and write its run config (no --quant: list what the repository offers)
     Pull(PullArgs),
-    /// coding agents on am2Strata, this PC's or another's: list | start <agent> | setup <agent> | reset <agent> | show <agent>
+    /// coding agents on Prastara, this PC's or another's: list | start <agent> | setup <agent> | reset <agent> | show <agent>
     Agent(AgentArgs),
-    /// run a coding agent on am2Strata once, as `unsloth start <agent>` does: `agentrun opencode`,
+    /// run a coding agent on Prastara once, as `unsloth start <agent>` does: `agentrun opencode`,
     /// `agentrun claude --model tiel --continue`; --model, --small-model, --url, --api-key and --dry-run are
-    /// am2Strata's, every other argument goes to the agent
+    /// Prastara's, every other argument goes to the agent
     #[command(disable_help_flag = true)]
     Agentrun {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
+    },
+    /// model packs (Kosha, .kosha; older .am2aipac files are read too): one file holding a model, its image projector and its experts laid out for a fast
+    /// load: `pack build --model m.gguf --mmproj mmproj.gguf --out m.kosha`, `pack inspect|verify|unpack`
+    #[cfg(feature = "pack")]
+    Pack {
+        #[command(subcommand)]
+        cmd: PackCmd,
     },
     /// a native pack for the strata engine from a model's GGUF (Orca, Qwen3.8 Flash Next)
     IqPack {
@@ -148,13 +155,15 @@ enum Cmd {
     },
     /// the Workshop through the running server (its jobs show in the web app's Workshop tab):
     /// convert <hf-folder> | quantize <gguf> --type q4_k | merge <base> <adapter> | strata <gguf> [--name N]
-    /// | datagen [<doc>] --source <doc> --recipe qa --count 100 | upload <file> | dataset <jsonl>
+    /// | loop <hf-folder> 12..24x2 (a looped copy: blocks 12-23 run twice, behind gates that start closed)
+    /// | datagen [<doc>] --source <doc> --recipe qa|chat|instruct|code|indic|translate --count 100 | upload <file>
+    /// | dataset <jsonl> | library [<search>] | library-init <recipe>
     /// | jobs | job <id> | cancel <id> | files
     Workshop {
         action: String,
-        /// convert/quantize: the input; merge: the base model; job/cancel: the job id
+        /// convert/quantize/loop: the input; merge: the base model; job/cancel: the job id
         first: Option<String>,
-        /// merge: the adapter folder
+        /// merge: the adapter folder; loop: the blocks and passes, <start>..<end>[x<passes>]
         second: Option<String>,
         #[arg(long)]
         out: Option<String>,
@@ -268,7 +277,7 @@ enum Cmd {
         #[arg(long, default_value = "~/Development/PolyStrata")]
         models_dir: String,
     },
-    /// the sandbox VM (a Debian virtual machine am2Strata runs; anything may be installed in it):
+    /// the sandbox VM (a Debian virtual machine Prastara runs; anything may be installed in it):
     /// status | start | stop | pause | shutdown | setup | download | reset --yes | apps | install <app> |
     /// install --kind apt|flatpak|deb|appimage <target> | remove … | open <app> | exec [--root] <command> |
     /// settings key=value … | ads on|off [--lists pihole,adguard] [allowed.domain …] | snapshot [name] | snapshots |
@@ -429,14 +438,17 @@ enum Cmd {
     },
     /// media generation from a terminal (docs/GAPS-PLAN B; docs/MEDIA.md has every example):
     /// image "prompt" [--size WxH] [--model M] [--n N] --out file.png | video "prompt" [--frames N] [--size WxH] [--format mp4|gif|apng] [--model M] --out file |
-    /// speak "text" [--voice V] [--model M] --out file.wav | transcribe <file> [--language xx] [--format json|text|srt|vtt|verbose_json] [--translate] [--out file] |
+    /// speak "text" [--voice V] [--model M] --out file.wav | transcribe <file> [--language xx] [--response-format json|text|srt|vtt|verbose_json] [--translate] [--out file] |
     /// song "prompt" [--lyrics file.txt] [--seconds N] --out file.wav | check <file> [--expect "text"] [--language xx] (prints each finding; exit 1 when any is not ok) |
     /// dub <request.json> [--out file.wav] | produce <plan.json> [--out file.wav] (posts the plan, polls step N of M every 3 s, then downloads the content) |
-    /// job <id> [--out file] (the job status; with --out also its /content)
+    /// job <id> [--out file] (the job status; with --out also its /content) |
+    /// compose --out video.mp4 -- <request.json> (pictures, clips, audio and captions into one MP4; local files go inside the request) |
+    /// thumbnail --out thumb.jpg -- <request.json> | judge [--brief text|file] [--min-score 7] -- <video> (hard checks, then a model that sees
+    /// the frames scores picture, captions, fit, sequence and thumbnail; exit 1 unless it passes). A file argument goes after --
     Media {
         action: String,
-        /// the prompt (image/speak/song) or the file to send (transcribe/check/dub/produce); an id for job
-        #[arg(last = true)]
+        /// the prompt (image/speak/song) or the file to send (transcribe/check/dub/produce); an id for job. Either right
+        /// after the action (`media image "a lake" --out a.png`) or after `--` (`media judge --brief b.txt -- v.mp4`)
         first: Option<String>,
         #[command(flatten)]
         m: bin_media::MediaOpts,
@@ -604,7 +616,7 @@ struct AgentArgs {
     /// claude, codex, opencode, pi, droid, qwen, aider, goose, omp, crush, hermes, openclaw, continue, cline,
     /// kilocode, zed, vscode (agy and cursor-agent take no custom endpoint)
     agent: Option<String>,
-    /// another am2Strata, e.g. http://192.168.1.20:8000 (default: this PC's, from the run configs)
+    /// another Prastara, e.g. http://192.168.1.20:8000 (default: this PC's, from the run configs)
     #[arg(long, env = "AM2STRATA_URL")]
     url: Option<String>,
     /// that server's API key (default: this PC's run config's)
@@ -814,13 +826,13 @@ fn temp_service(s: &ServerArgs) -> ExitCode {
     }
     quiet_systemctl(&["reset-failed", TEMP_UNIT]);
     if active(BOOT_UNIT) {
-        say(format!("{BOOT_UNIT} (am2Strata's boot service) is running already"));
+        say(format!("{BOOT_UNIT} (Prastara's boot service) is running already"));
         return ExitCode::FAILURE;
     }
     free_gpu();
     let root = root().display().to_string();
     let mut unit = vec!["systemd-run".to_string(), "--user".into(), format!("--unit={TEMP_UNIT}"),
-                        "--description=am2Strata (temporary)".into(), format!("--working-directory={root}"),
+                        "--description=Prastara (temporary)".into(), format!("--working-directory={root}"),
                         format!("--property=Conflicts={SERVICE}.service"),
                         format!("--property=ExecStopPost=/usr/bin/systemctl --user start {SERVICE}.service"),
                         "--property=KillSignal=SIGINT".into(), "--property=TimeoutStopSec=90".into()];
@@ -842,14 +854,14 @@ fn unit_dir() -> PathBuf {
     PathBuf::from(expand("~/.config/systemd/user"))
 }
 
-/// The boot service: the same place in the system as strata-orca (port, configs, models, linger), am2Strata's binary.
+/// The boot service: the same place in the system as strata-orca (port, configs, models, linger), Prastara's binary.
 fn install(s: &ServerArgs) -> ExitCode {
     if !build() || !check(s) {
         return ExitCode::FAILURE;
     }
     let cmd = server_cmd(s).iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
     let text = format!(
-        "[Unit]\nDescription=am2Strata server (port {port}); replaces {SERVICE} while installed\nAfter=network-online.target\n\
+        "[Unit]\nDescription=Prastara server (port {port}); replaces {SERVICE} while installed\nAfter=network-online.target\n\
          Conflicts={SERVICE}.service\n\n[Service]\nType=simple\nWorkingDirectory={root}\nExecStartPre={wait} wait-gpus\n\
          TimeoutStartSec=240\nExecStart={cmd}\nKillSignal=SIGINT\n\
          Restart=on-failure\nRestartSec=15\nTimeoutStopSec=90\n\n[Install]\nWantedBy=default.target\n",
@@ -874,7 +886,7 @@ fn install(s: &ServerArgs) -> ExitCode {
         say(format!("{BOOT_UNIT} did not become ready; see journalctl --user -u {BOOT_UNIT}. `am2strata-run uninstall` restores {SERVICE}"));
         return ExitCode::FAILURE;
     }
-    say(format!("am2Strata now starts at boot ({BOOT_UNIT}); {SERVICE} is disabled. Undo: am2strata-run uninstall"));
+    say(format!("Prastara now starts at boot ({BOOT_UNIT}); {SERVICE} is disabled. Undo: am2strata-run uninstall"));
     ExitCode::SUCCESS
 }
 
@@ -930,7 +942,7 @@ async fn pull_async(p: PullArgs) -> Result<(), String> {
     if p.quant.is_none() && p.file.is_empty() {
         let qs = strata_hub::pull::list(&repo, token).await?;
         if qs.is_empty() {
-            return Err(format!("{repo} has no GGUF files (am2Strata runs GGUF models)"));
+            return Err(format!("{repo} has no GGUF files (Prastara runs GGUF models)"));
         }
         say("quantizations (pass one with --quant):");
         for (q, size, n) in qs {
@@ -1001,6 +1013,8 @@ fn main() -> ExitCode {
             Ok(a) => agent(a),
             Err(e) => { eprintln!("{e}"); ExitCode::from(2) }
         },
+        #[cfg(feature = "pack")]
+        Cmd::Pack { cmd } => done(pack_cmd(cmd)),
         Cmd::IqPack { gguf, out, base, skip_experts, compat_bf16, experts_bin } => done(strata_pack::iq_pack::run(&strata_pack::iq_pack::Options {
             gguf: expand_path(&gguf), out: expand_path(&out), base: base.map(|b| expand_path(&b)), skip_experts, compat_bf16, experts_bin })),
         Cmd::MtpFetch { cmd, out, only } => {
@@ -1095,6 +1109,107 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "pack")]
+#[derive(Subcommand)]
+enum PackCmd {
+    /// build a pack from a GGUF model: tensor bytes are copied unchanged, the experts regrouped one record each
+    Build {
+        /// the model's GGUF (one file)
+        #[arg(long)]
+        model: PathBuf,
+        /// the image projector beside it
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        /// an importance matrix, kept in the pack for re-quantizing
+        #[arg(long)]
+        imatrix: Option<PathBuf>,
+        /// an expert profile (as --expert-profile-save writes): the experts are stored in its order, hottest first
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// run defaults, a JSON object (context length, device split, sampling)
+        #[arg(long)]
+        defaults: Option<PathBuf>,
+        /// the pack to write: <name>.kosha
+        #[arg(long)]
+        out: PathBuf,
+        /// the pack's name (default: the output file's name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// what a pack holds: its sources, sections, tensors and expert records
+    Inspect {
+        pack: PathBuf,
+        /// the whole index as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// check every section's checksum and that each source rebuilds to the file it was packed from
+    Verify { pack: PathBuf },
+    /// write the source files (the GGUF, the projector, ...) back out, byte for byte
+    Unpack {
+        pack: PathBuf,
+        /// the folder to write them into
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[cfg(feature = "pack")]
+fn pack_cmd(cmd: PackCmd) -> Result<(), String> {
+    let gib = |b: u64| format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64);
+    match cmd {
+        PackCmd::Build { model, mmproj, imatrix, profile, defaults, out, name } => {
+            let t = std::time::Instant::now();
+            let ex = |p: Option<PathBuf>| p.map(|p| expand_path(&p));
+            let o = am2pack::BuildOptions { model: expand_path(&model), mmproj: ex(mmproj), imatrix: ex(imatrix), profile: ex(profile), defaults: ex(defaults), out: expand_path(&out), name };
+            let s = am2pack::build(&o, &mut |line| eprintln!("{line}"))?;
+            println!("{}: {} in {:.1} s; {} tensors: {} in core, {} stacked expert tensors as {} records ({} order), {} image",
+                o.out.display(), gib(s.bytes), t.elapsed().as_secs_f64(), s.tensors, s.core_tensors, s.split_tensors, s.expert_records, s.expert_order, s.image_tensors);
+            Ok(())
+        }
+        PackCmd::Inspect { pack, json } => {
+            let p = am2pack::Pack::open(&expand_path(&pack))?;
+            let ix = &p.index;
+            if json {
+                println!("{}", serde_json::to_string_pretty(ix).map_err(|e| e.to_string())?);
+                return Ok(());
+            }
+            let m = &ix.manifest;
+            println!("{} (format version {}, {})", m.name, ix.version, m.created_by);
+            println!("architecture {}; {} tensors; {} expert records ({} per layer, {} order)", m.architecture, ix.tensors.len(), ix.experts.len(), m.expert_count, m.expert_order);
+            for (k, v) in &m.extra {
+                println!("  {k}: {v}");
+            }
+            println!("sources:");
+            for s in &ix.sources {
+                println!("  {:<9} {}  {}  sha256 {}", s.role, s.file, gib(s.size), s.sha256);
+            }
+            println!("sections:");
+            for s in &ix.sections {
+                println!("  {:<12} {:<8} at {:>12}  {:>10}", s.kind, s.name, s.off, gib(s.len));
+            }
+            if let (Some(a), Some(b)) = (ix.experts.first(), ix.experts.iter().map(|r| r.len).max()) {
+                println!("expert record: {} parts, up to {:.2} MiB; first is layer {} expert {}", a.parts.len(), b as f64 / (1 << 20) as f64, a.layer, a.expert);
+            }
+            Ok(())
+        }
+        PackCmd::Verify { pack } => {
+            let t = std::time::Instant::now();
+            for line in am2pack::Pack::open(&expand_path(&pack))?.verify()? {
+                println!("{line}");
+            }
+            println!("ok in {:.1} s", t.elapsed().as_secs_f64());
+            Ok(())
+        }
+        PackCmd::Unpack { pack, out } => {
+            for f in am2pack::unpack(&am2pack::Pack::open(&expand_path(&pack))?, &expand_path(&out))? {
+                println!("{}", f.display());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn done(r: Result<(), String>) -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -1110,7 +1225,7 @@ fn expand_path(p: &std::path::Path) -> PathBuf {
 }
 
 /// The media engine's pull: its catalog's files for `model`, into <data-dir>/media (resumable, SHA-256 checked).
-/// `upstream-check`: per repository of tools/upstream.json, how far its branch is from the commit am2Strata ported
+/// `upstream-check`: per repository of tools/upstream.json, how far its branch is from the commit Prastara ported
 /// (PolyStrata: also the local checkout), Strata's newest tag against the version PolyStrata carries, and per ported
 /// file whether upstream's blob changed since. Read-only: GitHub's API (GITHUB_TOKEN if set) and `git` in the checkout.
 fn upstream_check(manifest: Option<PathBuf>) -> ExitCode {
@@ -1243,8 +1358,8 @@ fn media_pull(model: &str, data_dir: &Path) -> ExitCode {
 /// `workshop datagen` (training data written by the loaded model) and `workshop dataset` (paging through one).
 #[derive(clap::Args, Debug, Default)]
 struct DatagenOpts {
-    /// datagen: qa (questions and answers from documents), chat (multi-turn chats about them) or instruct (more like
-    /// the --seeds examples)
+    /// datagen: qa (questions and answers from documents), chat (multi-turn chats about them), instruct (more like
+    /// the --seeds examples), or the built-in code, indic (15 Indian languages) and translate (English <-> them)
     #[arg(long)]
     recipe: Option<String>,
     /// datagen: a document or folder (repeat it); text, Markdown, code, HTML or PDF
@@ -1267,8 +1382,19 @@ struct DatagenOpts {
     min_score: Option<u64>,
     #[arg(long)]
     topic: Option<String>,
+    /// datagen: the language to write in; indic/translate: Indian languages (hi,ta,... or names; all when not given);
+    /// code: programming languages
     #[arg(long)]
     language: Option<String>,
+    /// datagen code/indic/translate: the draw from the built-in catalogue
+    #[arg(long)]
+    seed: Option<u64>,
+    /// datagen code: compile each self-contained Rust answer and drop those that fail
+    #[arg(long)]
+    check_code: bool,
+    /// datagen: the model to write with (any the server lists; default the loaded one)
+    #[arg(long = "writer")]
+    writer: Option<String>,
     /// dataset: the first record to show, and how many
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -1313,6 +1439,15 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             "merge" => serde_json::json!({"kind": "merge", "base": abs(first.clone().ok_or("merge <base-folder> <adapter-folder>")?),
                                           "adapter": abs(second.clone().ok_or("merge <base-folder> <adapter-folder>")?),
                                           "output": out.clone().map(abs)}),
+            "loop" => {
+                const USE: &str = "loop <hf-folder> <start>..<end>[x<passes>] (e.g. 12..24x2: blocks 12 to 23 run twice)";
+                let spec = second.clone().ok_or(USE)?;
+                let (range, passes) = spec.split_once('x').map_or((spec.as_str(), "2"), |(r, p)| (r, p));
+                let (a, b) = range.split_once("..").ok_or(USE)?;
+                let num = |v: &str| v.trim().parse::<u64>().map_err(|_| USE.to_string());
+                serde_json::json!({"kind": "loop", "input": abs(first.clone().ok_or(USE)?), "start": num(a)?, "end": num(b)?,
+                                   "passes": num(passes)?, "output": out.clone().map(abs)})
+            }
             "strata" => serde_json::json!({"kind": "strata", "input": abs(first.clone().ok_or("strata <gguf> [--name N]")?),
                                            "name": install.0.clone(), "display_name": install.1.clone(), "overwrite": install.2}),
             "datagen" => {
@@ -1321,7 +1456,8 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 serde_json::json!({"kind": "datagen", "recipe": dg.recipe.clone().unwrap_or_else(|| "qa".into()), "sources": sources,
                                    "seeds": dg.seeds.clone().map(abs), "output": out.clone().map(abs), "count": dg.count,
                                    "per_chunk": dg.per_chunk, "chunk_chars": dg.chunk_chars, "temperature": dg.temperature,
-                                   "min_score": dg.min_score, "topic": dg.topic.clone(), "language": dg.language.clone()})
+                                   "min_score": dg.min_score, "topic": dg.topic.clone(), "language": dg.language.clone(),
+                                   "seed": dg.seed, "check_code": dg.check_code, "model": dg.writer.clone()})
             }
             "upload" => {
                 let file = first.clone().ok_or("upload <file>")?;
@@ -1350,6 +1486,28 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             "jobs" => {
                 let j = send(client.get(format!("{url}/v1/workshop/jobs")))?;
                 for x in j["jobs"].as_array().into_iter().flatten() { show(x); }
+                return Ok(());
+            }
+            "library" => {
+                // library [<search>] lists the recipes; library <name> --out x is not here: `library-init <name>`
+                let j = send(client.get(format!("{url}/v1/workshop/library")))?;
+                let q = first.clone().unwrap_or_default().to_lowercase();
+                let mut n = 0;
+                for r in j["recipes"].as_array().into_iter().flatten() {
+                    let hay = format!("{} {} {} {}", r["name"], r["model"], r["description"], r["abilities"]).to_lowercase();
+                    if !q.is_empty() && !hay.contains(&q) { continue; }
+                    n += 1;
+                    println!("{:<34} {:<8} {:<9} {}", r["name"].as_str().unwrap_or(""), r["task"].as_str().unwrap_or(""),
+                             if r["workshop"]["status"] == "trains" { "trains" } else { "not yet" },
+                             r["abilities"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default());
+                }
+                println!("{n} recipes; `workshop library-init <name>` sets one up");
+                return Ok(());
+            }
+            "library-init" => {
+                let name = first.clone().ok_or("library-init <recipe name>")?;
+                let j = send(client.post(format!("{url}/v1/workshop/library")).json(&serde_json::json!({"name": name})))?;
+                println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
                 return Ok(());
             }
             "files" => {
@@ -1707,7 +1865,7 @@ fn computer_cmd(action: &str, arg: Option<String>, url: Option<String>, api_key:
             "copy" => print!("{}", j["text"].as_str().unwrap_or("")),
             "status" | "take" | "give" => println!("computer use: {}, mode {}, {}{}",
                 if j["on"] == true { "on" } else { "off" }, j["mode"].as_str().unwrap_or("?"),
-                if j["operator_in_control"] == true { "you have control" } else { "am2Strata may act" },
+                if j["operator_in_control"] == true { "you have control" } else { "Prastara may act" },
                 j["apps"].as_array().filter(|a| !a.is_empty()).map(|a| format!(", apps: {}", a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default()),
             _ => println!("done"),
         }
@@ -2242,7 +2400,7 @@ fn agent(a: AgentArgs) -> ExitCode {
     }
 }
 
-/// `agentrun <agent> [options] [agent arguments]`: am2Strata's own options wherever they are, the rest (and all after
+/// `agentrun <agent> [options] [agent arguments]`: Prastara's own options wherever they are, the rest (and all after
 /// `--`) for the agent, in their order.
 fn agentrun_args(args: Vec<String>) -> Result<AgentArgs, String> {
     const USAGE: &str = "usage: am2strata agentrun <agent> [--model M] [--small-model M] [--url U] [--api-key K] [--tools web,image] [--dry-run] [agent arguments]\n\

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 workspace = "../strata-hybrid"
-description = "am2Strata's GPU kernels in Rust (CubeCL): one source for NVIDIA (CUDA), AMD (ROCm/HIP) and any Vulkan GPU (wgpu), integrated ones included"
+description = "Prastara's GPU kernels in Rust (CubeCL): one source for NVIDIA (CUDA), AMD (ROCm/HIP) and any Vulkan GPU (wgpu), integrated ones included"
 
 [features]
 default = ["cuda", "hip", "wgpu"]
@@ -16,9 +16,10 @@ wgpu = ["cubecl/wgpu"]
 [dependencies]
 # 0.10: the last release for rustc 1.93 (0.11 needs 1.95)
 cubecl = { version = "=0.10.0", default-features = false, features = ["std", "cpu"] }
+# the IQ quants' grids (kernels::table_for)
+strata-pack = { path = "../strata-pack" }
 
 [dev-dependencies]
-strata-pack = { path = "../strata-pack" }
 
 # the native Metal backend (src/native.rs): objc2's bindings, the versions wgpu already brings in
 [target.'cfg(target_os = "macos")'.dependencies]
