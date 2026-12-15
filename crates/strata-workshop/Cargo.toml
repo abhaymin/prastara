@@ -33,5 +33,7 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 [features]
+# training on Apple's GPU (`train --device metal`): candle's Metal backend; the CPU build stays the default
+metal = ["candle-core/metal", "candle-nn/metal"]
 # training on NVIDIA GPUs (candle's CUDA backend; needs the CUDA toolkit at build time)
 cuda = ["candle-core/cuda", "candle-nn/cuda"]

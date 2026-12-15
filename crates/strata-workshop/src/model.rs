@@ -474,6 +474,11 @@ impl CustomOp1 for FrozenLinear {
         take_cuda(&self.y, "frozen-half-linear")
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "frozen-half-linear")
+    }
+
     fn bwd(&self, _arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {
         // grad · W, a slice of W's rows at a time when W is large (see `WIDEN_ROWS_MAX`)
         let rows = self.w.dim(0)?;
@@ -524,6 +529,11 @@ impl CustomOp1 for MaskedSoftmax {
         take_cuda(&self.y, "masked-softmax")
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "masked-softmax")
+    }
+
     fn bwd(&self, _arg: &Tensor, res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {
         let gy = grad_res.mul(res)?;
         let inner = gy.broadcast_sub(&res.broadcast_mul(&gy.sum_keepdim(D::Minus1)?)?)?;
@@ -540,18 +550,29 @@ fn take_value(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(
     Ok((CpuStorage::F32(y.flatten_all()?.to_vec1::<f32>()?), shape))
 }
 
-/// The same on a GPU: the value already sits on the card, and is handed over as a copy of its own (contiguous).
+/// The same on a GPU: the value already sits in device memory, so it is handed over as one device-side copy of its
+/// buffer, never through the CPU. `try_clone` copies the whole buffer, so a view (or a contiguous tensor that starts
+/// past offset 0) is first copied into a fresh buffer of its own.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn take_device<S: candle_core::backend::BackendStorage>(slot: &Mutex<Option<Tensor>>, name: &str,
+                                                        pick: impl Fn(&candle_core::Storage) -> Option<&S>) -> candle_core::Result<(S, Shape)> {
+    let y = slot.lock().map_err(|_| candle_core::Error::Msg(format!("{name}: lock")))?.take()
+        .ok_or_else(|| candle_core::Error::Msg(format!("{name}: forward ran twice")))?;
+    let y = if y.is_contiguous() && y.layout().start_offset() == 0 { y } else { y.affine(1.0, 0.0)? };
+    let shape = y.shape().clone();
+    let (storage, layout) = y.storage_and_layout();
+    let s = pick(&storage).ok_or_else(|| candle_core::Error::Msg(format!("{name}: the value is on another device than its input")))?;
+    Ok((s.try_clone(layout)?, shape))
+}
+
 #[cfg(feature = "cuda")]
 fn take_cuda(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
-    use candle_core::backend::BackendStorage;
-    let y = slot.lock().map_err(|_| candle_core::Error::Msg(format!("{name}: lock")))?.take()
-        .ok_or_else(|| candle_core::Error::Msg(format!("{name}: forward ran twice")))?
-        .contiguous()?;
-    let (storage, layout) = y.storage_and_layout();
-    match &*storage {
-        candle_core::Storage::Cuda(c) => Ok((c.try_clone(layout)?, y.shape().clone())),
-        _ => Err(candle_core::Error::Msg(format!("{name}: the value is not on a GPU"))),
-    }
+    take_device(slot, name, |s| match s { candle_core::Storage::Cuda(c) => Some(c), _ => None })
+}
+
+#[cfg(feature = "metal")]
+fn take_metal(slot: &Mutex<Option<Tensor>>, name: &str) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+    take_device(slot, name, |s| match s { candle_core::Storage::Metal(m) => Some(m), _ => None })
 }
 
 /// `x` on `dev`, its gradient sent back the same way. Between two GPUs the move goes through host memory: candle's
@@ -631,6 +652,12 @@ impl CustomOp3 for ChunkedAttention {
     fn cuda_fwd(&self, _: &candle_core::CudaStorage, _: &Layout, _: &candle_core::CudaStorage, _: &Layout, _: &candle_core::CudaStorage, _: &Layout)
         -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         take_cuda(&self.y, "chunked-attention")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _: &candle_core::MetalStorage, _: &Layout, _: &candle_core::MetalStorage, _: &Layout, _: &candle_core::MetalStorage, _: &Layout)
+        -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "chunked-attention")
     }
 
     fn bwd(&self, q: &Tensor, k: &Tensor, v: &Tensor, res: &Tensor, grad: &Tensor) -> candle_core::Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
@@ -818,6 +845,11 @@ impl CustomOp1 for CheckpointBlock {
     #[cfg(feature = "cuda")]
     fn cuda_fwd(&self, _storage: &candle_core::CudaStorage, _layout: &Layout) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         take_cuda(&self.y, "checkpointed-block")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(&self, _storage: &candle_core::MetalStorage, _layout: &Layout) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
+        take_metal(&self.y, "checkpointed-block")
     }
 
     fn bwd(&self, arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> candle_core::Result<Option<Tensor>> {

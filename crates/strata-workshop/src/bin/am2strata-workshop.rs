@@ -298,11 +298,12 @@ struct RunArgs {
     /// hold the frozen base as f32, f16 or bf16 (half the memory; LoRA and the loss stay f32)
     #[arg(long)]
     base_dtype: Option<String>,
-    /// where to train: cpu (default) or GPUs, e.g. cuda:0,cuda:1 (the blocks split between them; needs a cuda build)
+    /// where to train: cpu (default), metal (Apple's GPU; needs a metal build) or NVIDIA GPUs, e.g. cuda:0,cuda:1 (the
+    /// blocks split between them; needs a cuda build)
     #[arg(long, value_delimiter = ',')]
     devices: Vec<String>,
     /// recompute each trained block's activations in the backward pass (less memory, about a third more time)
-    #[arg(long)]
+    #[arg(long, alias = "recompute")]
     gradient_checkpointing: bool,
     #[arg(long)]
     lr: Option<f64>,
@@ -343,7 +344,7 @@ struct RunArgs {
     /// CPU threads (all cores when not given)
     #[arg(long)]
     threads: Option<usize>,
-    /// one device: cpu (default) or cuda:N; for several, --devices
+    /// one device: cpu (default), metal, cuda or cuda:N (gpu: this machine's kind); for several, --devices
     #[arg(long, default_value = "cpu")]
     device: String,
 }
@@ -384,6 +385,10 @@ impl RunArgs {
         if let Some(d) = &self.base_dtype { s.base_dtype = BaseDtype::from_s(d).map_err(|e| e.to_string())?; }
         s.devices = if self.devices.is_empty() && self.device != "cpu" { vec![self.device.clone()] } else { self.devices.clone() };
         s.gradient_checkpointing = self.gradient_checkpointing;
+        // a GPU that is not there (or not in this build) is refused before any data is read or anything written
+        if s.devices.iter().any(|d| d.trim() != "cpu") {
+            strata_workshop::finetune::open_devices(&s.devices).map_err(|e| format!("{e:#}"))?;
+        }
         if let Some(v) = self.lr { s.lr = v; }
         if let Some(v) = self.epochs { s.epochs = v; }
         if let Some(v) = self.max_steps { s.max_steps = Some(v); }

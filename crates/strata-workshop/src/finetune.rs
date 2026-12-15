@@ -84,29 +84,46 @@ pub struct TrainSettings {
     pub chat_template: Option<PathBuf>,
     /// score every token, not only the assistant's (Soup's `train_on_responses_only: false`)
     pub score_everything: bool,
-    /// where the model trains: `cpu` (the default), or GPUs such as `cuda:0,cuda:1`, the blocks split between them
+    /// where the model trains: `cpu` (the default), `metal` (Apple's GPU), or NVIDIA GPUs such as `cuda:0,cuda:1`, the
+    /// blocks split between them
     pub devices: Vec<String>,
     /// recompute each trained block's activations in the backward pass instead of keeping them (less memory, about
     /// one more forward pass of work)
     pub gradient_checkpointing: bool,
 }
 
-/// The devices named by `--devices` (`cpu`, `cuda:N`), opened.
+/// The devices named by `--devices` (`cpu`, `metal`, `cuda`, `cuda:N`; `gpu` is this machine's kind of GPU), opened.
+/// A GPU this build has no backend for, or that the machine does not have, is an error that says which.
 pub fn open_devices(names: &[String]) -> Result<Vec<Device>> {
     if names.is_empty() {
         return Ok(vec![Device::Cpu]);
     }
-    names.iter().map(|n| match n.trim() {
-        "cpu" => Ok(Device::Cpu),
-        g => {
-            let i: usize = g.strip_prefix("cuda:").and_then(|i| i.parse().ok())
-                .ok_or_else(|| anyhow!("device {g:?}: name cpu or cuda:N"))?;
-            #[cfg(feature = "cuda")]
-            { Device::new_cuda(i).map_err(|e| anyhow!("cuda:{i}: {e}")) }
-            #[cfg(not(feature = "cuda"))]
-            { let _ = i; bail!("device {g}: this Workshop was built without the cuda feature") }
-        }
-    }).collect()
+    names.iter().map(|n| open_device(n)).collect()
+}
+
+fn open_device(name: &str) -> Result<Device> {
+    let g = name.trim().to_ascii_lowercase();
+    let g = match g.as_str() {
+        "gpu" if cfg!(target_os = "macos") => "metal".to_string(),
+        "gpu" | "cuda" => "cuda:0".to_string(),
+        "mps" => "metal".to_string(),
+        _ => g,
+    };
+    if g == "cpu" {
+        return Ok(Device::Cpu);
+    }
+    if g == "metal" || g == "metal:0" {
+        #[cfg(feature = "metal")]
+        return Device::new_metal(0).map_err(|e| anyhow!("metal: {e}"));
+        #[cfg(not(feature = "metal"))]
+        bail!("device metal: this Workshop was built without the metal feature (build strata-workshop with --features metal)");
+    }
+    let i: usize = g.strip_prefix("cuda:").and_then(|i| i.parse().ok())
+        .ok_or_else(|| anyhow!("device {name:?}: name cpu, metal, cuda or cuda:N"))?;
+    #[cfg(feature = "cuda")]
+    { Device::new_cuda(i).map_err(|e| anyhow!("cuda:{i}: {e}")) }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = i; bail!("device {g}: this Workshop was built without the cuda feature (build strata-workshop with --features cuda)") }
 }
 
 impl TrainSettings {
