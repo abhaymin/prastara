@@ -128,6 +128,20 @@ pub const CHATML_TEMPLATE: &str = "{% for message in messages %}{{ '<|im_start|>
 /// tokenises) with `<|endoftext|>`, `<|im_start|>`, `<|im_end|>` as ids 0 to 2 and a ChatML chat template.
 pub fn write_chat_model(dir: &Path, model: &TinyLlama) -> anyhow::Result<()> {
     anyhow::ensure!(model.vocab_size == CHAT_VOCAB, "the chat fixture needs vocab_size {CHAT_VOCAB}");
+    write_chat_model_with(dir, model, &[])
+}
+
+/// The picture tokens of Qwen-VL's vocabulary (Drishti's prompts): `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>`.
+pub const VISION_TOKENS: [&str; 3] = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+
+/// [`write_chat_model`] with [`VISION_TOKENS`] as three more special tokens at ids [`CHAT_VOCAB`] to `CHAT_VOCAB + 2`
+/// (the model's vocabulary is `CHAT_VOCAB + 3`): the tiny model Drishti's tests train a projector for.
+pub fn write_vision_chat_model(dir: &Path, model: &TinyLlama) -> anyhow::Result<()> {
+    anyhow::ensure!(model.vocab_size == CHAT_VOCAB + 3, "the vision chat fixture needs vocab_size {}", CHAT_VOCAB + 3);
+    write_chat_model_with(dir, model, &VISION_TOKENS)
+}
+
+fn write_chat_model_with(dir: &Path, model: &TinyLlama, extra: &[&str]) -> anyhow::Result<()> {
     model.write(dir)?;
     let specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"];
     let mut symbols: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet().into_iter().collect();
@@ -140,8 +154,13 @@ pub fn write_chat_model(dir: &Path, model: &TinyLlama) -> anyhow::Result<()> {
         vocab.insert(c.to_string(), json!(i + specials.len()));
     }
     anyhow::ensure!(vocab.len() == CHAT_VOCAB, "byte-level alphabet of {} symbols", symbols.len());
+    for (i, s) in extra.iter().enumerate() {
+        vocab.insert(s.to_string(), json!(CHAT_VOCAB + i));
+    }
     let mut tok = tokenizer_json(0);
-    tok["added_tokens"] = Json::Array(specials.iter().enumerate().map(|(i, s)| added_token(i as u64, s, true)).collect());
+    let mut added: Vec<Json> = specials.iter().enumerate().map(|(i, s)| added_token(i as u64, s, true)).collect();
+    added.extend(extra.iter().enumerate().map(|(i, s)| added_token((CHAT_VOCAB + i) as u64, s, true)));
+    tok["added_tokens"] = Json::Array(added);
     tok["model"]["vocab"] = Json::Object(vocab);
     std::fs::write(dir.join("tokenizer.json"), serde_json::to_string_pretty(&tok)?)?;
     std::fs::write(dir.join("tokenizer_config.json"), serde_json::to_string_pretty(&json!({

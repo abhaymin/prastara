@@ -305,13 +305,24 @@ impl Model {
     /// One answer (its content; thinking is not part of it). `think: false` asks a thinking model to answer
     /// straight away (its chat template's `enable_thinking`), so a short budget is not spent before the answer.
     pub fn ask(&self, system: &str, user: &str, temperature: f64, max_tokens: u32, think: bool) -> Result<String> {
+        self.ask_within(system, user, temperature, max_tokens, think, None)
+    }
+
+    /// [`Model::ask`] that gives up after `timeout` (None: the client's 600 s).
+    pub fn ask_within(&self, system: &str, user: &str, temperature: f64, max_tokens: u32, think: bool, timeout: Option<std::time::Duration>) -> Result<String> {
         let mut body = json!({"model": self.name, "temperature": temperature, "max_tokens": max_tokens,
                               "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]});
         if !think {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
+        // a job over private data (--local-only, which the server adds): its chats stay on this machine, never a
+        // cluster worker or a remote model, not even as overflow
+        if local_only() {
+            body["strata_local_only"] = json!(true);
+        }
         let send = |body: &Value| -> Result<(bool, Value)> {
             let mut rb = self.client.post(format!("{}/v1/chat/completions", self.url)).json(body);
+            if let Some(t) = timeout { rb = rb.timeout(t); }
             if let Some(k) = &self.key { rb = rb.bearer_auth(k); }
             let r = rb.send().with_context(|| format!("{} does not answer", self.url))?;
             let ok = r.status().is_success();
@@ -740,4 +751,18 @@ mod tests {
         let c = card(&s, "tiel", &Report { kept: 7, generated: 9, ..Default::default() });
         assert!(c.contains("Records kept | 7") && c.contains("responsible for having the right"));
     }
+}
+
+static LOCAL_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark every chat of this process local-only (`am2strata-workshop --local-only`, which the server adds for a job over
+/// private data).
+pub fn set_local_only() {
+    LOCAL_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this job's chats must stay on this machine ([`set_local_only`], or `AM2STRATA_LOCAL_ONLY=1`).
+pub fn local_only() -> bool {
+    LOCAL_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var("AM2STRATA_LOCAL_ONLY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }

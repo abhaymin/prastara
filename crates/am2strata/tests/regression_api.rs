@@ -177,6 +177,7 @@ const ROUTES: &[Row] = &[
     row("POST", "/api/models/load", Owner).json(r#"{"model": "mock-a"}"#),
     row("POST", "/api/models/unload", Owner),
     row("GET", "/api/queue", Owner),
+    row("POST", "/api/queue/{id}/cancel", Owner).at("/api/queue/999999/cancel").ok(404).note("a job that has ended"),
     row("GET", "/api/gpus", Owner),
     row("GET", "/api/machine", Owner),
     row("GET", "/api/cluster", Owner),
@@ -187,11 +188,29 @@ const ROUTES: &[Row] = &[
     row("POST", "/api/cluster/forget", Special).statuses(401, 401, 401, 401, 401)
         .note("only a key this worker gave a master: not even the owner's"),
     row("DELETE", "/api/cluster/workers/{name}", Owner).at("/api/cluster/workers/nope").ok(404),
+    row("GET", "/api/cluster/workshop", Owner),
+    row("GET", "/api/cluster/workshop/caps", Special).statuses(401, 401, 401, 401, 401)
+        .note("a worker's Workshop as a node, for a paired master's key on its own link only: not even the owner's"),
+    row("GET", "/api/cluster/files/{sha}", Special).at("/api/cluster/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").statuses(401, 401, 401, 401, 401)
+        .note("a master's key only (cluster_workshop.rs): whether the worker has a file of that hash"),
+    row("PUT", "/api/cluster/files/{sha}", Special).at("/api/cluster/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?offset=0&size=5").raw("application/octet-stream", "hello")
+        .statuses(401, 401, 401, 401, 401).note("a master's key only: a file's bytes, resumable"),
+    row("POST", "/api/cluster/workshop/jobs", Special).json(r#"{"request": {"kind": "clean"}}"#).statuses(401, 401, 401, 401, 401)
+        .note("a master's key only: a Workshop job sent to this worker"),
+    row("GET", "/api/cluster/workshop/jobs/{id}", Special).at("/api/cluster/workshop/jobs/1").statuses(401, 401, 401, 401, 401)
+        .note("a master's key only: a job it sent"),
+    row("DELETE", "/api/cluster/workshop/jobs/{id}", Special).at("/api/cluster/workshop/jobs/1").statuses(401, 401, 401, 401, 401)
+        .note("a master's key only: cancel a job it sent"),
+    row("GET", "/api/cluster/workshop/jobs/{id}/outputs", Special).at("/api/cluster/workshop/jobs/1/outputs").statuses(401, 401, 401, 401, 401)
+        .note("a master's key only: what a job it sent wrote, with hashes"),
+    row("GET", "/api/cluster/workshop/jobs/{id}/file", Special).at("/api/cluster/workshop/jobs/1/file?field=output").statuses(401, 401, 401, 401, 401)
+        .note("a master's key only: one output file, from an offset"),
     row("POST", "/api/machine/measure", Owner),
     row("GET", "/api/optimise", Owner),
     row("POST", "/api/models/{id}/optimise", Owner).at("/api/models/nope/optimise").json(r#"{"objective": "decode"}"#).ok(404)
         .note("no such model (a real one would tune for minutes)"),
     row("POST", "/api/models/{id}/tuned", Owner).at("/api/models/nope/tuned").json(r#"{"enabled": false}"#).ok(404),
+    row("POST", "/api/models/{id}/vision", Owner).at("/api/models/nope/vision").json(r#"{"on": false}"#).ok(404).note("no such model: nothing is switched"),
     row("POST", "/api/tools/approve", Owner).json(r#"{"id": "nope", "ok": false}"#).ok(404).note("no step waits"),
     row("POST", "/api/cache/snapshots/clear", Owner),
     row("DELETE", "/api/models/{id}", Owner).at("/api/models/nope").ok(404).note("no such model: nothing is removed"),
@@ -204,11 +223,28 @@ const ROUTES: &[Row] = &[
     row("POST", "/api/jobs", Client).json(r#"{"tool": "nope", "arguments": {}}"#).ok(400).note("an unknown tool: nothing is queued"),
     row("POST", "/v1/media/productions", Client).json(r#"{}"#).ok(400).client(403)
         .note("no parts: nothing is queued; the client profile of this test has neither music nor speech, and is told so"),
+    // ------------------------------------------------------------------------------------------- Vani (vani.rs)
+    row("GET", "/api/vani", Client),
+    row("GET", "/api/vani/voices", Client),
+    row("GET", "/api/vani/jobs", Client),
+    row("POST", "/api/vani/jobs", Client).json(r#"{"kind": "nope"}"#).ok(400).note("an unknown kind: nothing is queued")
+        .foreign(Foreign::Status(403, "another site's page must not clone voices or queue speech with the owner's key")),
+    row("POST", "/api/vani/batch", Client).json(r#"{}"#).ok(400).note("no items: nothing is queued")
+        .foreign(Foreign::Status(403, "another site's page must not queue speech with the owner's key")),
+    row("POST", "/api/vani/talk/turn", Owner).json(r#"{}"#).ok(400).note("no audio and no text: nothing is said"),
+    row("GET", "/api/vani/watch", Owner),
+    row("POST", "/api/vani/watch", Owner).json(r#"{"folder": "/etc"}"#).ok(400).note("outside the Workshop's folders"),
+    row("DELETE", "/api/vani/watch/{id}", Owner).at("/api/vani/watch/w0").ok(404),
+    row("DELETE", "/api/vani/voices/{id}", Client).at("/api/vani/voices/v-000000").ok(404)
+        .foreign(Foreign::Status(403, "another site's page must not delete voices")),
+    row("GET", "/api/vani/voices/{id}/audio", Client).at("/api/vani/voices/v-000000/audio").ok(404),
     row("POST", "/v1/media/videos/compose", Client).json(r#"{}"#).ok(400).note("nothing to join"),
     row("POST", "/v1/media/thumbnails", Client).json(r#"{}"#).ok(400),
     row("POST", "/v1/media/check", Client).json(r#"{}"#).note("nothing to check is a report saying so"),
     row("POST", "/v1/media/dub", Client).json(r#"{}"#).ok(400),
     row("POST", "/v1/media/analyze", Client).json(r#"{}"#).ok(400).note("no audio: nothing reaches the media engine"),
+    row("POST", "/v1/media/sing-check", Client).json(r#"{}"#).ok(400).note("no audio: nothing reaches the media engine"),
+    row("POST", "/v1/media/syllables", Client).json(r#"{}"#).ok(400).note("no audio: nothing reaches the media engine"),
     row("GET", "/api/jobs/{id}", Client).at("/api/jobs/mj-999").ok(404),
     row("GET", "/v1/media/jobs/{id}", Client).at("/v1/media/jobs/mj-999").ok(404),
     row("GET", "/v1/media/jobs/{id}/content", Client).at("/v1/media/jobs/mj-999/content").ok(404),
@@ -268,8 +304,30 @@ const ROUTES: &[Row] = &[
     row("DELETE", "/v1/workshop/jobs/{id}", Owner).at("/v1/workshop/jobs/999").ok(409).note("no such job to cancel"),
     row("GET", "/v1/workshop/files", Owner),
     row("POST", "/v1/workshop/uploads", Owner).at("/v1/workshop/uploads?name=regress.txt").raw("application/octet-stream", "hello"),
+    row("PUT", "/v1/workshop/upload", Owner).at("/v1/workshop/upload?name=regress.bin").raw("application/octet-stream", "hello")
+        .note("streamed to disk"),
+    row("POST", "/v1/workshop/upload-folder", Owner).at("/v1/workshop/upload-folder?name=regress-folder"),
+    row("GET", "/v1/workshop/browse", Owner),
+    row("POST", "/v1/workshop/estimate", Owner).json(r#"{"model": "/nope", "data": "/nope/x.jsonl"}"#)
+        .note("501 not_available here: the Workshop command is pinned to nowhere"),
+    row("GET", "/v1/workshop/library", Owner).note("501 not_available here: the Workshop command is pinned to nowhere"),
+    row("POST", "/v1/workshop/library", Owner).json(r#"{"name": "no-such-recipe"}"#).ok(400),
     row("GET", "/v1/workshop/dataset", Owner).at("/v1/workshop/dataset?path=/nope/x.jsonl").ok(400).note("outside the Workshop's folders"),
     row("POST", "/v1/workshop/dataset", Owner).json(r#"{"path": "/nope/x.jsonl"}"#).ok(400),
+    // the private import (docs/internal/PRIVATE-DATA.md): counts and reasons only, never an item
+    row("POST", "/v1/workshop/private-import/probe", Owner).json(r#"{"source": {"url": "http://example.com/x.zip"}}"#).ok(400)
+        .note("only https: nothing is asked of the network"),
+    row("GET", "/v1/workshop/private-imports", Owner),
+    row("POST", "/v1/workshop/private-imports/{id}/discard", Owner).at("/v1/workshop/private-imports/..x/discard").ok(400).note("not an import id"),
+    // the private-data viewer and review: owner only; dropped files are named, never shown, and nothing unblocks a hash
+    row("GET", "/v1/workshop/private-data", Owner).ok(400).note("the Workshop command is pinned to nowhere here"),
+    row("GET", "/v1/workshop/private-data/{name}", Owner).at("/v1/workshop/private-data/..x").ok(400).note("not a dataset name"),
+    row("GET", "/v1/workshop/private-data/{name}/image/{id}", Owner).at("/v1/workshop/private-data/nope/image/0").ok(404)
+        .note("no such private dataset: nothing is read"),
+    row("POST", "/v1/workshop/private-data/{name}/review", Owner).at("/v1/workshop/private-data/nope/review")
+        .json(r#"{"sha256": "x", "action": "keep_blocked"}"#).ok(400).note("not a SHA-256"),
+    row("POST", "/v1/workshop/private-data/{name}/block", Owner).at("/v1/workshop/private-data/nope/block")
+        .json(r#"{"id": "x"}"#).ok(400).note("not an item id"),
     // ------------------------------------------------------------------------------------------- HTTPS, Computer
     row("GET", "/api/tls", Owner),
     row("POST", "/api/tls", Owner).json(r#"{"action": "nope"}"#).ok(400).note("an unknown action: HTTPS stays as it is"),
@@ -327,6 +385,18 @@ const ROUTES: &[Row] = &[
     row("DELETE", "/api/datasets/{name}", Owner).at("/api/datasets/nope"),
     row("POST", "/v1/mcp/browser", Owner).json(r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#).malformed(200)
         .note("MCP over HTTP: a broken body is a JSON-RPC parse error (200); a client key needs the browser tools"),
+    // ------------------------------------------------------------------------------------- skills (skills_api.rs, workflow_tools.rs)
+    row("GET", "/api/skills", Owner).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")).note("the catalog; a client key needs the skills set"),
+    row("GET", "/api/skills/{name}", Owner).at("/api/skills/nope").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
+    row("POST", "/api/skills/call", Owner).json(r#"{"name": "use_skill", "args": {}}"#).note("a pure tool: nothing leaves this PC"),
+    row("GET", "/api/skills/diagrams/{file}", Owner).at("/api/skills/diagrams/nope.html").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
+    row("POST", "/api/web/fetch", Owner).json(r#"{"url": "ftp://x"}"#).note("not http(s): refused in the tool's answer, nothing is fetched"),
+    row("POST", "/v1/mcp/skills", Owner).json(r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#).malformed(200)
+        .note("MCP over HTTP: a broken body is a JSON-RPC parse error (200); a client key needs the skills set"),
+    row("GET", "/api/workflow", Owner).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")).note("no skills.workflow: {settings: {configured: false}}"),
+    row("POST", "/api/workflow/decide", Owner).json(r#"{"piece": "nope", "decision": "approve"}"#).ok(400).note("no such piece: nothing is recorded"),
+    row("POST", "/api/workflow/replies/{id}", Owner).at("/api/workflow/replies/nope").json(r#"{"status": "approved"}"#).ok(400),
+    row("GET", "/api/workflow/file", Owner).at("/api/workflow/file?piece=nope&name=x").ok(404).foreign(Foreign::Status(403, "the skills and the content workflow: this server's own page only (another site must not read the owner's pieces or drafts)")),
     row("GET", "/api/vm", Owner).note("status only: nothing in this table ever starts the VM"),
     row("POST", "/api/vm", Owner).json(r#"{"action": "nope"}"#).ok(400).note("an unknown action: the VM is not started"),
     row("POST", "/api/vm/settings", Owner).json(r#"{"gpu": true}"#).ok(400).note("an unknown setting: nothing is changed"),
@@ -437,7 +507,9 @@ fn not_installed(a: &Answer) -> bool {
 /// THE WALK: every row, every kind of caller. All mismatches are reported together.
 #[test]
 fn every_route_answers_each_caller_as_its_row_says() {
-    let s = Server::start(&[client_model(json!({"api_monitor": true}))], &[ids("Thinking.\n</think>\n\nhello")], json!({}));
+    // the Workshop command pinned to nowhere: its library routes answer the same whatever is built beside the server
+    let s = Server::start(&[client_model(json!({"api_monitor": true}))], &[ids("Thinking.\n</think>\n\nhello")],
+                          json!({"env": {"AM2STRATA_WORKSHOP_EXE": "/nonexistent/am2strata-workshop"}}));
     let wrong: std::cell::RefCell<Vec<String>> = Default::default();
     let mut checks = 0;
     for r in rows() {
@@ -488,6 +560,43 @@ fn every_route_answers_each_caller_as_its_row_says() {
     // the server is still up and still answers a chat after all of it
     let a = Req::new("POST", &s.base, "/v1/chat/completions").key(Some(KEY)).raw("application/json", CHAT.as_bytes()).send();
     assert_eq!(a.status, 200, "the server after the walk: {}", excerpt(&a));
+}
+
+/// The Workshop's job kinds share one route (`POST /v1/workshop/jobs`), so each kind's contract is a row here: a
+/// stranger and a client profile get 401, the owner's smallest body that names nothing real is refused with 400 and
+/// a JSON error (before anything runs), and a wrongly typed field is a 400, never a 5xx.
+#[test]
+fn every_workshop_job_kind_answers_each_caller_as_its_row_says() {
+    let s = Server::start(&[client_model(json!({}))], &[ids("hi")], json!({"env": {"AM2STRATA_WORKSHOP_EXE": "/nonexistent/am2strata-workshop"}}));
+    // (kind, the owner's minimal body, what it is refused for)
+    let rows: [(&str, &str, &str); 13] = [
+        ("upcycle", r#"{"kind": "upcycle", "input": "/nope/model"}"#, "no such folder"),
+        ("upcycle", r#"{"kind": "upcycle", "input": "/nope/model", "experts": "ten", "top_k": []}"#, "wrongly typed shape"),
+        ("export-moe", r#"{"kind": "export-moe", "input": "/nope/upcycled"}"#, "no such folder"),
+        ("export-moe", r#"{"kind": "export-moe", "input": 5, "adapter": {}, "type": 3}"#, "wrongly typed fields"),
+        ("regress", r#"{"kind": "regress", "model": "/nope/model", "suite": "/nope/suite.json"}"#, "no such model or suite"),
+        ("regress", r#"{"kind": "regress", "model": 5, "suite": [], "passes": {}, "against": 3, "adapter": 1}"#, "wrongly typed fields"),
+        ("regress", r#"{"kind": "regress", "model": "/nope/model", "suite": "/nope/suite.json", "engine_gguf": "/nope/m.gguf", "engine_args": "--pack /etc"}"#, "no such GGUF, a refused engine flag"),
+        ("regress", r#"{"kind": "regress", "model": 5, "suite": 2, "engine_gguf": 7, "engine_args": ["--threads"], "judge_model": {}}"#, "wrongly typed engine fields"),
+        ("grade-train", r#"{"kind": "grade-train", "model": "/nope/model", "suite": "/nope/suite.json", "data": "/nope/p.jsonl", "engine_args": "--devices cuda:0"}"#, "engine settings without a GGUF"),
+        ("grade-train", r#"{"kind": "grade-train", "model": "/nope/model", "suite": "/nope/suite.json", "data": "/nope/p.jsonl"}"#, "no such model, suite or prompts"),
+        ("grade-train", r#"{"kind": "grade-train", "model": [], "data": 4, "samples": "many", "rounds": -1, "grader": 2}"#, "wrongly typed fields"),
+        ("clean", r#"{"kind": "clean", "inputs": ["/nope/a.jsonl"], "exclude": ["/nope/held.jsonl"]}"#, "no such datasets"),
+        ("clean", r#"{"kind": "clean", "inputs": 5, "model": [], "max_repeat": "x", "dedupe": 1, "lang_match": "yes", "exclude": {}}"#, "wrongly typed fields"),
+    ];
+    let mut wrong = vec![];
+    for (kind, body, why) in rows {
+        let send = |key: Option<&str>| Req::new("POST", &s.base, "/v1/workshop/jobs").key(key).raw("application/json", body.as_bytes()).send();
+        for (who, key, want) in [("no key", None, 401), ("wrong key", Some(WRONG_KEY), 401), ("client key", Some(CLIENT_KEY), 401), ("owner key", Some(KEY), 400)] {
+            let a = send(key);
+            if a.status != want {
+                wrong.push(format!("{kind} ({why}) [{who}]: expected {want}, got {} ({})", a.status, excerpt(&a)));
+            } else if want == 400 && !a.json()["error"]["message"].is_string() {
+                wrong.push(format!("{kind} ({why}): a 400 without a JSON error.message ({})", excerpt(&a)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n  "));
 }
 
 /// JSON of the wrong type everywhere (an array, a string, a number where an object is read; every usual field with

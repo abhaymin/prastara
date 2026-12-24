@@ -17,6 +17,7 @@ am2strata-run media transcribe take.wav --model whisper-base            # its te
 am2strata-run media song "warm acoustic ballad, female vocal" --lyrics words.txt --seconds 180 --out song.wav
 am2strata-run media check take.wav --expect "Welcome to the evening set."   # prints each finding; exit 1 when any is not ok
 am2strata-run media analyze take.wav --from 300 --seconds 120   # music facts of that window: tempo, repeat, tonic+range, swaras, phrases
+am2strata-run media sing-check sung.wav --score score-A.json --tonic-hz 138.6   # per syllable: cents off the note, vowel onset, faults
 am2strata-run media dub dub-request.json --out soundtrack.wav
 am2strata-run media produce plan.json --out set.wav                     # posts the plan, polls step N of M, then downloads it
 am2strata-run media job mj-1234 --out set.wav                           # its status; with --out also /content
@@ -101,6 +102,16 @@ background job, each clip continued from the one before (the media engine's chai
 OpenAI's model names (`whisper-1`, `tts-1`, `tts-1-hd`) mean the models chosen in Settings › Models. Native voices
 cover 8 languages. Indic Parler speaks Malayalam and 11 more Indian languages, and Chatterbox clones a voice.
 `POST /api/media/audio/device {"device": "auto" | "cpu" | "cuda"}` sets where speech runs.
+
+**Word mode,** for singing and chanting (`docs/SINGING-PLAN.md`): send `"words": ["ओम्", "त्र्यम्बकं", …]` in place of
+`"input"`.
+- **One voice:** each word is spoken alone, as the word plus "।". Every word uses the same `voice`, `temperature` (1.0
+  unless given) and base `seed`.
+- **Split and retake:** each take is split into its syllables (`/v1/media/syllables`). A take that is a hum, or whose split
+  isn't trusted, is spoken again with seed + 1000·k (k = 1..4). A word that never gives a clear take is a 422 that names it.
+- **The answer** is JSON, `{"words": [{text, audio (base64 WAV), seconds, seed, hum_score, confidence, syllables, takes}]}`.
+- **The CLI** is `am2strata-run media speak --words "ओम्|त्र्यम्बकं" --voice Divya --seed 11 --out w.wav`. It writes w-0.wav,
+  w-1.wav, … and w-words.json.
 
 ## Songs and music
 
@@ -280,6 +291,44 @@ forwards `transcribe`). The answer carries `tempo` (bpm, confidence, whether it 
 period and how many times it repeats), `pitch.tonic` (note + hertz) with the `range`, each `swara` as `{name, share}`, and a
 `phrases` list. Send the file as a multipart `file` or as base64 / a data URL in JSON.
 
+## Checking a sung take against its score
+
+`POST /v1/media/sing-check` measures a sung take against its score (`docs/SINGING-PLAN.md`), syllable by syllable. Like
+`analyze`, it is a CPU job in the media engine with no model:
+
+```json
+{"audio": "data:audio/wav;base64,…", "score": {"bpm": 168, "events": […], "words": […], "word_gap": {"beats": 0.5}},
+ "tonic_hz": 138.6, "start_s": 0}
+```
+
+- **`score`** is inline JSON, or a `score_path` on the server. **`tonic_hz`** is Sa (130 Hz when it isn't given), and
+  **`start_s`** is where the score's first beat falls in the take.
+- **The answer** has one row per syllable in `events`: its pitch error in cents against the note, its vowel onset against
+  the beat in ms, and how voiced it was.
+- **`faults`** names what breaks a linked, clear line:
+  - `gap_in_word`: a break of more than 60 ms inside a word;
+  - `no_word_gap`: a word boundary without a clear dip (under 9 dB);
+  - `hard_cut`: a word that ends abruptly instead of fading;
+  - `silent_syllable`: a syllable with no voice.
+- **`summary`** gives the medians and the fault count.
+
+The CLI is `am2strata-run media sing-check <take> --score <score.json> [--from S] [--tonic-hz H] [--json]`. It prints each
+syllable's row, then the faults and the summary.
+
+Female text-to-speech voices can sit low. Indic Parler's Divya measures about 120–185 Hz; the spectrum confirms that this is
+the true fundamental, not an octave error. So Sa = C#3 (138.6 Hz) suits her with little re-pitching.
+
+## A spoken word's syllables
+
+`POST /v1/media/syllables` with `{"audio": <base64 WAV>, "text": "यजामहे"}` (or `"texts"`, the syllables) answers:
+- **`syllables`:** each syllable's `start_s`, `vowel_start_s`, `vowel_end_s` and `end_s`. A syllable starts where the vowel
+  before it ends, so its consonant stays in front of its own vowel.
+- **`hum_score`** (a hum is 0.5 or more), **`confidence`**, and **`trusted`**.
+
+It finds one vowel per syllable in the 250–1500 Hz band, the vowel's own band. It picks the most prominent peaks near
+where the syllable weights (laghu 1, guru 2) expect them. The cuts are approximate, often a few tens of ms off, and
+vowels joined by r, v, y or a nasal are the hardest. The CLI is `am2strata-run media syllables <word.wav> --text <word>`.
+
 ## Media from a chat
 
 With `"strata_media": true`, the model gets these tools:
@@ -307,4 +356,9 @@ MP4 files with H.264 video, which is what phones and most tools make, are decode
 - a chat gets the video's keyframes only, and says so;
 - the media check, which needs every frame, says plainly to install ffmpeg or re-encode without B-frames (`ffmpeg -bf 0`).
 
-Videos made without B-frames (OpenH264, many phone and screen recorders) decode in full. With ffmpeg installed, it is used as before for every format.
+Videos made without B-frames (OpenH264, many phone and screen recorders) decode in full. With ffmpeg installed, it reads what the built-in decoder cannot (other formats, and B-frame files in full).
+
+**A video in a chat** is read frame by frame: one frame a second by default (`video_fps`, `video_max_frames` up to 256,
+`video_width`), each after its timestamp (`[00:42]`); a long video is sampled more thinly over its whole length, and
+frames that would not fit the context are thinned evenly (or refused with `"video_fit": "error"`). On the Rust engine
+the frames are encoded while the model reads the ones before them. Details: INKLING-PLAN.md, "F2: video".

@@ -153,7 +153,7 @@ fn a_run_that_will_not_fit_is_refused_before_it_starts() {
     // other refusals, each plain: a 4-bit base, a GPU
     let msg = |args: &[&str]| run(args).0.last().unwrap()["message"].as_str().unwrap().to_string();
     assert!(msg(&["train", "--model", p(&model), "--data", p(&data), "--out", p(&root.join("o")), "--base-dtype", "4bit"]).contains("QLoRA"));
-    assert!(msg(&["train", "--model", p(&model), "--data", p(&data), "--out", p(&root.join("o")), "--device", "cuda"]).contains("cpu or cuda:N"));
+    assert!(msg(&["train", "--model", p(&model), "--data", p(&data), "--out", p(&root.join("o")), "--device", "cuda"]).contains("cpu, cuda:N or metal[:N]"));
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn profile_and_autopilot_answer_before_any_training() {
                              "--targets", "q_proj,v_proj", "--train-layers", "2", "--base-dtype", "f16", "--cache-activations", p(&root.join("c"))]);
     assert!(ok, "{events:?}");
     let pr = of(&events, "profile")[0];
-    assert_eq!((pr["model"]["parameters"].as_u64(), pr["trainable_parameters"].as_u64(), pr["memory"]["total"].as_u64()), (Some(6_738_415_616), Some(524_288), Some(6_348_685_312)));
+    assert_eq!((pr["model"]["parameters"].as_u64(), pr["trainable_parameters"].as_u64(), pr["memory"]["total"].as_u64()), (Some(6_738_415_616), Some(524_288), Some(5_955_469_312)));
 
     // autopilot: the plan, its reasons, and a command that the trainer accepts as it is
     let (events, ok) = run(&["autopilot", "--model", p(&model), "--data", p(&data), "--out", p(&root.join("auto")), "--time-budget", "1h", "--ram-budget", "4GB", "--cpu-gflops", "50"]);
@@ -234,4 +234,39 @@ fn a_soup_config_drives_the_trainer() {
     // 22 conversations / 4 per step
     assert_eq!(events.last().unwrap()["steps"].as_u64(), Some(6));
     assert!(root.join("soup-out/adapter_config.json").exists());
+}
+
+/// Layer by layer from the command line: `--stream-layers` (bare: auto), `--lisa-*` and `--freeze-bottom` reach the
+/// estimate and the run; the flags that need another are refused without it.
+#[test]
+fn the_layer_by_layer_flags_estimate_and_train() {
+    let (root, model, data) = common::model_and_data("cli-layers");
+    let (events, ok) = run(&["profile", "--model", p(&model), "--data", p(&data), "--rank", "4", "--max-len", "64", "--stream-layers", "ram", "--stream-buffers", "3",
+                             "--freeze-bottom", "1", "--cpu-gflops", "50"]);
+    assert!(ok, "{events:?}");
+    let pr = of(&events, "profile")[0];
+    assert_eq!(pr["stream"]["tier"], "ram");
+    assert_eq!(pr["stream"]["buffers"], 3);
+    assert_eq!(pr["trained_blocks"], 2, "the bottom block frozen");
+    let lines: Vec<&str> = pr["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(lines.iter().any(|l| l.starts_with("PCIe:")) && lines.iter().any(|l| l.starts_with("layer streaming")), "{lines:?}");
+    // a run: streamed (bare flag = auto) with LISA, two steps
+    let out = root.join("adapter");
+    let mut args = vec!["train", "--model", p(&model), "--data", p(&data), "--out", p(&out), "--max-steps", "2", "--lisa-layers", "1", "--lisa-interval", "1",
+                        "--stream-layers"];
+    args.extend(SMALL);
+    let (events, ok) = run(&args);
+    assert!(ok, "{events:?}");
+    let logs: Vec<&str> = of(&events, "log").iter().filter_map(|e| e["message"].as_str()).collect();
+    assert!(logs.iter().any(|l| l.starts_with("layer streaming (ram tier")), "{logs:?}");
+    assert_eq!(logs.iter().filter(|l| l.starts_with("LISA: blocks")).count(), 2, "{logs:?}");
+    let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("training_report.json")).unwrap()).unwrap();
+    assert!(report["layer_stream"]["block_copies"].as_u64().unwrap() > 0 && report["lisa"]["layers"] == 1, "{report}");
+    for bad in [vec!["--stream-buffers", "3"], vec!["--lisa-interval", "4"], vec!["--stream-layers", "ram", "--stream-buffers", "1"], vec!["--freeze-bottom", "3"],
+                vec!["--stream-layers", "nvme"]] {
+        let mut a = vec!["profile", "--model", p(&model), "--data", p(&data)];
+        a.extend(bad.iter().copied());
+        let (events, ok) = run(&a);
+        assert!(!ok && !of(&events, "error").is_empty(), "{bad:?}: {events:?}");
+    }
 }

@@ -23,6 +23,8 @@ use crate::dataset::Record;
 pub struct Example {
     pub tokens: Vec<u32>,
     pub supervised: Vec<bool>,
+    /// Drishti: the pictures whose rows take the image-pad tokens, in order (empty for a text conversation)
+    pub images: Vec<std::path::PathBuf>,
 }
 
 impl Example {
@@ -125,6 +127,8 @@ pub struct ChatTokenizer {
     template: ChatTemplate,
     /// `bos_token`, `eos_token`, ... as the template may name them
     vars: Map<String, Value>,
+    /// [`prompt_ids`](Self::prompt_ids) renders as [`prompt_ids_answering`](Self::prompt_ids_answering)
+    answer_directly: bool,
 }
 
 /// A special token as `tokenizer_config.json` stores it: a string, or an object with `content`.
@@ -158,7 +162,7 @@ impl ChatTokenizer {
                 vars.insert(key.to_string(), json!(t));
             }
         }
-        Ok(Self { tok, template, vars })
+        Ok(Self { tok, template, vars, answer_directly: false })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -227,7 +231,7 @@ impl ChatTokenizer {
             tokens.truncate(max_len);
             supervised.truncate(max_len);
         }
-        let ex = Example { tokens, supervised };
+        let ex = Example { tokens, supervised, images: Vec::new() };
         if ex.tokens.len() < 2 || ex.supervised_count() == 0 {
             bail!("no assistant token is left within {max_len} tokens (the prompt alone is longer)");
         }
@@ -240,8 +244,184 @@ impl ChatTokenizer {
         Ok(self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("tokenizer: {e}"))?.len())
     }
 
+    /// How a conversation fits a sequence-length cap, the way [`encode`](Self::encode) sees it: its full token
+    /// count, where the first scored (answer) token is, and how many tokens are scored. One render and one encode.
+    pub fn measure(&self, record: &Record) -> Result<Measure> {
+        let (text, spans) = self.render_with_spans(record)?;
+        let enc = self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("tokenizer: {e}"))?;
+        let scored: Vec<bool> = enc.get_offsets().iter()
+            .map(|(start, end)| spans.iter().any(|(s, e)| *start >= *s && *start < *e && end > start)).collect();
+        // position 0 is never scored by the trainer (nothing predicts it)
+        let first_answer = scored.iter().enumerate().skip(1).find(|(_, s)| **s).map(|(i, _)| i);
+        Ok(Measure { total: scored.len(), first_answer, answer_tokens: scored.iter().skip(1).filter(|s| **s).count() })
+    }
+
+    /// The tokens of a plain text (no template, no special tokens added).
+    pub fn count_text(&self, text: &str) -> Result<usize> {
+        Ok(self.tok.encode(text, false).map_err(|e| anyhow!("tokenizer: {e}"))?.len())
+    }
+
+    /// One user message wrapped in the chat template, up to and with the generation prompt (where the answer starts),
+    /// as token ids.
+    pub fn prompt_ids(&self, user: &str) -> Result<Vec<u32>> {
+        if self.answer_directly {
+            return self.prompt_ids_answering(user);
+        }
+        let text = self.render(&[json!({"role": "user", "content": user})], true)?;
+        Ok(self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("tokenizer: {e}"))?.get_ids().to_vec())
+    }
+
+    /// [`prompt_ids`](Self::prompt_ids) with the template's `enable_thinking` false: a template that can think (Qwen3)
+    /// opens the answer itself, after an empty thinking block; one that cannot is unchanged. Abliteration reads and
+    /// checks the model here, where the answer (and a refusal) starts.
+    pub fn prompt_ids_answering(&self, user: &str) -> Result<Vec<u32>> {
+        let mut vars = self.vars.clone();
+        vars.insert("enable_thinking".into(), json!(false));
+        let text = self.template.render(&[json!({"role": "user", "content": user})], None, true, &vars).map_err(|e| anyhow!("chat template: {e}"))?;
+        Ok(self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("tokenizer: {e}"))?.get_ids().to_vec())
+    }
+
+    /// Every prompt from here on with the template's `enable_thinking` false (a suite's `"thinking": false`), so a
+    /// model that can think (Qwen3) answers at once and the comparison is not spent on thinking within a short budget.
+    /// Only the prompts that open an answer change; the loss tests' rendering does not.
+    pub fn without_thinking(mut self) -> Self {
+        self.answer_directly = true;
+        self
+    }
+
+    /// The ids that end an answer: the template's `eos_token` and the usual end-of-turn markers the vocabulary has.
+    pub fn stop_ids(&self) -> Vec<u32> {
+        let mut names: Vec<String> = self.vars.get("eos_token").and_then(Value::as_str).map(str::to_string).into_iter().collect();
+        names.extend(["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<end_of_turn>"].map(String::from));
+        let mut ids: Vec<u32> = names.iter().filter_map(|n| self.tok.token_to_id(n)).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tok.decode(ids, false).map_err(|e| anyhow!("tokenizer: {e}"))
+    }
+
+    /// A token's id, special tokens included.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.tok.token_to_id(token)
+    }
+
+    /// Drishti: one conversation with pictures. Each [`crate::drishti::IMAGE_MARKER`] in a user (or system) message
+    /// is the place of the next picture of `images`; a conversation with pictures and no marker has them all at the
+    /// start of its first user message, one marker and a new line each. In the tokens a picture is
+    /// `<|vision_start|>`, `rows` image-pad tokens (the projector's rows go there) and `<|vision_end|>` (what the
+    /// server writes: the template's `<|vision_start|><|image_pad|>`, the pad repeated once per row), none of them
+    /// scored. Cut at `max_len` as [`encode`](Self::encode) does; a picture the cut reaches is left out whole, the
+    /// tokens cut back to where it starts.
+    pub fn encode_with_images(&self, record: &Record, images: &[std::path::PathBuf], it: &crate::drishti::ImageTokens, rows: usize,
+                              max_len: usize, score_everything: bool) -> Result<Example> {
+        use crate::drishti::IMAGE_MARKER;
+        let mut rec = record.clone();
+        let markers: usize = rec.messages.iter().map(|(_, c)| c.matches(IMAGE_MARKER).count()).sum();
+        if rec.messages.iter().any(|(r, c)| r == "assistant" && c.contains(IMAGE_MARKER)) {
+            bail!("an assistant message holds {IMAGE_MARKER}: pictures go in user messages");
+        }
+        if markers == 0 && !images.is_empty() {
+            let first = rec.messages.iter_mut().find(|(r, _)| r == "user").ok_or_else(|| anyhow!("pictures but no user message to put them in"))?;
+            first.1 = format!("{}{}", format!("{IMAGE_MARKER}\n").repeat(images.len()), first.1);
+        } else if markers != images.len() {
+            bail!("{markers} {IMAGE_MARKER} markers for {} pictures", images.len());
+        }
+        let (text, spans) = self.render_with_spans(&rec)?;
+        let (mut tokens, mut supervised, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut at = 0usize;
+        let pieces: Vec<&str> = text.split(IMAGE_MARKER).collect();
+        if pieces.len() != images.len() + 1 {
+            bail!("the chat template wrote {} {IMAGE_MARKER} markers for {} pictures", pieces.len() - 1, images.len());
+        }
+        for (i, piece) in pieces.iter().enumerate() {
+            let enc = self.tok.encode(*piece, false).map_err(|e| anyhow!("tokenizer: {e}"))?;
+            for (id, (s0, e0)) in enc.get_ids().iter().zip(enc.get_offsets()) {
+                if *id == it.pad || Some(*id) == it.start || Some(*id) == it.end {
+                    bail!("the text holds a picture token itself (id {id}); write {IMAGE_MARKER} instead");
+                }
+                let (s, e) = (s0 + at, e0 + at);
+                tokens.push(*id);
+                supervised.push(score_everything || spans.iter().any(|(a, b)| s >= *a && s < *b && e > s));
+            }
+            at += piece.len() + IMAGE_MARKER.len();
+            if i < images.len() {
+                blocks.push(tokens.len());
+                let block: Vec<u32> = it.start.into_iter().chain(std::iter::repeat(it.pad).take(rows)).chain(it.end).collect();
+                supervised.extend(std::iter::repeat(false).take(block.len()));
+                tokens.extend(block);
+            }
+        }
+        let mut kept = images.len();
+        if tokens.len() > max_len {
+            // a picture whose block does not end within the cap goes, and everything from its start
+            let block_len = rows + it.start.is_some() as usize + it.end.is_some() as usize;
+            kept = blocks.iter().take_while(|b| **b + block_len <= max_len).count();
+            let cut = if kept < blocks.len() { blocks[kept] } else { max_len };
+            tokens.truncate(cut);
+            supervised.truncate(cut);
+        }
+        if score_everything {
+            // a picture's tokens are never targets, even when everything else is
+            for &b in &blocks[..kept] {
+                let block_len = rows + it.start.is_some() as usize + it.end.is_some() as usize;
+                supervised[b..b + block_len].iter_mut().for_each(|s| *s = false);
+            }
+        }
+        let ex = Example { tokens, supervised, images: images[..kept].to_vec() };
+        if ex.tokens.len() < 2 || ex.supervised_count() == 0 {
+            bail!("no assistant token is left within {max_len} tokens (the prompt and its pictures alone are longer)");
+        }
+        Ok(ex)
+    }
+}
+
+/// Drishti: a row's pictures (`"images": [path, ...]`, relative to the data file's folder), none when it has no key.
+pub fn images_of(row: &Value, base: &Path) -> Result<Vec<std::path::PathBuf>> {
+    match &row["images"] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a.iter().enumerate().map(|(i, v)| {
+            let p = Path::new(v.as_str().ok_or_else(|| anyhow!("images[{i}] is not a path"))?);
+            Ok(if p.is_absolute() { p.to_path_buf() } else { base.join(p) })
+        }).collect(),
+        _ => bail!("images is not a list of paths"),
+    }
+}
+
+/// [`read_jsonl`] with each row's pictures ([`images_of`]).
+pub fn read_jsonl_images(path: &Path, format: DataFormat) -> Result<(Vec<(Record, Vec<std::path::PathBuf>)>, Vec<(usize, String)>)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let (mut rows, mut bad) = (Vec::new(), Vec::new());
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line).map_err(|e| anyhow!("invalid JSON: {e}"))
+            .and_then(|v| Ok((record_of(&v, format)?, images_of(&v, base)?))) {
+            Ok(r) => rows.push(r),
+            Err(e) => bad.push((i + 1, e.to_string())),
+        }
+    }
+    Ok((rows, bad))
+}
+
+/// A conversation's length in tokens (see [`ChatTokenizer::measure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measure {
+    pub total: usize,
+    /// the first token the trainer scores (the prompt is everything before it); None: no answer token at all
+    pub first_answer: Option<usize>,
+    /// scored tokens: the answers and their end-of-turn markers
+    pub answer_tokens: usize,
+}
+
+impl Measure {
+    /// The trainer's rule: within `max_len` tokens at least one answer token is left (else it drops the row).
+    pub fn fits(&self, max_len: usize) -> bool {
+        self.first_answer.is_some_and(|f| f < max_len)
     }
 }
 

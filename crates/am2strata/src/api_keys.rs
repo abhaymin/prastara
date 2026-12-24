@@ -770,7 +770,7 @@ async fn default_model(s: &AppState, path: &str) -> String {
     } else if path.starts_with("/v1/media") {
         "media".into()
     } else {
-        s.mgr.current().await.map(|l| l.entry.id.clone()).unwrap_or_else(|| s.mgr.default_id.clone())
+        s.mgr.current().await.map(|l| l.entry.id.clone()).unwrap_or_else(|| s.mgr.wanted_id())
     }
 }
 

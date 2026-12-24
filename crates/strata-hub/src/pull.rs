@@ -102,6 +102,11 @@ pub async fn run(spec: &Spec, ev: &mut (dyn FnMut(Event) + Send)) -> Result<Outc
     let id = config::id_of(file_name);
     let display = format!("{} {tag}", g.str("general.name").filter(|n| !n.is_empty()).unwrap_or(&base));
     let w = config::write(&spec.models_dir, &spec.data_dir.join("packs"), &first, &g, mmproj.as_deref(), spec.context, &id, &display)?;
+    // an uncensored or abliterated download stays on this PC: marked private (and uncensored) like the Workshop marks its own
+    if is_uncensored(&repo) || is_uncensored(&id) {
+        config::mark_private(&w.config, true)?;
+        ev(Event::Note("marked private: an uncensored model stays on this PC".into()));
+    }
     // a file without a chat template gets the model's own from the model's repository, pinned like the files (setup.py
     // "template"): maternion's Clover files have none, DiffuSpace's repository has it
     if arch == "clover_moe" {
@@ -131,6 +136,12 @@ pub async fn run(spec: &Spec, ev: &mut (dyn FnMut(Event) + Send)) -> Result<Outc
 }
 
 /// The quantizations a repository offers: (quant, bytes, files).
+/// A repository or model name that says the model is uncensored or abliterated.
+pub fn is_uncensored(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("uncensored") || n.contains("abliterat")
+}
+
 pub async fn list(repo: &str, token: Option<String>) -> Result<Vec<(String, u64, usize)>, String> {
     let repo = repo_name(repo);
     let hub = Hub::new(token).map_err(|e| e.to_string())?;
@@ -227,6 +238,13 @@ fn profile_for_config(raw: &Path, config: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod safety {
+    #[test]
+    fn uncensored_names() {
+        assert!(super::is_uncensored("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"));
+        assert!(super::is_uncensored("mula-base-loop-v0.1-abliterated"));
+        assert!(!super::is_uncensored("unsloth/Qwen3.6-35B-A3B-GGUF"));
+    }
+
     #[test]
     fn folder_and_file_names_stay_inside() {
         for bad in ["", ".", "..", "a/b", "../x", "a\\b", "-rf"] {
