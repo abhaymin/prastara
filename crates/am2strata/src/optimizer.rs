@@ -109,6 +109,15 @@ pub fn knobs(exe: &Path, args: &[String], facts: &Value) -> Vec<Knob> {
             }
         }
     }
+    // the Rust engine: its thread count leaves the answers as they are (rayon's default is every logical thread)
+    let hybrid = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("am2strata-hybrid"));
+    if hybrid && threads > 0 && !k.iter().any(|x| x.flag == "--threads" || x.flag == "-t") {
+        let vals = vec![cores / 2, cores * 3 / 4, cores, threads];
+        match arg(args, "--threads").and_then(|v| v.parse::<u64>().ok()) {
+            Some(cur) => k.push(Knob { flag: "--threads".into(), values: list(vals, cur), default: None }),
+            None => k.push(Knob { flag: "--threads".into(), values: list(vals, threads), default: Some(threads.to_string()) }),
+        }
+    }
     k
 }
 
@@ -289,7 +298,8 @@ pub async fn run(mgr: std::sync::Arc<crate::manager::Manager>, id: String, objec
         let k = knobs(&entry.cfg.exe, &entry.cfg.args, &facts);
         if k.is_empty() {
             return Err(anyhow!("its run config passes none of the settings the optimizer tunes (-t, -ub, -b, --resident-experts; \
-                                 for the strata and strata-poly engines also --threads, --window, --prompt-batch, --expert-swaps)"));
+                                 for the strata and strata-poly engines also --threads, --window, --prompt-batch, --expert-swaps; \
+                                 for am2strata-hybrid --threads)"));
         }
         set(|j| { j["state"] = json!("running"); j["settings"] = json!(k.iter().map(|k| &k.flag).collect::<Vec<_>>()); });
         let prompts = prompts();
@@ -419,6 +429,19 @@ mod tests {
         assert_eq!(k[0].values, vec!["6", "8", "12", "16"]);
         assert_eq!((k[1].default.as_deref(), k[1].current(&a("--window 4")).as_deref()), (None, Some("4")), "passed: its value");
         assert!(!flags.iter().any(|f| f.contains("skip") || *f == "--kv"), "never the flags that move the answers");
+    }
+
+    #[test]
+    fn the_rust_engine_tunes_its_threads_and_a_bare_resident_experts_switch_is_no_number() {
+        let facts = json!({"cpu": {"cores": 16, "threads": 32}});
+        let cfg = a("--model m.gguf --max-context 65536 --pack p --resident-experts --devices cuda:0");
+        let k = knobs(Path::new("/r/target/release/am2strata-hybrid"), &cfg, &facts);
+        assert_eq!(k.iter().map(|k| k.flag.as_str()).collect::<Vec<_>>(), vec!["--threads"]);
+        assert_eq!(k[0].default.as_deref(), Some("32"), "rayon's default: every logical thread");
+        assert_eq!(k[0].values, vec!["8", "12", "16", "32"]);
+        assert_eq!(with_arg(&cfg, "--threads", "16").last().map(String::as_str), Some("16"), "added, the switch left alone");
+        let k = knobs(Path::new("am2strata-hybrid"), &a("--model m.gguf --threads 12"), &facts);
+        assert_eq!((k.len(), k[0].default.as_deref(), k[0].current(&a("--threads 12")).as_deref()), (1, None, Some("12")));
     }
 
     /// The mock of the plan's tests: speed and fit per setting from a table.

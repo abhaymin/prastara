@@ -3,8 +3,7 @@
 //! The base is opened with [`crate::safetensors_io`] (each shard mmap'd, never the whole model loaded at once). Every
 //! base weight gets each trained adapter's delta `scaling * B @ A` added to it (PEFT folds the adapter into the base on
 //! export); everything else — norms, MLP, embeddings, and untargeted projections — is copied back byte for byte. The
-//! shards come out under the base's own names with the same split they had going in (plus an index file when the base
-//! was sharded), so a merged checkpoint drops straight into the engine.
+//! output is written by the streaming writer, so a merged checkpoint drops straight into transformers and the engine.
 //!
 //! * **Scaling** (`LoraConfig::scaling`): `alpha / r`, or `alpha / sqrt(r)` with rsLoRA, read from `adapter_config.json`.
 //! * **Name mapping** ([`peft_to_base_name`]): drop `base_model.model.` and the `.lora_A.weight`/`.lora_B.weight` suffix,
@@ -13,6 +12,11 @@
 //! * **Fused MoE experts** ([`add_expert_delta`]): a 3-D `[E, d1, d2]` target takes the expert einsum `einsum("o r e, e r i -> e*")`, per-expert
 //!   `scaling * B_e @ A_e`. PEFT has two layouts (`-> e i o` by default, `-> e o i` after `_did_swap_in_out_features`) and the fold picks the one
 //!   whose output shape matches the parameter's own `[E, d1, d2]`, refusing a square target its layouts are indistinguishable on.
+//! * **Output** ([`crate::st_writer`]): written a tensor at a time in ~5 GB shards, `model.safetensors` or
+//!   `model-0000i-of-0000n.safetensors` with an index whose `weight_map` names each tensor's file.
+//! * **Abliterated base** ([`crate::carry`]): when the base is marked `prastara_abliterated`, the change of every
+//!   matrix that writes the residual stream is projected off its saved refusal direction before it is added, and the
+//!   output keeps the mark with `"carried": true`; a base without its direction file is refused unless told otherwise.
 //! * **Report** ([`MergeReport`]): per tensor the relative-norm delta `|ΔW|/|W|` — targeted tensors are > 0, untargeted
 //!   ones are exactly 0 (their bytes never left disk).
 
@@ -21,10 +25,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use candle_core::{Device, Tensor};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::checkpoint;
 use crate::safetensors_io::{Dtype, Shard};
+use crate::st_writer::{self, StWriter, TensorSpec};
 
 /// One base weight and what it became after the merge: same shape, plus how big its relative change was.
 #[derive(Debug, Clone)]
@@ -39,6 +44,10 @@ pub struct TensorDelta {
 pub struct MergeReport {
     pub out_dir: PathBuf,
     pub per_tensor: Vec<TensorDelta>,
+    /// what was done about an abliterated base ([`crate::carry`])
+    pub carry: crate::carry::Report,
+    /// the carry's lines (its loud warning when it was skipped)
+    pub carry_lines: Vec<String>,
 }
 
 /// A LoRA delta pair for one base weight, resolved from the adapter's A/B matrices. The 2-D vs fused-MoE path is chosen by
@@ -50,11 +59,11 @@ struct Adapter {
 }
 
 /// A base weight read from a shard: its name, dtype, shape, and the raw bytes straight off the mmap.
-struct BaseTensor {
+struct BaseTensor<'s> {
     name: String,
     dtype: Dtype,
     shape: Vec<usize>,
-    bytes: Vec<u8>,
+    bytes: &'s [u8],
 }
 
 /// Merge `adapter_dir`'s adapter into every base shard under `base_dir`, writing the result to `out_dir`. Scaling is read
@@ -64,11 +73,20 @@ pub struct Merger<'a> {
     adapter_dir: &'a Path,
     out_dir: &'a Path,
     scaling_override: Option<f32>,
+    shard_bytes: u64,
+    carry: crate::carry::Options,
+    native: Option<(crate::model::NativeFormat, crate::model::BaseDtype)>,
 }
 
 impl<'a> Merger<'a> {
     pub fn new(base_dir: &'a Path, adapter_dir: &'a Path, out_dir: &'a Path) -> Self {
-        Self { base_dir, adapter_dir, out_dir, scaling_override: None }
+        Self { base_dir, adapter_dir, out_dir, scaling_override: None, shard_bytes: st_writer::SHARD_BYTES, carry: Default::default(), native: None }
+    }
+
+    /// What to do when the base is abliterated (default: project every writer's change off its refusal direction).
+    pub fn set_carry(&mut self, c: crate::carry::Options) -> &mut Self {
+        self.carry = c;
+        self
     }
 
     /// Force a scaling factor instead of the one in `adapter_config.json` (used by the rsLoRA gate to prove the default
@@ -78,99 +96,120 @@ impl<'a> Merger<'a> {
         self
     }
 
+    /// Heal: every feed-forward weight (`mlp.gate_proj`, `up_proj`, `down_proj`) comes out rounded to `format`
+    /// exactly as a native training run on a `base` dtype rounds it ([`crate::mula::native_ffn`]): with the adapter
+    /// folded in when it trained the projection, the root's own rounded otherwise. The result's feed-forward lies on the
+    /// grid, so rounding it again changes nothing. Not for an f16 base (the grid is not exact in f16) or an
+    /// abliterated one.
+    pub fn set_native(&mut self, format: crate::model::NativeFormat, base: crate::model::BaseDtype) -> &mut Self {
+        self.native = Some((format, base));
+        self
+    }
+
+    /// The largest output shard (default [`st_writer::SHARD_BYTES`], about 5 GB).
+    pub fn set_shard_bytes(&mut self, n: u64) -> &mut Self {
+        self.shard_bytes = n;
+        self
+    }
+
     pub fn run(self) -> Result<MergeReport> {
         let scaling = match self.scaling_override {
             Some(s) => s,
             None => load_scaling(self.adapter_dir)?,
         };
-        // The whole model is never resident at once: enumerate the base shards in order and read every weight off its mmap,
-        // tagged with the shard it came from so the output reproduces the same split. Only the tiny adapter (already on the
-        // CPU) is fully materialised into Rust.
+        // The whole model is never resident at once: one tensor at a time is read off its shard's mmap and written out.
+        // Only the tiny adapter (already on the CPU) is fully materialised into Rust.
         // `model.safetensors`, or the `model-0000i-of-0000n` shards, as the folder has them
         let shard_files = crate::model::weight_files(self.base_dir)?;
-        let n_shards = shard_files.len();
 
         let adapters = load_adapters(self.adapter_dir)?;
-        let mut shards: Vec<Vec<BaseTensor>> = (0..n_shards).map(|_| Vec::new()).collect();
-        for (i, sf) in shard_files.iter().enumerate() {
+        // an abliterated base: decided (and a missing direction refused) before anything is written
+        let base_cfg: Value = std::fs::read_to_string(self.base_dir.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let plan = crate::carry::plan(self.base_dir, &base_cfg, &self.carry)?;
+        let mut carry = crate::carry::Report { state: plan.state().into(), ..Default::default() };
+        // every output tensor keeps its name, dtype and shape: the writer plans ~5 GB shards from the list, then each
+        // tensor is read off its shard's mmap, folded when targeted, and written before the next is read
+        let mut specs = Vec::new();
+        for sf in &shard_files {
+            let shard = Shard::open(sf)?;
+            specs.extend(shard.tensors().map(|t| TensorSpec::new(t.name(), t.dtype(), t.shape())));
+        }
+        st_writer::prepare_out(self.base_dir, self.out_dir)?;
+        let mut writer = StWriter::create(self.out_dir, specs, self.shard_bytes)?;
+        let mut report: Vec<TensorDelta> = Vec::new();
+        if self.native.is_some() && plan.direction().is_some() {
+            return Err(anyhow!("heal: an abliterated base is not healed natively (its direction is not carried through the rounding)"));
+        }
+        let is_ffn = |name: &str| ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"].iter().any(|k| name.ends_with(k));
+        for sf in &shard_files {
             let shard = Shard::open(sf)?;
             for t in shard.tensors() {
-                shards[i].push(BaseTensor {
-                    name: t.name().to_string(),
-                    dtype: t.dtype(),
-                    shape: t.shape().to_vec(),
-                    bytes: shard.bytes(t).to_vec(),
-                });
-            }
-        }
-
-        std::fs::create_dir_all(self.out_dir)?;
-        let mut report: Vec<TensorDelta> = Vec::new();
-        // weight-map entries for a multi-shard index (name -> file, dtype, shape, in-shard offset span).
-        let mut weight_map: serde_json::Map<String, Value> = serde_json::Map::new();
-
-        for (i, in_shard) in shards.into_iter().enumerate() {
-            let fname = shard_files[i].file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("a shard without a file name"))?.to_string();
-
-            // pack: for each weight either copy its mmap bytes unchanged (untargeted) or rewrite with the folded delta.
-            let mut payload: Vec<u8> = Vec::new();
-            let mut header: serde_json::Map<String, Value> = serde_json::Map::new();
-            for wt in in_shard {
-                let (data, rel_norm): (Vec<u8>, f64) = match adapters.get(&wt.name) {
-                    None => (wt.bytes.clone(), 0.0), // untouched: the mmap bytes go back out verbatim
-                    Some(ad) => match wt.shape.len() {
-                        2 => {
-                            let o = wt.shape[0];
-                            let in_ = wt.shape[1];
-                            let r = ad.a.len().div_ceil(in_);
-                            let base = to_f32s(&wt.name, wt.dtype, &wt.bytes)?;
-                            let (w, delta) = add_delta_2d(&base, &ad.a, &ad.b, o, in_, r, scaling);
-                            (from_f32s(wt.dtype, &w), rel_norm(&base, &delta))
+                let wt = BaseTensor { name: t.name().to_string(), dtype: t.dtype(), shape: t.shape().to_vec(), bytes: shard.bytes(t) };
+                let native = self.native.filter(|_| is_ffn(&wt.name) && wt.shape.len() == 2);
+                let rel_norm = match (native, adapters.get(&wt.name)) {
+                    (Some((_, base_dtype)), ad) => {
+                        if wt.dtype == Dtype::F16 {
+                            return Err(anyhow!("{}: an f16 weight cannot hold the MXFP4 grid exactly; heal a bf16 or f32 root", wt.name));
                         }
-                        3 => {
-                            let e = wt.shape[0];
-                            let d1 = wt.shape[1];
-                            let d2 = wt.shape[2];
-                            let base = to_f32s(&wt.name, wt.dtype, &wt.bytes)?;
-                            let (w, delta) = add_expert_delta(&wt.name, &base, &ad.a, &ad.b, e, d1, d2, scaling)?;
-                            (from_f32s(wt.dtype, &w), rel_norm(&base, &delta))
+                        let base = to_f32s(&wt.name, wt.dtype, wt.bytes)?;
+                        let (o, in_) = (wt.shape[0], wt.shape[1]);
+                        let lora = match ad {
+                            Some(ad) => {
+                                let r = ad.a.len() / in_.max(1);
+                                Some((Tensor::from_vec(ad.a.clone(), (r, in_), &Device::Cpu)?, Tensor::from_vec(ad.b.clone(), (o, r), &Device::Cpu)?))
+                            }
+                            None => None,
+                        };
+                        let w = crate::mula::native_ffn(base.clone(), o, in_, base_dtype, lora.as_ref().map(|(a, b)| (a, b, scaling as f64)))?;
+                        writer.write(&wt.name, &from_f32s(wt.dtype, &w))?;
+                        let delta: Vec<f32> = w.iter().zip(&base).map(|(a, b)| a - b).collect();
+                        rel_norm(&base, &delta)
+                    }
+                    (None, None) => {
+                        writer.write(&wt.name, wt.bytes)?; // untouched: the mmap bytes go back out verbatim
+                        0.0
+                    }
+                    (None, Some(ad)) => {
+                        let base = to_f32s(&wt.name, wt.dtype, wt.bytes)?;
+                        let (mut w, mut delta) = match wt.shape.len() {
+                            2 => {
+                                let (o, in_) = (wt.shape[0], wt.shape[1]);
+                                let r = ad.a.len().div_ceil(in_);
+                                add_delta_2d(&base, &ad.a, &ad.b, o, in_, r, scaling)
+                            }
+                            3 => add_expert_delta(&wt.name, &base, &ad.a, &ad.b, wt.shape[0], wt.shape[1], wt.shape[2], scaling)?,
+                            other => return Err(anyhow!("{}: base weight of rank {other} is not a LoRA target", wt.name)),
+                        };
+                        // a writer of an abliterated base: the adapter's change loses its part along r
+                        if let Some(d) = plan.direction() {
+                            if crate::carry::project_delta(&wt.name, &wt.shape, &mut delta, d)? {
+                                w.iter_mut().zip(base.iter().zip(&delta)).for_each(|(x, (b, dl))| *x = b + dl);
+                                carry.projected.push(wt.name.clone());
+                            }
                         }
-                        other => return Err(anyhow!("{}: base weight of rank {other} is not a LoRA target", wt.name)),
-                    },
+                        writer.write(&wt.name, &from_f32s(wt.dtype, &w))?;
+                        rel_norm(&base, &delta)
+                    }
                 };
-                let n = data.len();
-                let start = payload.len();
-                payload.extend_from_slice(&data);
-                header.insert(wt.name.clone(), json!({
-                    "dtype": wt.dtype.as_str(),
-                    "shape": wt.shape,
-                    "data_offsets": [start, start + n],
-                }));
                 report.push(TensorDelta { name: wt.name.clone(), shape: wt.shape.clone(), delta_rel_norm: rel_norm });
-                if n_shards > 1 {
-                    weight_map.insert(wt.name.clone(), json!({
-                        "dtype": wt.dtype.as_str(),
-                        "shape": wt.shape,
-                        "data_offsets": [start, start + n],
-                        "file": fname.clone(),
-                    }));
-                }
             }
-
-            let out = write_shard(&payload, &header)?;
-            std::fs::write(self.out_dir.join(fname.clone()), out)?;
         }
+        writer.finish()?;
 
-        if n_shards > 1 {
-            let index = json!({ "format": "PT", "total": weight_map.len(), "weight_map": weight_map });
-            std::fs::write(self.out_dir.join("model.safetensors.index.json"), serde_json::to_string_pretty(&index)?)?;
-        }
         // what makes the folder a model again: config.json, the tokenizer and its template, copied as they are
         for e in std::fs::read_dir(self.base_dir)?.flatten() {
             let (path, name) = (e.path(), e.file_name().to_string_lossy().to_string());
             if path.is_file() && !name.ends_with(".safetensors") && name != "model.safetensors.index.json" && !self.out_dir.join(&name).exists() {
                 std::fs::copy(&path, self.out_dir.join(&name))?;
             }
+        }
+
+        // an adapter trained on private data (crate::private_data) makes a private model: its config says so, and the
+        // GGUF converted from it carries prastara.private
+        let acfg: serde_json::Value = std::fs::read_to_string(self.adapter_dir.join(checkpoint::CONFIG_FILE)).ok()
+            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if acfg["prastara_private"] == true && self.out_dir.join("config.json").exists() {
+            crate::private_data::mark_config_private(&self.out_dir.join("config.json"))?;
         }
 
         // a looped model (Avarta): its gates are the adapter's when it trained them, else the base's as they were
@@ -186,7 +225,12 @@ impl<'a> Merger<'a> {
             std::fs::copy(&base_gates, self.out_dir.join(crate::model::LOOP_FILE))?;
         }
 
-        Ok(MergeReport { out_dir: self.out_dir.to_path_buf(), per_tensor: report })
+        // the abliterated marks (carried, or dropped) and the direction beside the result
+        if self.out_dir.join("config.json").exists() {
+            crate::carry::finish_folder(self.out_dir, &plan)?;
+        }
+
+        Ok(MergeReport { out_dir: self.out_dir.to_path_buf(), per_tensor: report, carry, carry_lines: plan.lines() })
     }
 }
 
@@ -356,19 +400,6 @@ fn apply_scaling(alpha: f32, r: u64, use_rslora: bool) -> f32 {
 fn load_adapters(adapter_dir: &Path) -> Result<HashMap<String, Adapter>> {
     let adps = candle_core::safetensors::load(adapter_dir.join(checkpoint::ADAPTER_FILE), &Device::Cpu)?;
     build_adapters(&adps)
-}
-
-/// Write one safetensors shard and return its raw bytes. `header` is the JSON map of name -> {dtype, shape, data_offsets},
-/// already carrying each tensor's offset in the contiguous payload; a u64 length prefix precedes the header. Matches the
-/// reader in [`crate::safetensors_io`] byte for byte, so an untouched tensor round-trips unchanged.
-fn write_shard(payload: &[u8], header: &serde_json::Map<String, Value>) -> Result<Vec<u8>> {
-    let header_json = json!(header).to_string();
-    let mut out = Vec::with_capacity(8 + header_json.len() + payload.len());
-    // safetensors layout: u64 (LE) length of the JSON header that follows, then the header, then the tensor bytes.
-    out.extend_from_slice((header_json.len() as u64).to_le_bytes().as_slice());
-    out.extend_from_slice(header_json.as_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
 }
 
 /// A weight's bytes as f32 values: F32 as stored, F16 and BF16 widened (exactly). Real Hugging Face models are mostly

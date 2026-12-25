@@ -137,6 +137,9 @@ pub struct Manager {
     models_dir: PathBuf,
     pub hw: Hardware,
     pub default_id: String,
+    /// the model last chosen (a switch from the web app or the API) or last loaded: a request that names no model
+    /// while none is loaded (mid-switch, after a media job or an unload) loads this one, not the default
+    chosen: std::sync::RwLock<Option<String>>,
     current: RwLock<Option<Arc<Loaded>>>,
     /// one job at a time on the GPU - chat requests, model switches, media jobs - in the queue's order (queue.rs)
     pub queue: Arc<crate::queue::Queue>,
@@ -153,6 +156,8 @@ pub struct Manager {
     pub media_jobs: std::sync::OnceLock<Arc<crate::media_jobs::Jobs>>,
     /// web_search / fetch_url (web_tools.rs; set from the run config at start)
     pub web: std::sync::OnceLock<Arc<crate::web_tools::WebTools>>,
+    /// the skills and their tools (skill_tools.rs; set from the run config at start)
+    pub skills: std::sync::OnceLock<Arc<crate::skill_tools::SkillServer>>,
     /// ask_expert / the specialist models (experts.rs; set from the run config at start)
     pub experts: std::sync::OnceLock<Arc<crate::experts::Experts>>,
     /// the client profiles, for their limits inside a turn (set at start)
@@ -296,7 +301,9 @@ pub fn adapt(cfg: &RunConfig, hw: &Hardware) -> Result<(RunConfig, bool, Vec<Str
                            vram_gb.unwrap()));
     }
     let poly = cfg.exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("strata-poly"));
-    if !poly && cfg.vision.is_some() && !cfg.args.iter().any(|a| a == "--vision") {
+    // the Rust engine takes picture rows without a flag (GENI); `strata` needs --vision
+    let hybrid = cfg.exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("am2strata-hybrid"));
+    if !poly && !hybrid && cfg.vision.is_some() && !cfg.args.iter().any(|a| a == "--vision") {
         cfg.args.push("--vision".into());
         if vision_gpu && !cfg.args.iter().any(|a| a == "--vram-reserve-mib") {
             cfg.args.extend(["--vram-reserve-mib".into(), "700".into()]);
@@ -315,6 +322,7 @@ impl Manager {
             // RAM from mem.rs on every OS (Hardware::detect reads only Linux's /proc/meminfo: 0 on macOS/Windows)
             hw: { let mut h = Hardware::detect(); let m = crate::mem::total_mib(); if m > 0 { h.ram_mib = m; } h },
             default_id,
+            chosen: std::sync::RwLock::new(None),
             current: RwLock::new(None),
             queue: crate::queue::Queue::new(queue_max_wait),
             ready_timeout,
@@ -324,6 +332,7 @@ impl Manager {
             snapshots: Arc::new(crate::snapshots::Snapshots::open(&memory_dir)),
              media_jobs: std::sync::OnceLock::new(),
              web: std::sync::OnceLock::new(),
+             skills: std::sync::OnceLock::new(),
              experts: std::sync::OnceLock::new(),
              clients: std::sync::OnceLock::new(),
             browser: std::sync::OnceLock::new(),
@@ -421,6 +430,33 @@ impl Manager {
         self.models.read().unwrap().clone()
     }
 
+    /// Whether a request for `model` (None: the loaded text model) is for a private, uncensored or abliterated model
+    /// (the marks [`crate::minor_safety::applies`] reads): such a chat is answered on this machine only, never by a
+    /// cluster worker and never by a remote model, not even as overflow.
+    pub fn local_only_model(&self, model: Option<&str>) -> bool {
+        let id = match model {
+            Some(m) => m.to_string(),
+            None => match self.queue.resident() {
+                crate::queue::Resident::Text(id) => id,
+                // nothing resident: the request runs on the model it will load, so judge that one
+                _ => self.wanted_id(),
+            },
+        };
+        self.entry(&id).is_some_and(|e| crate::minor_safety::applies(&e.id, &e.cfg))
+    }
+
+    /// The model a request that names none runs on: the loaded one, else the one last chosen or loaded (while it
+    /// still is installed), else the default.
+    pub fn wanted_id(&self) -> String {
+        // the list as last scanned, not a new scan: /health asks every 2 s and must never wait on a disk
+        let chosen = self.chosen.read().unwrap().clone();
+        chosen.filter(|id| self.models.read().unwrap().iter().any(|m| &m.id == id)).unwrap_or_else(|| self.default_id.clone())
+    }
+
+    fn choose(&self, id: &str) {
+        *self.chosen.write().unwrap() = Some(id.to_string());
+    }
+
     pub fn entry(&self, id: &str) -> Option<ModelEntry> {
         let models = self.models();
         models.iter().find(|m| m.id == id).cloned().or_else(|| {
@@ -447,7 +483,7 @@ impl Manager {
         None
     }
 
-    /// The loaded model, loading the default one when none is (a request after an unload starts it again).
+    /// The loaded model, loading the chosen (else default) one when none is (a request after an unload starts it again).
     pub async fn ensure(&self) -> Result<Arc<Loaded>> {
         self.ensure_with_turn().await.map(|(l, _)| l)
     }
@@ -464,7 +500,7 @@ impl Manager {
         if let Some(l) = self.current().await {
             return Ok((l, None));
         }
-        let id = self.default_id.clone();
+        let id = self.wanted_id();
         self.load_in_turn(id, on_position).await
     }
 
@@ -560,6 +596,7 @@ impl Manager {
             let old = self.current.write().await.take();
             if let Some(l) = old {
                 tracing::info!(model = %l.entry.id, "stopping the text model for a media job (it loads again with the next request)");
+                self.choose(&l.entry.id);
                 self.snapshots.save(&l, "before the model stops").await;
                 stop(&l).await;
             }
@@ -600,9 +637,17 @@ impl Manager {
                 return Ok(l);
             }
         }
-        let _p = self.queue.enter(crate::queue::Need::Text(entry.id.clone()), "switch", &entry.id, |_| {}).await
-            .map_err(|t| anyhow!("{t}"))?;
-        self.load_locked(&entry.id).await
+        // chosen at once: a chat sent while the switch waits or loads runs on this model, not the default
+        let before = self.chosen.read().unwrap().clone();
+        self.choose(&entry.id);
+        let r = match self.queue.enter(crate::queue::Need::Text(entry.id.clone()), "switch", &entry.id, |_| {}).await {
+            Ok(_p) => self.load_locked(&entry.id).await,
+            Err(t) => Err(anyhow!("{t}")),
+        };
+        if r.is_err() {
+            *self.chosen.write().unwrap() = self.current.read().await.as_ref().map(|l| l.entry.id.clone()).or(before);
+        }
+        r
     }
 
     /// Loads `id` (stopping the model in memory first) for the job that holds the turn.
@@ -637,6 +682,7 @@ impl Manager {
             Ok(l) => {
                 let l = Arc::new(l);
                 *self.current.write().await = Some(l.clone());
+                self.choose(&entry.id);
                 self.queue.set_resident(crate::queue::Resident::Text(entry.id.clone()));
                 Ok(l)
             }
@@ -705,11 +751,22 @@ impl Manager {
                 json!({
                     "id": m.id, "display_name": m.display_name(), "config": m.path.display().to_string(),
                     "context": m.cfg.max_context(), "multimodal": m.cfg.vision.is_some(),
+                    // pictures: whether an encoder is there (a vision section, kept off, or an mmproj beside the model)
+                    // and whether it is on - Settings › Models switches it (POST /api/models/{id}/vision)
+                    "vision_available": std::fs::read_to_string(&m.path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .is_some_and(|c| strata_hub::config::vision_available(&c)),
+                    "vision_on": m.cfg.vision.is_some(),
                     "current": cur.as_deref() == Some(m.id.as_str()),
                     // the model a request loads when none is (after a media job, or before the first chat)
                     "default": m.id == self.default_id,
                     "status": if cur.as_deref() == Some(m.id.as_str()) { "loaded" } else { "available" },
                     "tuned": crate::optimizer::view(&m.path),
+                    // the Workshop's marks (an abliterated model): it stays on this PC, and the minor-safety check
+                    // reads every chat with it (crate::minor_safety)
+                    "private": m.cfg.rest.get("private") == Some(&Value::Bool(true)),
+                    // the run config's own marks, as a private-data job needs them (docs/internal/PRIVATE-DATA.md)
+                    "marks": (["private", "uncensored", "abliterated"].iter().filter(|k| m.cfg.rest.get(**k) == Some(&Value::Bool(true))).collect::<Vec<_>>()),
+                    "uncensored": crate::minor_safety::applies(&m.id, &m.cfg),
                     // a config `pull` marked unavailable shows its reason here (findings item 3); an empty model list is
                     // not one the server missed, so it stays null and this stays distinguishable from a real problem
                     "engine_available": m.cfg.engine_available.unwrap_or(true),
@@ -870,9 +927,20 @@ async fn ensure_pack(cfg: &strata_engine::RunConfig, id: &str) -> Result<()> {
         .with_context(|| format!("{id}: the config names a pack ({}) but no model file to build it from", dir.display()))?;
     tracing::info!(model = %id, "building the pack {} from {} (first load, or the model files changed)", dir.display(), gguf.display());
     let t0 = std::time::Instant::now();
-    let o = strata_pack::iq_pack::Options { gguf, out: dir.clone(), base: None, skip_experts: false, compat_bf16: false, experts_bin: false };
-    tokio::task::spawn_blocking(move || strata_pack::iq_pack::run(&o)).await?
-        .map_err(|e| anyhow!("building the pack for {id}: {e}"))?;
+    // as stored first; a file whose small tensors the engine needs in BF16 (a Q5_K_M's Q8_0 hyper-connection
+    // projections) is built again with --compat-bf16, as Strata's setup does for those quantizations
+    let built = tokio::task::spawn_blocking(move || {
+        let mut o = strata_pack::iq_pack::Options { gguf, out: dir, base: None, skip_experts: false, compat_bf16: false, experts_bin: false };
+        match strata_pack::iq_pack::run(&o) {
+            Err(e) if e.contains("--compat-bf16") => {
+                tracing::info!("the pack needs --compat-bf16 (some small tensors are quantized): building it with that");
+                o.compat_bf16 = true;
+                strata_pack::iq_pack::run(&o)
+            }
+            r => r,
+        }
+    }).await?;
+    built.map_err(|e| anyhow!("building the pack for {id}: {e}"))?;
     tracing::info!(model = %id, "pack built in {:.1} s", t0.elapsed().as_secs_f64());
     Ok(())
 }
@@ -944,5 +1012,33 @@ mod pack_tokenizer_tests {
         }
         assert!(n >= 4, "only {n} files compared");
         std::fs::remove_dir_all(&out).ok();
+    }
+}
+
+#[cfg(test)]
+mod chosen_tests {
+    use super::*;
+
+    fn dir_with(models: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("am2-chosen-{}-{}", std::process::id(), models.join("-")));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for m in models {
+            std::fs::write(d.join(format!("strata-{m}.json")), format!(r#"{{"model_name":"{m}","exe":"engine","tokenizer":"tok.json","args":[]}}"#)).unwrap();
+        }
+        d
+    }
+
+    #[tokio::test]
+    async fn a_request_naming_no_model_follows_the_last_choice_not_the_default() {
+        let d = dir_with(&["tiel", "qwen4"]);
+        let m = Manager::new(scan(&d), d.clone(), "tiel".into(), Duration::from_secs(1), d.join("mem"), None);
+        assert_eq!(m.wanted_id(), "tiel", "nothing chosen yet: the default");
+        m.choose("qwen4");
+        assert_eq!(m.wanted_id(), "qwen4", "chosen (mid-switch, after a media job or an unload): that one");
+        std::fs::remove_file(d.join("strata-qwen4.json")).unwrap();
+        m.models(); // the next scan (the models list, a load) sees it gone
+        assert_eq!(m.wanted_id(), "tiel", "the chosen model was removed: the default again");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

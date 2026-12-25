@@ -11,6 +11,7 @@ mod edit_controls;
 mod image_search;
 mod cluster;
 mod cluster_tls;
+mod cluster_workshop;
 mod workshop;
 mod server_tls;
 mod machine;
@@ -37,6 +38,7 @@ mod production;
 mod queue;
 mod remote;
 mod manager;
+mod minor_safety;
 mod hub_api;
 mod mcp_api;
 mod mem;
@@ -48,6 +50,7 @@ mod compose;
 mod captions;
 mod media_check;
 mod media_analyze;
+mod media_sing_check;
 mod media_dub;
 mod media_jobs;
 mod model_remove;
@@ -62,6 +65,11 @@ mod structured;
 mod unsloth;
 mod web;
 mod web_tools;
+mod vani;
+mod vani_talk;
+mod skill_tools;
+mod skills_api;
+mod workflow_tools;
 
 use anyhow::{bail, Context, Result};
 use axum::http::{HeaderMap, StatusCode};
@@ -563,8 +571,11 @@ async fn main() -> Result<()> {
     let _ = mgr.media_check.set(Arc::new(media_check::Checker::new(Arc::new(state.clone()))));
     let _ = mgr.media_dub.set(Arc::new(media_dub::Dubbing::new(Arc::new(state.clone()))));
     state.media_jobs.resume(unfinished);
+    vani::start_watch(state.clone());
     let _ = mgr.media_jobs.set(state.media_jobs.clone());
     let _ = mgr.web.set(Arc::new(web_tools::WebTools::from_config(&first.cfg.rest)));
+    let _ = mgr.skills.set(Arc::new(skill_tools::SkillServer::from_config(&first.cfg.rest, expand(&args.data_dir))
+        .with_self(format!("http://127.0.0.1:{port}"), state.api_key.clone())));
     // the specialist models the main model consults (ask_expert); a bad entry is skipped with a warning above. Our own listen
     // address lets call() refuse an expert whose url points back at us (it would wait for this chat's own GPU turn and hang).
     // The cluster lets a worker-form expert reach its paired worker over that worker's pinned mutual-TLS client at call time.
@@ -595,7 +606,10 @@ async fn main() -> Result<()> {
     // desktop computer use: the mode and preset from the run config (off by default; the backend is this platform's)
     let _ = mgr.computer.set(Arc::new(computer::Computers::new(computer::settings::Config::from_config(&first.cfg.rest, &expand(&args.data_dir)))));
     // the Workshop: convert, quantize and merge jobs (workshop.rs)
-    workshop::Workshop::init(&dir, &expand(&args.data_dir), &first.cfg.rest).set_server(&host, port, state.api_key.clone());
+    let ws = workshop::Workshop::init(&dir, &expand(&args.data_dir), &first.cfg.rest);
+    ws.set_server(&host, port, state.api_key.clone());
+    ws.set_manager(mgr.clone());
+    cluster_workshop::init(&first.cfg.rest);
     let web_dir = match args.web_dir.map(|p| expand(&p)) {
         Some(d) => d,
         None => own_web_dir().context("the Prastara web app (web/ in the am2strata folder) was not found; pass --web-dir")?,
@@ -619,6 +633,7 @@ async fn main() -> Result<()> {
         .route("/api/models/load", post(web::load_model))
         .route("/api/models/unload", post(web::unload_model))
         .route("/api/queue", get(web::queue))
+        .route("/api/queue/{id}/cancel", post(web::queue_cancel))
         .route("/api/gpus", get(web::gpus))
         .route("/api/machine", get(web::machine))
         .route("/api/cluster", get(cluster::status))
@@ -627,10 +642,20 @@ async fn main() -> Result<()> {
         .route("/api/cluster/join", post(cluster::join))
         .route("/api/cluster/forget", post(cluster::forget))
         .route("/api/cluster/workers/{name}", axum::routing::delete(cluster::remove))
+        // Workshop jobs across the cluster (cluster_workshop.rs): the nodes for the master's "Run on"; the rest a worker
+        // answers for a master's key on its pinned link only
+        .route("/api/cluster/workshop", get(cluster_workshop::nodes_get))
+        .route("/api/cluster/workshop/caps", get(cluster_workshop::caps_get))
+        .route("/api/cluster/files/{sha}", get(cluster_workshop::blob_get).put(cluster_workshop::blob_put).layer(axum::extract::DefaultBodyLimit::disable()))
+        .route("/api/cluster/workshop/jobs", post(cluster_workshop::jobs_post))
+        .route("/api/cluster/workshop/jobs/{id}", get(cluster_workshop::job_get).delete(cluster_workshop::job_delete))
+        .route("/api/cluster/workshop/jobs/{id}/outputs", get(cluster_workshop::job_outputs))
+        .route("/api/cluster/workshop/jobs/{id}/file", get(cluster_workshop::job_file))
         .route("/api/machine/measure", post(web::machine_measure))
         .route("/api/optimise", get(web::optimise_status))
         .route("/api/models/{id}/optimise", post(web::optimise))
         .route("/api/models/{id}/tuned", post(web::set_tuned))
+        .route("/api/models/{id}/vision", post(web::set_vision))
         .route("/api/tools/approve", post(browser::approve))
         .route("/api/browser", get(browser_api::status))
         .route("/api/browser/step", post(browser_api::step))
@@ -641,6 +666,16 @@ async fn main() -> Result<()> {
         .route("/api/datasets", get(browser_api::datasets_list).post(browser_api::datasets_post))
         .route("/api/datasets/{name}", get(browser_api::dataset_get).delete(browser_api::dataset_delete))
         .route("/v1/mcp/browser", post(browser_api::mcp))
+        .route("/api/skills", get(skills_api::list))
+        .route("/api/skills/call", post(skills_api::call))
+        .route("/api/skills/diagrams/{file}", get(skills_api::diagram))
+        .route("/api/skills/{name}", get(skills_api::get))
+        .route("/api/web/fetch", post(skills_api::web_fetch))
+        .route("/v1/mcp/skills", post(skills_api::mcp))
+        .route("/api/workflow", get(workflow_tools::overview))
+        .route("/api/workflow/decide", post(workflow_tools::decide_route))
+        .route("/api/workflow/replies/{id}", post(workflow_tools::reply_route))
+        .route("/api/workflow/file", get(workflow_tools::file_route))
         .route("/api/cache/snapshots/clear", post(web::clear_snapshots))
         .route("/api/models/{id}", axum::routing::delete(model_remove::remove))
         .route("/api/models/{id}/removal", get(model_remove::removal))
@@ -654,8 +689,19 @@ async fn main() -> Result<()> {
         .route("/v1/media/thumbnails", post(compose::thumbnails))
         .route("/v1/media/check", post(media_check::check_endpoint))
         .route("/v1/media/analyze", post(media_analyze::analyze_endpoint))
+        .route("/v1/media/sing-check", post(media_sing_check::sing_check_endpoint))
+        .route("/v1/media/syllables", post(media_sing_check::syllables_endpoint))
         .route("/v1/media/dub", post(media_dub::dub_endpoint))
         .route("/api/jobs/{id}", get(media_jobs::status))
+        .route("/api/vani", get(vani::overview))
+        .route("/api/vani/voices", get(vani::voices))
+        .route("/api/vani/voices/{id}", axum::routing::delete(vani::voice_delete))
+        .route("/api/vani/voices/{id}/audio", get(vani::voice_clip))
+        .route("/api/vani/jobs", get(vani::jobs).post(vani::submit))
+        .route("/api/vani/batch", post(vani::batch))
+        .route("/api/vani/talk/turn", post(vani_talk::turn))
+        .route("/api/vani/watch", get(vani::watch_get).post(vani::watch_post))
+        .route("/api/vani/watch/{id}", axum::routing::delete(vani::watch_delete))
         .route("/v1/search/images", post(image_search::images))
         .route("/v1/search/reverse", post(image_search::reverse))
         .route("/v1/media/files", get(media_files::list).post(media_files::upload))
@@ -702,7 +748,16 @@ async fn main() -> Result<()> {
         .route("/v1/workshop/upload", axum::routing::put(workshop::upload_put).layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/v1/workshop/upload-folder", axum::routing::post(workshop::upload_folder_post))
         .route("/v1/workshop/browse", get(workshop::browse_get))
+        .route("/v1/workshop/estimate", axum::routing::post(workshop::estimate_post))
         .route("/v1/workshop/dataset", get(workshop::dataset_get).post(workshop::dataset_post))
+        .route("/v1/workshop/private-import/probe", axum::routing::post(workshop::private_import_probe_post))
+        .route("/v1/workshop/private-imports", get(workshop::private_imports_get))
+        .route("/v1/workshop/private-imports/{id}/discard", axum::routing::post(workshop::private_import_discard_post))
+        .route("/v1/workshop/private-data", get(workshop::private_data_list_get))
+        .route("/v1/workshop/private-data/{name}", get(workshop::private_data_show_get))
+        .route("/v1/workshop/private-data/{name}/image/{id}", get(workshop::private_data_image_get))
+        .route("/v1/workshop/private-data/{name}/review", axum::routing::post(workshop::private_data_review_post))
+        .route("/v1/workshop/private-data/{name}/block", axum::routing::post(workshop::private_data_block_post))
         .route("/api/tls", get(web::tls_get).post(web::tls_post))
         // remote models: the owner's page and its API (remote/api.rs), linked from nowhere
         .route("/rtenai", get(remote::api::page))

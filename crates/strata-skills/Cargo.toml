@@ -1,0 +1,15 @@
+[package]
+name = "strata-skills"
+description = "Prastara's skills (design, writing, diagrams, research, content workflow) and their deterministic helpers: the writing-tells lint, the design audit, the diagram renderer, HTML extraction and the polite-fetch rules"
+version.workspace = true
+edition.workspace = true
+# Prastara's own code is MIT; src/impeccable_registry.rs and skills/impeccable/ are Apache-2.0 (licenses/)
+license = "MIT AND Apache-2.0"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+# HTML parsing for extraction and the design audit; both are already in the build through am2strata
+scraper = "0.20"
+ego-tree = "0.6.3"

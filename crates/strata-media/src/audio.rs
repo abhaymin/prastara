@@ -72,7 +72,68 @@ pub const CATALOG: &[Entry] = &[
     Entry { name: "indic-parler-tts", display: "Indic Parler-TTS", repo: "ai4bharat/indic-parler-tts", task: "tts",
             about: "text to speech in Hindi and 20 Indian languages; the voice is described in words. Gated: accept its terms on Hugging Face first",
             licence: "Apache-2.0", size_gb: 3.75, family: "parler-tts-hf", files: HF3, extra: FLAN_T5, languages: INDIC_LANGUAGES },
+    // OmniVoice (Vani): its weights are CC-BY-NC-4.0 and its codec under the Boson Higgs Audio 2 Community License, so it
+    // is non-commercial and private; its files are a folder of their own (omnivoice::find_dir), not the HF cache
+    Entry { name: "omnivoice", display: "OmniVoice (non-commercial)", repo: "k2-fsa/OmniVoice", task: "tts",
+            about: "text to speech in 600+ languages (Hindi, Malayalam, Tamil and the other Indic ones) in the voice of a short clip, or a voice designed from tags; CC-BY-NC weights: private, not for monetised use",
+            licence: "CC-BY-NC-4.0", size_gb: 3.27, family: "omnivoice", files: OMNIVOICE, extra: &[], languages: OMNIVOICE_LANGUAGES },
+    // Kokoro-82M (Vani's live-talk voice): Apache-2.0, fast on the CPU; English (misaki's lexicons) and Hindi (by rule)
+    Entry { name: "kokoro", display: "Kokoro 82M", repo: "hexgrad/Kokoro-82M", task: "tts",
+            about: "fast text to speech on the CPU, English and Hindi, in its own voices (no cloning): the live-talk voice",
+            licence: "Apache-2.0", size_gb: 0.33, family: "kokoro", files: KOKORO, extra: &[], languages: KOKORO_LANGUAGES },
+    // Maya 2 Native (Vani's Indic cloner): weights and code Apache-2.0, so commercial; Mimi codec CC-BY-4.0 and ECAPA
+    // Apache-2.0 beside it (attribution in NOTICE). Its files are folders of their own (maya2::find_dir), not the HF cache
+    Entry { name: "maya2", display: "Maya 2 Native", repo: "maya-research/maya2-native", task: "tts",
+            about: "text to speech in Hindi, Bengali, Tamil, Telugu, Malayalam and the other Indic languages and English, in the voice of a short clip or one of its 20 named voices; Apache-2.0: commercial",
+            licence: "Apache-2.0", size_gb: 5.47, family: "maya2", files: MAYA2, extra: &[], languages: crate::maya2::LANGUAGES },
+    // Demucs v4 htdemucs (Vani's vocal isolation): MIT; music source separation, the voice taken out before a dub
+    Entry { name: "demucs", display: "Demucs v4 (htdemucs)", repo: "facebookresearch/demucs", task: "separate",
+            about: "separates a recording into vocals, drums, bass and other music: the voice taken out before dubbing",
+            licence: "MIT", size_gb: 0.08, family: "demucs", files: DEMUCS, extra: &[], languages: &[] },
 ];
+
+const DEMUCS: &[&str] = &["htdemucs.th"];
+
+/// Maya 2's own files, then Mimi's and ECAPA's from their sibling folders (local() resolves the `../` paths).
+const MAYA2: &[&str] = &["model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+    "backbone/tokenizer.json", "voices/voices.json", "../mimi/model.safetensors", "../ecapa/embedding_model.ckpt"];
+
+/// Maya 2's voice for a named preset voice (the presets' genders onto its trained voices); its own voice names (Ahana,
+/// Siddhant, ...) are taken as they are.
+pub const MAYA2_PRESETS: &[(&str, &str)] = &[("laura", "Vaidehi"), ("lea", "Charvi"), ("female", "Vaidehi"), ("jon", "Anirban"),
+    ("gary", "Vasant"), ("male", "Anirban"), ("gautham", "Siddhant")];
+
+/// Maya 2's twenty trained voices (voices/voices.json), selected by name.
+pub const MAYA2_VOICES: &[&str] = &["Ahana", "Vaidehi", "Malini", "Charvi", "Jahnavi", "Anirban", "Nakul", "Vasant", "Siddhant", "Satvik",
+    "Abhay", "Nivedita", "Ishwari", "Ritvik", "Vrinda", "Sreekar", "Kayal", "Shaunak", "Akshat", "Tanushree"];
+
+/// The Maya 2 voice a request's `voice` names, if any.
+pub fn maya2_voice(voice: &str) -> Option<&'static str> {
+    let v = voice.trim().to_lowercase();
+    MAYA2_PRESETS.iter().find(|p| p.0 == v).map(|p| p.1).or_else(|| MAYA2_VOICES.iter().find(|n| n.to_lowercase() == v).copied())
+}
+
+const KOKORO: &[&str] = &["kokoro-v1_0.pth", "config.json", "misaki/us_gold.json", "misaki/us_silver.json", "voices/af_heart.pt"];
+const KOKORO_LANGUAGES: &[&str] = &["en", "hi"];
+
+const OMNIVOICE: &[&str] = &["model.safetensors", "tokenizer.json", "config.json", "audio_tokenizer/model.safetensors", "audio_tokenizer/config.json"];
+/// The languages Vani offers OmniVoice for (it reads 600+; these are the ones named in the app)
+const OMNIVOICE_LANGUAGES: &[&str] = &["en", "hi", "ml", "ta", "te", "bn", "mr", "gu", "kn", "pa", "or", "as", "ne", "ur", "sa",
+    "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ar", "tr", "ja", "ko", "zh", "sw"];
+
+/// Kokoro's voice for a named voice: (name, English voice, Hindi voice). Its own pack names are taken as they are.
+pub const KOKORO_VOICES: &[(&str, &str, &str)] = &[("laura", "af_heart", "hf_alpha"), ("lea", "af_bella", "hf_beta"),
+    ("female", "af_heart", "hf_alpha"), ("jon", "am_michael", "hm_omega"), ("gary", "bm_george", "hm_psi"),
+    ("male", "am_michael", "hm_omega"), ("gautham", "hm_omega", "hm_omega")];
+
+pub fn kokoro_voice(voice: &str, language: &str) -> String {
+    let v = voice.to_lowercase();
+    match KOKORO_VOICES.iter().find(|k| k.0 == v) {
+        Some(k) => (if language == "hi" { k.2 } else { k.1 }).to_string(),
+        None if v.len() > 3 && v.as_bytes()[2] == b'_' => v,
+        None => (if language == "hi" { "hf_alpha" } else { "af_heart" }).to_string(),
+    }
+}
 
 /// A language's English name ("Hindi" for "hi"); the code when it is not known here.
 pub fn language_name(code: &str) -> String {
@@ -160,6 +221,33 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn local(e: &Entry) -> Option<Vec<PathBuf>> {
+    if e.family == "demucs" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::demucs::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
+    if e.family == "kokoro" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::kokoro::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
+    if e.family == "omnivoice" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::omnivoice::find_dir(home.as_deref())?;
+        return Some(e.files.iter().map(|f| dir.join(f)).collect());
+    }
+    if e.family == "maya2" {
+        let home = std::env::var_os("MOLD_HOME").map(PathBuf::from);
+        let dir = crate::maya2::find_dir(home.as_deref())?;
+        let files: Vec<PathBuf> = e.files.iter().map(|f| match f.strip_prefix("../") {
+            Some(rest) => {
+                let (folder, file) = rest.split_once('/').unwrap_or((rest, ""));
+                crate::maya2::sibling(&dir, folder).unwrap_or_else(|| dir.join("..").join(folder)).join(file)
+            }
+            None => dir.join(f),
+        }).collect();
+        return files.iter().all(|p| p.is_file()).then_some(files);
+    }
     let cache = hf_hub::Cache::new(cache_dir());
     let repo = cache.model(e.repo.to_string());
     let mut files: Vec<PathBuf> = e.files.iter().map(|f| repo.get(f)).collect::<Option<_>>()?;
@@ -176,6 +264,21 @@ pub fn voices_dir() -> PathBuf {
 
 /// The model's whole Hugging Face cache folder (blobs, snapshots, refs): what removing it deletes.
 pub fn folder(e: &Entry) -> PathBuf {
+    if e.family == "maya2" {
+        if let Some(d) = crate::maya2::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
+    if e.family == "omnivoice" {
+        if let Some(d) = crate::omnivoice::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
+    if e.family == "kokoro" {
+        if let Some(d) = crate::kokoro::find_dir(std::env::var_os("MOLD_HOME").map(PathBuf::from).as_deref()) {
+            return d;
+        }
+    }
     cache_dir().join(format!("models--{}", e.repo.replace('/', "--")))
 }
 
@@ -271,6 +374,10 @@ impl<'a> Fetcher<'a> {
 /// Downloads a model's files (resumable by hf-hub), telling `on` the bytes as they arrive (stdout is the protocol, so
 /// no progress bar).
 pub fn pull(e: &Entry, on: OnBytes) -> Result<()> {
+    if e.family == "maya2" {
+        bail!("Maya 2 Native is installed from pinned commits, not pulled: its folder models/maya2-native (maya-research/maya2-native) \
+               with models/mimi (kyutai/mimi) and models/ecapa (speechbrain/spkrec-ecapa-voxceleb) beside it, each with SOURCE.md and SHA256SUMS");
+    }
     let api = hf_hub::api::sync::ApiBuilder::new().with_cache_dir(cache_dir()).with_progress(false).build()?;
     let cache = hf_hub::Cache::new(cache_dir());
     let repo = api.model(e.repo.to_string());
@@ -289,11 +396,14 @@ pub fn list() -> Vec<Value> {
     CATALOG.iter().map(|e| json!({
         "name": e.name, "display_name": e.display, "kind": "audio", "task": e.task, "family": e.family,
         "description": e.about, "licence": e.licence, "size_gb": e.size_gb, "downloaded": downloaded(e),
-        "voices": if e.task == "tts" { json!(VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) } else { Value::Null },
+        "voices": if e.family == "kokoro" { json!(KOKORO_VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) }
+                  else if e.family == "maya2" { json!(VOICES.iter().map(|v| v.0).chain(MAYA2_VOICES.iter().copied()).collect::<Vec<_>>()) }
+                  else if e.task == "tts" { json!(VOICES.iter().map(|v| v.0).collect::<Vec<_>>()) } else { Value::Null },
         "languages": if e.name == "chatterbox-multilingual" { json!(CHATTERBOX_LANGUAGES.iter().map(|l| json!({"code": l.0, "name": l.1})).collect::<Vec<_>>()) }
                      else if !e.languages.is_empty() { json!(e.languages.iter().map(|c| json!({"code": c, "name": language_name(c)})).collect::<Vec<_>>()) }
                      else { Value::Null },
         "gated": e.name == "indic-parler-tts",
+        "private": e.family == "omnivoice",
         "runtime": if e.family == "chatterbox" { json!("onnx") } else { json!("candle") },
     })).collect()
 }
@@ -324,6 +434,43 @@ pub fn gpu_kind() -> Option<&'static str> {
 // ------------------------------------------------------------------ audio files
 
 /// Any file symphonia reads -> (mono samples, sample rate, warnings: packets that did not decode).
+/// An audio file as two channels at `rate` (a mono file twice), and its length in seconds: for source separation.
+pub fn decode_stereo(bytes: Vec<u8>, rate: u32) -> Result<([Vec<f32>; 2], f64)> {
+    use symphonia::core::audio::Signal;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(&Default::default(), mss, &Default::default(), &Default::default())
+        .map_err(|e| anyhow!("not an audio file this engine reads (WAV, FLAC, MP3, OGG/Vorbis, M4A): {e}"))?;
+    let mut format = probed.format;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or_else(|| anyhow!("no audio track"))?;
+    let from = track.codec_params.sample_rate.unwrap_or(0);
+    let id = track.id;
+    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("unsupported audio codec: {e}"))?;
+    let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != id {
+            continue;
+        }
+        let Ok(buf) = dec.decode(&packet) else { continue };
+        let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(buf.capacity() as u64, *buf.spec());
+        sb.copy_interleaved_ref(buf.clone());
+        let ch = buf.spec().channels.count().max(1);
+        for frame in sb.samples().chunks(ch) {
+            out[0].push(frame[0]);
+            out[1].push(if ch > 1 { frame[1] } else { frame[0] });
+        }
+        let _ = buf.frames();
+    }
+    if out[0].is_empty() || from == 0 {
+        bail!("no audio could be read");
+    }
+    let secs = out[0].len() as f64 / from as f64;
+    let out = if from == rate { out } else { [resample(&out[0], from, rate), resample(&out[1], from, rate)] };
+    Ok((out, secs))
+}
+
 pub fn decode(bytes: Vec<u8>) -> Result<(Vec<f32>, u32, Vec<String>)> {
     use symphonia::core::audio::{AudioBufferRef, Signal};
     use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};

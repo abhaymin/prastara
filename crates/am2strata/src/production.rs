@@ -66,7 +66,9 @@ pub fn parts_of(plan: &Value) -> Result<Vec<(&'static str, Value)>, String> {
 pub fn title(kind: &str, body: &Value, i: usize) -> String {
     let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").chars().take(48).collect::<String>();
     match kind {
-        "speak" => format!("{}. {}", i + 1, first(body["input"].as_str().unwrap_or(""))),
+        // a chapter's own title when it has one (Vani's audiobooks), else its first words
+        "speak" => format!("{}. {}", i + 1, body["title"].as_str().map(str::trim).filter(|t| !t.is_empty())
+            .map(|t| t.chars().take(80).collect()).unwrap_or_else(|| first(body["input"].as_str().unwrap_or("")))),
         "song" => format!("{}. Song: {}", i + 1, first(body["lyrics"].as_str().unwrap_or(""))),
         "audio" => format!("{}. {}", i + 1, body["title"].as_str().unwrap_or("Track")),
         _ => format!("{}. Music: {}", i + 1, body["genre"].as_str().or(body["style"].as_str()).unwrap_or("instrumental")),

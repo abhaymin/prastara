@@ -24,8 +24,8 @@
   <button class="st-btn st-btn--icon narrow-only" id="menu-btn" aria-label="Show chats" aria-expanded="false">
     <svg class="st-icon"><use href="web/sprite.svg#i-menu"/></svg></button>
   <a class="st-header__brand" href="#chat" aria-label="Prastara, chat">
-    <svg class="logo" width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="16" class="logo-tile"/><rect x="14" y="16" width="36" height="8" rx="4" class="logo-bar"/><rect x="14" y="28" width="26" height="8" rx="4" class="logo-bar" opacity=".7"/><rect x="14" y="40" width="16" height="8" rx="4" class="logo-bar" opacity=".45"/><circle cx="45" cy="44" r="5" class="logo-spark"/></svg>
-    <span>am<b>2</b>Strata</span><span class="brand-ver" id="brand-ver" title="The Prastara version this server runs"></span></a>
+    <svg class="logo" width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><!-- the Strata stack, its 32 px cut (design/Icon.dc.html) --><rect x="2" y="2" width="60" height="60" rx="16" class="logo-tile"/><rect x="12" y="14" width="40" height="10" rx="5" class="logo-bar"/><rect x="12" y="28" width="28" height="10" rx="5" class="logo-bar" opacity=".7"/><rect x="12" y="42" width="16" height="10" rx="5" class="logo-bar" opacity=".45"/><circle cx="46" cy="46" r="6" class="logo-spark"/></svg>
+    <span>Prastara</span><span class="brand-ver" id="brand-ver" title="The Prastara version this server runs"></span></a>
   <nav class="st-tabs main-tabs" role="tablist" aria-label="Views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg>Chat</button>
@@ -35,10 +35,14 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg>Monitor</button>
     <button class="st-tab" role="tab" id="tab-btn-workshop" aria-controls="view-workshop" aria-selected="false" data-tab="workshop">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-layers"/></svg>Workshop</button>
+    <button class="st-tab" role="tab" id="tab-btn-vani" aria-controls="view-vani" aria-selected="false" data-tab="vani">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-volume"/></svg>Vani</button>
     <button class="st-tab" role="tab" id="tab-btn-computer" aria-controls="view-computer" aria-selected="false" data-tab="computer">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-eye"/></svg>Computer</button>
     <button class="st-tab" role="tab" id="tab-btn-browser" aria-controls="view-browser" aria-selected="false" data-tab="browser">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-globe"/></svg>Browser</button>
+    <button class="st-tab" role="tab" id="tab-btn-skills" aria-controls="view-skills" aria-selected="false" data-tab="skills">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-tool"/></svg>Skills</button>
     <button class="st-tab" role="tab" id="tab-btn-settings" aria-controls="view-settings" aria-selected="false" data-tab="settings">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-settings"/></svg>Settings</button>
     <button class="st-tab" role="tab" id="tab-btn-calls" aria-controls="view-calls" aria-selected="false" data-tab="calls">
@@ -91,13 +95,19 @@
         </div>
       </div>
       <div class="composer-wrap">
+        <p class="slow-note" id="slow-note" role="note" hidden></p>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
-          <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message"></textarea>
+          <div class="skill-chips" id="skill-chips" hidden></div>
+          <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Skills" hidden></div>
+          <textarea id="input" rows="2" placeholder="Ask anything&hellip; (/ for skills)" aria-label="Message"
+                    role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
           <div class="st-composer__bar">
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a file (or drop it here)" aria-label="Attach files">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
             <input type="file" id="file" multiple hidden>
+            <button type="button" class="st-btn st-btn--icon" id="talk-btn" title="Talk: a spoken conversation (Vani)" aria-label="Talk">
+              <svg class="st-icon"><use href="web/sprite.svg#i-volume"/></svg></button>
             <button type="button" class="st-btn st-btn--icon" id="mic-btn" title="Speak your message (speech to text)" aria-label="Dictate" hidden>
               <svg class="st-icon"><use href="web/sprite.svg#i-mic"/></svg></button>
             <div class="seg seg--4 think-seg" id="c-thinking" role="radiogroup" aria-label="Thinking">
@@ -431,6 +441,7 @@
         </div>
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <p class="state-why" id="state-why" hidden></p>
       </div>
 
       <div class="metrics" id="metrics"></div>
@@ -505,17 +516,28 @@
           <button type="button" role="tab" data-ws-step="overview" aria-selected="false"><span>Overview</span><i class="ws-dot" data-ws-dot="overview" aria-hidden="true"></i></button>
           <p class="ws-rail__group">Data</p>
           <button type="button" role="tab" data-ws-step="data" aria-selected="false"><span>Generate data</span><i class="ws-dot" data-ws-dot="data" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="clean" aria-selected="false"><span>Clean data</span><i class="ws-dot" data-ws-dot="clean" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="review" aria-selected="false"><span>Review data</span><i class="ws-dot" data-ws-dot="review" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="private" aria-selected="false"><span>Private data</span><i class="ws-dot" data-ws-dot="private" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="library" aria-selected="false"><span>Model library</span><i class="ws-dot" data-ws-dot="library" aria-hidden="true"></i></button>
           <p class="ws-rail__group">Build</p>
           <button type="button" role="tab" data-ws-step="loop" aria-selected="false"><span>Loop a model</span><i class="ws-dot" data-ws-dot="loop" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="upcycle" aria-selected="false"><span>Upcycle to MoE</span><i class="ws-dot" data-ws-dot="upcycle" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="branch" aria-selected="false"><span>Branch</span><i class="ws-dot" data-ws-dot="branch" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="merge-branches" aria-selected="false"><span>Merge branches</span><i class="ws-dot" data-ws-dot="merge-branches" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="grow" aria-selected="false"><span>Grow</span><i class="ws-dot" data-ws-dot="grow" aria-hidden="true"></i></button>
           <p class="ws-rail__group">Train</p>
           <button type="button" role="tab" data-ws-step="train" aria-selected="false"><span>Train an adapter</span><i class="ws-dot" data-ws-dot="train" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="test" aria-selected="false"><span>Test</span><i class="ws-dot" data-ws-dot="test" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="grade" aria-selected="false"><span>Grade and train</span><i class="ws-dot" data-ws-dot="grade" aria-hidden="true"></i></button>
+          <p class="ws-rail__group">Refine</p>
+          <button type="button" role="tab" data-ws-step="abliterate" aria-selected="false"><span>Abliterate</span><i class="ws-dot" data-ws-dot="abliterate" aria-hidden="true"></i></button>
           <p class="ws-rail__group">Package</p>
           <button type="button" role="tab" data-ws-step="merge" aria-selected="false"><span>Merge an adapter</span><i class="ws-dot" data-ws-dot="merge" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="convert" aria-selected="false"><span>Convert to GGUF</span><i class="ws-dot" data-ws-dot="convert" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="quantize" aria-selected="false"><span>Quantize</span><i class="ws-dot" data-ws-dot="quantize" aria-hidden="true"></i></button>
           <button type="button" role="tab" data-ws-step="install" aria-selected="false"><span>Install</span><i class="ws-dot" data-ws-dot="install" aria-hidden="true"></i></button>
+          <button type="button" role="tab" data-ws-step="pack" aria-selected="false"><span>Make a Kosha pack</span><i class="ws-dot" data-ws-dot="pack" aria-hidden="true"></i></button>
         </div>
         <details class="ws-folders small"><summary>Folders</summary><p class="muted small" id="ws-folders"></p></details>
         <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run workshop …</code> through this server, or
@@ -523,6 +545,15 @@
       </nav>
       <main class="ws-work" id="ws-work">
         <div class="msg-error" id="ws-error" hidden></div>
+        <div class="ws-runon" id="ws-runon" hidden>
+          <label class="ws-runon__pick">Run on <select class="st-input" id="ws-node" aria-describedby="ws-runon-note">
+            <option value="">This machine</option><option value="any">Any (the idlest that can)</option></select></label>
+          <label class="ws-runon__keep small" id="ws-keep-wrap" hidden><input type="checkbox" id="ws-keep"> Leave the output there</label>
+          <p class="muted small" id="ws-runon-note">For every job below. Its inputs are copied to that machine over the cluster's encrypted link
+            and its output back, each checked by its hash (a large model takes minutes). Private data (a private dataset row, a
+            private or abliterated model, Strata-data/private) goes only to a machine you pick by name: never with "Any", and
+            Workshop jobs never go to a remote provider.</p>
+        </div>
         <section class="ws-panel" data-ws-panel="overview" hidden>
           <header class="ws-panel__head"><h3>Your models</h3><p class="muted">Everything the Workshop has made or can use, newest first, with what it came from and what to do next.</p></header>
           <div class="ws-panel__body">
@@ -586,6 +617,159 @@
               </details>
             </div>
             <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-datagen">Generate dataset</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="clean" hidden>
+          <header class="ws-panel__head"><h3>Clean a dataset</h3><p class="muted">Make datasets fit to train on: drop duplicates and near-copies, answers that repeat themselves, are too short, empty, only echo the prompt, are in the wrong script or carry template junk, and prompts too long for the training length. Rows of a held-out test set are kept out. A card beside the file counts what each rule dropped, with examples.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block ws-clean">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide">
+                <label class="st-label" for="ws-c-inputs">Datasets <output>.jsonl files, one per line</output></label>
+                <textarea class="st-input mono" id="ws-c-inputs" rows="4" placeholder="~/data/mula-indic.jsonl&#10;~/data/aya-hin.jsonl"></textarea>
+                <div class="ws-data__row">
+                  <input class="st-input mono" id="ws-c-add" data-ws-pick="datasets" autocomplete="off" placeholder="Pick a dataset to add" aria-label="Dataset to add">
+                  <button type="button" class="st-btn st-btn--secondary" id="ws-c-add-btn">Add</button>
+                </div>
+              </div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-c-model">Tokenizer <output>optional: the model you will train, to count in its tokens</output></label>
+                <input class="st-input mono" id="ws-c-model" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+              <div class="ws-field"><label class="st-label" for="ws-c-maxlen">Training length (tokens)</label>
+                <input class="st-input" id="ws-c-maxlen" type="number" min="16" step="256" value="1024"></div>
+              <div class="ws-field"><label class="st-label" for="ws-c-min">Shortest answer (tokens)</label>
+                <input class="st-input" id="ws-c-min" type="number" min="0" step="1" value="4"></div>
+              <div class="ws-field"><label class="st-label" for="ws-c-repeat">Most repetition <output>share of repeated 3-grams</output></label>
+                <input class="st-input" id="ws-c-repeat" type="number" min="0" max="1" step="0.05" value="0.5"></div>
+              <div class="ws-field"><label class="st-label" for="ws-c-dedupe">Duplicates</label>
+                <select class="st-input" id="ws-c-dedupe">
+                  <option value="near" selected>Exact and near-copies</option><option value="exact">Exact only</option><option value="off">Keep them</option></select></div>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-c-lang" checked> The answer must be in the prompt's script, or the language a translation asks for</label>
+              <div class="ws-field"><label class="st-label" for="ws-c-cap">Most rows per language <output>optional</output></label>
+                <input class="st-input" id="ws-c-cap" type="number" min="1" step="100" placeholder="no cap"></div>
+              <details class="ws-more ws-field--wide small"><summary>More options</summary>
+                <div class="ws-form">
+                  <div class="ws-field ws-field--wide"><label class="st-label" for="ws-c-exclude">Held-out sets to keep out <output>.jsonl files, one per line</output></label>
+                    <textarea class="st-input mono" id="ws-c-exclude" rows="2" placeholder="~/regress/heldout.jsonl"></textarea></div>
+                  <div class="ws-field"><label class="st-label" for="ws-c-ratio">Answer at least <output>times the prompt's length</output></label>
+                    <input class="st-input" id="ws-c-ratio" type="number" min="0" max="10" step="0.01" value="0"></div>
+                  <div class="ws-field"><label class="st-label" for="ws-c-near">Near-copy likeness <output>0 to 1</output></label>
+                    <input class="st-input" id="ws-c-near" type="number" min="0" max="1" step="0.05" value="0.8"></div>
+                  <div class="ws-field"><label class="st-label" for="ws-c-seed">Shuffle seed</label>
+                    <input class="st-input" id="ws-c-seed" type="number" min="0" step="1" value="7"></div>
+                  <div class="ws-field ws-field--wide"><label class="st-label" for="ws-c-out">Output file <output>optional</output></label>
+                    <input class="st-input mono" id="ws-c-out" placeholder="in the Workshop's datasets folder"></div>
+                </div>
+              </details>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-clean">Clean dataset</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="private" hidden>
+          <header class="ws-panel__head"><h3>Private data</h3><p class="muted">A private dataset from your own folders, for your private
+            models only. A local model marked private, uncensored or abliterated describes each image (and frames of MP4 videos) and
+            writes a generation prompt from it, and writes chat rows from your text files. Nothing leaves this PC: remote models are
+            refused, and the dataset goes to <code>private/&lt;name&gt;</code> in the data folder, which only you can open.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block ws-private">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-name">Name <output>letters, digits, - and _</output></label>
+                <input class="st-input mono" id="ws-p-name" autocomplete="off" placeholder="my-set"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-sources">Your folders <output>one per line, inside the Workshop's folders</output></label>
+                <textarea class="st-input mono" id="ws-p-sources" rows="3" placeholder="~/Development/Strata-data/mula/my-photos"></textarea></div>
+              <details class="ws-more ws-field--wide small" open><summary>Each folder needs a <code>SOURCE.toml</code> you write</summary>
+                <pre class="mono small">owner_attests_adults_only = true
+owner_attests_consent = true
+origin = "my own photos, 2026"</pre>
+                <ul class="muted small">
+                  <li><strong>owner_attests_adults_only</strong>: everyone shown is an adult (18 or over).</li>
+                  <li><strong>owner_attests_consent</strong>: everyone shown agreed to it, or the media is fully synthetic or drawn.</li>
+                  <li><strong>origin</strong>: where the media came from, in your words (it goes on the dataset card).</li>
+                </ul>
+                <p class="muted small">A folder without it, or with either answer not <code>true</code>, is refused.</p>
+              </details>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-model">Model <output id="ws-p-model-hint">local models marked private, uncensored or abliterated</output></label>
+                <select class="st-input mono" id="ws-p-model" required><option value="">(loading models)</option></select></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-count">Text rows</label>
+                <input class="st-input" id="ws-p-count" type="number" min="0" max="100000" value="100"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-every">Video: a frame every (s)</label>
+                <input class="st-input" id="ws-p-every" type="number" min="0.1" step="0.5" value="5"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-frames">Frames per video</label>
+                <input class="st-input" id="ws-p-frames" type="number" min="1" max="64" value="8"></div>
+              <p class="ws-field--wide muted small">Fixed checks you cannot turn off: anything the model writes that pairs a minor with
+                sexual content is dropped, and so is any image it does not judge clearly adult; their files are blocked for every later
+                run. Rows naming a real person are kept out of the generation prompts. The card counts what each check dropped and never
+                shows it. Models and datasets trained or cleaned from it are marked private too.</p>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-private">Build private dataset</button></div>
+          </div>
+          <div class="st-card ws-block ws-private" id="ws-pd">
+            <h4>Your private datasets</h4>
+            <p class="muted small">What each run kept, with its description and tags, and every file it dropped, with the reason. Shown
+              only to you on this PC, never cached and never sent to another machine. Dropped files are listed by name only. A file
+              dropped by the minor-safety or age checks can be kept blocked or deleted from its folder; it is never sent back and its
+              hash stays blocked. A file that only failed for a technical reason (no answer from the model, an unreadable reply, a
+              video that could not be decoded) can be sent back once, and is then read again with every check on.</p>
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-pd-set">Dataset</label>
+                <select class="st-input mono" id="ws-pd-set"><option value="">(none yet)</option></select></div>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--ghost" id="ws-pd-reload">Refresh</button>
+              <button type="button" class="st-btn st-btn--primary" id="ws-pd-retry" hidden>Read sent-back files again</button></div>
+            <div id="ws-pd-summary" class="small"></div>
+            <h5>Kept</h5>
+            <div id="ws-pd-grid" class="ws-pd-grid"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--ghost" id="ws-pd-prev" hidden>Previous</button>
+              <button type="button" class="st-btn st-btn--ghost" id="ws-pd-next" hidden>Next</button></div>
+            <div id="ws-pd-detail" class="small" hidden></div>
+            <h5>Dropped files</h5>
+            <div id="ws-pd-dropped" class="small"></div>
+          </div>
+          <div class="st-card ws-block ws-private" id="ws-pi">
+            <h4>Import a dataset</h4>
+            <p class="muted small">Bring in an adult dataset of your own: a folder (a read-only NAS mount too, never written to), a
+              direct https link to an archive or file, or a Hugging Face dataset. Everything lands in a locked quarantine
+              (<code>private/quarantine</code>); nothing in it can be cleaned, trained on or shown. Each item is then checked on
+              this PC (the blocklist, minor safety for images and text, the age estimate, real people), and only what passed is
+              released to <code>private/datasets/&lt;name&gt;</code>. Nothing is fetched until you confirm the source and its size.</p>
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-pi-name">Name <output>letters, digits, - and _</output></label>
+                <input class="st-input mono" id="ws-pi-name" autocomplete="off" placeholder="my-import"></div>
+              <div class="ws-field"><label class="st-label" for="ws-pi-kind">Source</label>
+                <select class="st-input" id="ws-pi-kind"><option value="folder">A folder</option><option value="url">An https link</option><option value="hf">A Hugging Face dataset</option></select></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-pi-src">Where <output id="ws-pi-src-hint">a folder inside the Workshop's folders</output></label>
+                <input class="st-input mono" id="ws-pi-src" autocomplete="off" placeholder="/mnt/nas-download/my-set"></div>
+              <div class="ws-field" data-pi-hf hidden><label class="st-label" for="ws-pi-rev">Revision</label>
+                <input class="st-input mono" id="ws-pi-rev" autocomplete="off" placeholder="main"></div>
+              <div class="ws-field" data-pi-hf hidden><label class="st-label" for="ws-pi-pattern">Files <output>a pattern</output></label>
+                <input class="st-input mono" id="ws-pi-pattern" autocomplete="off" placeholder="data/*.zip"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-pi-attest">SOURCE.toml <output>needed for a link or a Hub dataset</output></label>
+                <input class="st-input mono" id="ws-pi-attest" autocomplete="off" placeholder="default: the folder's own SOURCE.toml"></div>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-pi-drishti"> Pair pictures with captions for Drishti (vision)
+                <span class="muted">· <code>x.png</code> with <code>x.txt</code> or <code>x.caption</code>, a JSONL/CSV or Parquet with picture and caption
+                columns (a <code>[drishti]</code> table in SOURCE.toml names them); only pairs where both passed every check</span></label>
+              <details class="ws-more ws-field--wide small"><summary>What its <code>SOURCE.toml</code> says</summary>
+                <pre class="mono small">owner_attests_adults_only = true
+owner_attests_consent = true
+origin = "where it came from"
+licence = "its licence"            # a link or a Hub dataset
+url = "https://..."                # or: hf = "owner/name", or: folder = "/mnt/..."
+
+[drishti]                          # only with "Pair pictures with captions"; all optional
+image = "image"                    # the picture column (a file name, or Parquet bytes)
+caption = "text"                   # the caption column
+prompt = "Describe this image."    # the question each row asks</pre>
+                <p class="muted small">A SOURCE.toml outside the folder must name the source it is for. Without one, nothing is read.</p>
+              </details>
+              <p class="ws-field--wide muted small">Fixed checks you cannot turn off: an item flagged as involving a minor is deleted at
+                once and its hash blocked; if more than 1&nbsp;% of a source is flagged, the whole import is rejected and its quarantine
+                deleted. A check model that is not installed, an error or a timeout stops the import in quarantine: nothing is
+                released. Items are never previewed here.</p>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-pi-go">Check the size and import…</button></div>
+            <div id="ws-pi-status" class="small" aria-live="polite"></div>
+            <div id="ws-pi-list" class="small"></div>
           </div>
           </div>
         </section>
@@ -653,13 +837,330 @@
           </div>
           </div>
         </section>
-        <section class="ws-panel" data-ws-panel="train" hidden>
-          <header class="ws-panel__head"><h3>Train a LoRA adapter</h3><p class="muted">Llama, Mistral and Qwen models, on this PC's CPU or GPUs. <code>profile</code> and <code>autopilot</code> say what fits this PC.</p></header>
+        <section class="ws-panel" data-ws-panel="upcycle" hidden>
+          <header class="ws-panel__head"><h3>Upcycle to a mixture of experts</h3><p class="muted">Turns a dense Llama or Qwen3 model (looped or not) into a real mixture of experts. Each block's feed-forward becomes several experts with a router that picks the best ones for each token. In training the experts share the base weights, and each one learns its own LoRA. At full width the copy starts out answering exactly like its base. With fine-grained experts (a neuron width, e.g. 120 experts of 1,024 neurons, top-5: 56B with 5B active) each expert is a slice of the feed-forward. A token then uses only some of the slices, so the copy starts close to its base but not equal to it. The dense-start check measures how close. When it is trained, export writes a <code>qwen3moe</code> GGUF that gives every expert its own weights, quantized as it is written.</p></header>
           <div class="ws-panel__body">
           <div class="st-card ws-block">
-            <pre class="ws-cmd">am2strata-workshop train --model &lt;hf-folder&gt; --data &lt;chat.jsonl&gt; --devices cuda:0,cuda:1</pre>
-            <p class="muted small">From a terminal for now; starting a run from this page comes next. Use a dataset from Generate data, then merge the adapter.</p>
+              <h4 class="ws-block__title">1 · Make the upcycled copy</h4>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-u-in">Model (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-u-in" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field"><label class="st-label" for="ws-u-experts">Experts per block</label>
+                  <input class="st-input mono" id="ws-u-experts" type="number" min="2" max="256" value="10"></div>
+                <div class="ws-field"><label class="st-label" for="ws-u-topk">Experts per token (top-k)</label>
+                  <input class="st-input mono" id="ws-u-topk" type="number" min="1" max="256" value="1"></div>
+                <div class="ws-field"><label class="st-label" for="ws-u-ff">Expert width (neurons) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-u-ff" type="number" min="1" placeholder="full width"></div>
+                <div class="ws-field" data-ws-fine hidden><label class="st-label" for="ws-u-split">Neuron groups</label>
+                  <select class="st-input" id="ws-u-split"><option value="cluster">Clustered by co-activation</option><option value="contiguous">Contiguous</option></select></div>
+                <div class="ws-field" data-ws-fine hidden><label class="st-label" for="ws-u-rank">Expert LoRA rank <output>optional</output></label>
+                  <input class="st-input mono" id="ws-u-rank" type="number" min="0" max="64" placeholder="what fits the cards"></div>
+                <div class="ws-field ws-field--wide" data-ws-fine hidden><label class="st-label" for="ws-u-calib">Calibration conversations</label>
+                  <input class="st-input mono" id="ws-u-calib" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/train.jsonl"></div>
+                <label class="ws-field--wide small ws-check" data-ws-fine hidden><input type="checkbox" id="ws-u-shared"> Share each group's LoRA A across its copies (less memory; with a rank)</label>
+                <label class="ws-field--wide small ws-check" data-ws-fine hidden><input type="checkbox" id="ws-u-check" checked> Dense-start check: measure the held-out loss of the base and of the copy at its start</label>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-u-out">Output folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-u-out" placeholder="in the Workshop folder"></div>
+              </div>
+              <div class="ws-est" id="ws-u-est" aria-live="polite"><p class="muted small">Choose a model to see its size as a mixture.</p></div>
+              <div class="ws-est" id="ws-u-train-est" aria-live="polite"></div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-upcycle">Make the upcycled copy</button></div>
           </div>
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">2 · Train it</h4>
+              <p class="muted small">Train an adapter on the upcycled folder, as on any model. Each trained block learns its router and every expert's LoRA, with a small load-balancing loss that keeps the experts in use. The router balance shows next to each step's loss. Full training of the experts' own weights would need far more GPU memory, so here they differ by their LoRA.</p>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="ws-u-train">Train the upcycled copy</button></div>
+          </div>
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">3 · Export the mixture</h4>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-x-in">Upcycled folder</label>
+                  <input class="st-input mono" id="ws-x-in" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B-moe10x1"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-x-adapter">Adapter trained on it <output>optional</output></label>
+                  <input class="st-input mono" id="ws-x-adapter" data-ws-pick="adapters" autocomplete="off" placeholder="without one, every expert is the base"></div>
+                <div class="ws-field"><label class="st-label" for="ws-x-type">Type</label>
+                  <select class="st-input" id="ws-x-type">
+                    <option value="q4_k" selected>Q4_K (4.5 bits, the usual choice)</option><option value="q8_0">Q8_0 (8.5 bits)</option>
+                    <option value="q6_k">Q6_K (6.6 bits)</option><option value="q5_k">Q5_K (5.5 bits)</option>
+                    <option value="f16">F16</option><option value="f32">F32</option></select></div>
+                <div class="ws-field"><label class="st-label" for="ws-x-pre">Pre-tokenizer <output>only if asked for</output></label>
+                  <input class="st-input mono" id="ws-x-pre" placeholder="e.g. qwen2"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-x-out">Output file <output>optional</output></label>
+                  <input class="st-input mono" id="ws-x-out" placeholder="in the Workshop folder"></div>
+                <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-x-pack"> Then make its Kosha pack and install it (<code>…-pack</code>)</label>
+              </div>
+              <div class="ws-est" id="ws-x-est" aria-live="polite"></div>
+              <div class="ws-est" id="ws-x-srv-est" aria-live="polite"></div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-export-moe">Export the qwen3moe GGUF</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="branch" hidden>
+          <header class="ws-panel__head"><h3>Branch a model (Growing Mula)</h3><p class="muted">Trains a LoRA on one domain's data over a dense root's feed-forward (and attention, if you choose). With native MXFP4 the forward pass sees the feed-forward rounded exactly as the merged mixture ships it, so nothing is lost at the merge. Before the first step the run checks that it gives the root's own logits. With a time budget the steps are sized from a measured one, and the run stops cleanly and saves the adapter. A gate suite runs on the root first, at about 5 % of the steps and at the end: a domain worse than the root's beyond its 95 % interval stops the run with "gate failed".</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">1 · Train a branch</h4>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-b-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-data">Domain data</label>
+                  <input class="st-input mono" id="ws-b-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/code.jsonl"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-hours">Time budget (hours) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-hours" type="number" min="0.01" max="1000" step="0.25" placeholder="the epochs decide"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-native">Native format</label>
+                  <select class="st-input" id="ws-b-native"><option value="mxfp4" selected>MXFP4 (as it ships)</option><option value="none">None (rounded at the merge)</option></select></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-rank">LoRA rank <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-rank" type="number" min="1" max="256" placeholder="16"></div>
+                <div class="ws-field"><label class="st-label" for="ws-b-name">Branch name <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-name" autocomplete="off" placeholder="the output folder's name"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-gate">Gate suite <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-gate" data-ws-pick="suites" autocomplete="off" placeholder="~/workshop/suites/code.json"></div>
+                <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-b-attn"> Train attention too (the merge averages it over the branches that trained it)</label>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-b-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-b-out">Output folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-b-out" placeholder="branches/ in the Workshop folder"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-branch">Train the branch</button></div>
+          </div>
+          <div class="st-card ws-block">
+              <h4 class="ws-block__title">2 · Heal the root <output class="muted small">optional</output></h4>
+              <p class="muted small">A short run on general data that makes the root itself native MXFP4: the adapter learns to make up for the rounding, and the merged result is a root whose feed-forward is MXFP4 already. Branch from the healed root afterwards.</p>
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-h-data">General data</label>
+                  <input class="st-input mono" id="ws-h-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/general.jsonl"></div>
+                <div class="ws-field"><label class="st-label" for="ws-h-hours">Time budget (hours) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-h-hours" type="number" min="0.01" max="1000" step="0.25" placeholder="the epochs decide"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-h-merged">Healed root folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-h-merged" placeholder="&lt;root&gt;-healed in the Workshop folder"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="ws-heal">Heal the root (uses the root, devices and gate above)</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="merge-branches" hidden>
+          <header class="ws-panel__head"><h3>Merge branches into a mixture</h3><p class="muted">The root plus K branch adapters become a <code>qwen3moe</code> GGUF, written block by block. Each branch's feed-forward becomes an expert in MXFP4, rounded exactly as its training saw it; the root can be an expert too. Attention is the average over the branches that trained it. Each block's router comes from the domains' centroids, measured on a few rows of each branch's data. With every branch untrained the mixture answers as the root does.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-mb-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-branches">Branch adapters <output>one folder per line</output></label>
+                  <textarea class="st-input mono" id="ws-mb-branches" rows="4" placeholder="~/workshop/branches/code&#10;~/workshop/branches/maths"></textarea></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-data">Their data <output>optional, one per line in the same order</output></label>
+                  <textarea class="st-input mono" id="ws-mb-data" rows="3" placeholder="what each branch recorded"></textarea></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-topk">Experts per token (top-k)</label>
+                  <input class="st-input mono" id="ws-mb-topk" type="number" min="1" max="257" value="2"></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-dense">Attention and embeddings</label>
+                  <select class="st-input" id="ws-mb-dense"><option value="bf16" selected>BF16</option><option value="f16">F16</option><option value="f32">F32</option></select></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-rows">Centroid rows per branch</label>
+                  <input class="st-input mono" id="ws-mb-rows" type="number" min="1" max="100000" placeholder="256"></div>
+                <div class="ws-field"><label class="st-label" for="ws-mb-pre">Pre-tokenizer <output>only if asked for</output></label>
+                  <input class="st-input mono" id="ws-mb-pre" placeholder="e.g. qwen2"></div>
+                <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-mb-rootx"> Keep the root as an expert too</label>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-rootdata">Root expert's data <output>optional; default the branches' mean</output></label>
+                  <input class="st-input mono" id="ws-mb-rootdata" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/general.jsonl"></div>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-mb-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-mb-out">Output file <output>optional</output></label>
+                  <input class="st-input mono" id="ws-mb-out" placeholder="&lt;root&gt;-mula&lt;K&gt;.gguf in the Workshop folder"></div>
+              </div>
+              <div class="ws-est" id="ws-mb-est" aria-live="polite"></div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-merge-branches">Merge into a qwen3moe GGUF</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="grow" hidden>
+          <header class="ws-panel__head"><h3>Grow a mixture by one expert</h3><p class="muted">Adds one more branch to a merged Mula GGUF: one more expert in each block and one more router row. The existing experts' bytes and router rows are copied as they are, so the mixture keeps everything it already knew. The new branch's attention is not folded in.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-in">Mixture (.gguf)</label>
+                  <input class="st-input mono" id="ws-gr-in" data-ws-pick="gguf" autocomplete="off" placeholder="~/workshop/Qwen3-8B-mula2.gguf"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-root">Root (dense HF folder)</label>
+                  <input class="st-input mono" id="ws-gr-root" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-branch">New branch adapter</label>
+                  <input class="st-input mono" id="ws-gr-branch" data-ws-pick="adapters" autocomplete="off" placeholder="~/workshop/branches/indic"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-data">Its data <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-data" data-ws-pick="datasets" autocomplete="off" placeholder="what the branch recorded"></div>
+                <div class="ws-field"><label class="st-label" for="ws-gr-topk">Experts per token (top-k) <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-topk" type="number" min="1" max="257" placeholder="as it was"></div>
+                <div class="ws-field"><label class="st-label" for="ws-gr-rows">Centroid rows</label>
+                  <input class="st-input mono" id="ws-gr-rows" type="number" min="1" max="100000" placeholder="256"></div>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-gr-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gr-out">Output file <output>optional</output></label>
+                  <input class="st-input mono" id="ws-gr-out" placeholder="&lt;mixture&gt;-grown.gguf"></div>
+              </div>
+              <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-grow">Grow by one expert</button></div>
+          </div>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="train" hidden>
+          <header class="ws-panel__head"><h3>Train a LoRA adapter</h3><p class="muted">Llama, Mistral and Qwen models (a looped one's gates train with the adapter), on this PC's GPUs or CPU. The estimate updates as you change a setting.</p></header>
+          <div class="ws-panel__body ws-train">
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-t-model">Model (HF folder)</label>
+                <input class="st-input mono" id="ws-t-model" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-t-data">Dataset</label>
+                <input class="st-input mono" id="ws-t-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/chats.jsonl"></div>
+              <div class="ws-field ws-field--wide" id="ws-t-vision-field" hidden><label class="st-label" for="ws-t-vision">Image encoder (SigLIP2 HF folder)</label>
+                <input class="st-input mono" id="ws-t-vision" data-ws-pick="hf" autocomplete="off" placeholder="~/models/siglip2-so400m-patch14-384">
+                <p class="muted small">Drishti pairs train the vision projector on this encoder; the text model stays frozen.</p></div>
+              <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-t-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="false">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="true">GPU 0 + 1</button></div></fieldset>
+              <div class="ws-field"><label class="st-label" for="ws-t-rank">Rank</label><input class="st-input" id="ws-t-rank" type="number" min="1" max="512" value="16"></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-epochs">Epochs</label><input class="st-input" id="ws-t-epochs" type="number" min="0.1" max="100" step="0.1" value="1"></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-lr">Learning rate</label><input class="st-input" id="ws-t-lr" value="2e-4"></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-len">Longest example <output>tokens</output></label><input class="st-input" id="ws-t-len" type="number" min="16" value="1024"></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-layers">Trained blocks <output>from the top; empty: all</output></label><input class="st-input" id="ws-t-layers" type="number" min="1" placeholder="all"></div>
+              <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Targets</legend>
+                <div class="ws-chips" id="ws-t-targets">
+                  <label><input type="checkbox" value="q_proj" checked> q</label><label><input type="checkbox" value="k_proj" checked> k</label>
+                  <label><input type="checkbox" value="v_proj" checked> v</label><label><input type="checkbox" value="o_proj" checked> o</label>
+                  <label><input type="checkbox" value="gate_proj" checked> gate</label><label><input type="checkbox" value="up_proj" checked> up</label>
+                  <label><input type="checkbox" value="down_proj" checked> down</label></div></fieldset>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-t-ckpt" checked> Gradient checkpointing (less memory, about a third more time)</label>
+              <div class="ws-field"><label class="st-label" for="ws-t-stream">Layer streaming <output>after Soup</output></label>
+                <select class="st-input" id="ws-t-stream" title="Keep the frozen base off the GPUs and copy each block in just before it runs: less GPU memory, slower (PCIe). Turns checkpointing on.">
+                  <option value="">off (the base on the GPUs)</option><option value="auto">auto (RAM, or disk when it does not fit)</option>
+                  <option value="ram">from RAM</option><option value="disk">from a shard cache on disk</option></select></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-buffers">Stream buffers <output>blocks per GPU</output></label><input class="st-input" id="ws-t-buffers" type="number" min="2" max="8" value="2" disabled></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-lisa">LISA blocks <output>trained at a time; empty: all</output></label><input class="st-input" id="ws-t-lisa" type="number" min="1" placeholder="all"
+                title="LISA (after Soup): only this many sampled blocks' adapters train, sampled anew every interval"></div>
+              <div class="ws-field"><label class="st-label" for="ws-t-lisa-every">LISA interval <output>steps</output></label><input class="st-input" id="ws-t-lisa-every" type="number" min="1" value="20" disabled></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-t-out">Adapter folder <output>optional</output></label>
+                <input class="st-input mono" id="ws-t-out" placeholder="in the Workshop's adapters folder"></div>
+            </div>
+            <div class="ws-actions"><span class="muted small ws-actions__note" id="ws-t-note"></span>
+              <button type="button" class="st-btn st-btn--secondary" id="ws-t-est">Estimate</button>
+              <button type="button" class="st-btn st-btn--primary" id="ws-t-start">Start training</button></div>
+          </div>
+          <div class="st-card ws-block" id="ws-t-estimate" hidden><span class="card-title">Estimate</span><div id="ws-t-est-body"></div></div>
+          <div class="st-card ws-block" id="ws-t-curve" hidden><div class="ws-curve__head"><span class="card-title" id="ws-t-curve-title">Loss</span><span class="muted small" id="ws-t-curve-note"></span></div>
+            <div id="ws-t-chart"></div></div>
+          <p class="muted small">From a terminal: <code>am2strata-workshop train --model &lt;hf-folder&gt; --data &lt;chat.jsonl&gt; --devices cuda:0,cuda:1</code>. Then merge the adapter (Package › Merge).</p>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="test" hidden>
+          <header class="ws-panel__head"><h3>Test a model</h3><p class="muted">Runs the same fixed tests on each version of a model: the base, a looped copy at each pass count, every trained adapter. Code answers really run, with their tests, in a sandbox with time and memory limits and no network. Compare with an earlier report to see what got worse: a test is marked when the drop is larger than its noise.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-model">Model (HF folder)</label>
+                <input class="st-input mono" id="ws-g-model" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-adapter">Adapter <output>optional</output></label>
+                <input class="st-input mono" id="ws-g-adapter" data-ws-pick="adapters" autocomplete="off" placeholder="without one, the model as it is"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-suite">Suite</label>
+                <input class="st-input mono" id="ws-g-suite" data-ws-pick="suites" autocomplete="off" placeholder="~/workshop/suites/core.json"></div>
+              <div class="ws-field"><label class="st-label" for="ws-g-passes">Passes <output>looped models</output></label>
+                <input class="st-input mono" id="ws-g-passes" autocomplete="off" placeholder="its own, or 1,2"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-against">Compare with <output>an earlier report, optional</output></label>
+                <input class="st-input mono" id="ws-g-against" data-ws-pick="reports" autocomplete="off" placeholder="none: the first report"></div>
+              <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-g-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-gguf">Answer with the Rust engine <output>a GGUF of this model, optional</output></label>
+                <input class="st-input mono" id="ws-g-gguf" data-ws-pick="gguf" autocomplete="off" placeholder="without one, the Workshop's model answers (slow on long answers)"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-engine-args">Engine settings <output>with a GGUF</output></label>
+                <input class="st-input mono" id="ws-g-engine-args" autocomplete="off" placeholder="on the CPU; e.g. --devices cuda:0=14 --max-context 8192"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-judge">Judge model <output>judge tests</output></label>
+                <input class="st-input mono" id="ws-g-judge" autocomplete="off" placeholder="the suite's, else the loaded one; on a GPU run: a remote or CPU model"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-g-out">Report folder <output>optional</output></label>
+                <input class="st-input mono" id="ws-g-out" placeholder="in the Workshop's reports folder"></div>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-g-start">Run the tests</button></div>
+          </div>
+          <div class="st-card ws-block" id="ws-g-result" hidden><div class="ws-curve__head"><span class="card-title" id="ws-g-result-title">Report</span><span class="muted small" id="ws-g-result-note"></span></div>
+            <div id="ws-g-result-body"></div></div>
+          <p class="muted small">A suite is a JSON list of tests: held-out loss, code (HumanEval, MBPP, LiveCodeBench, Codeforces, Strandset-Rust), IndicQA-style questions, judge-scored answers, <b>repeat</b> (how much answers repeat themselves: distinct 2- and 3-grams, repeated 4-grams and sentences; lower is better) and <b>samples</b> (answers kept to read, beside the earlier report's). With a GGUF the answers come from the Rust engine (its attention cache and GPU graph); the loss tests still use the Workshop's model, and an adapter must already be merged into the GGUF. A judge on the GPUs this run takes cannot answer until it ends, so the run is refused: judge with a remote (assist) model or a CPU model. From a terminal: <code>am2strata-workshop regress --model &lt;hf-folder&gt; --suite suite.json --passes 1,2 --engine-gguf model.gguf --engine-args "--devices cuda:0=14" --out &lt;report-dir&gt;</code>.</p>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="grade" hidden>
+          <header class="ws-panel__head"><h3>Grade and train</h3><p class="muted">In rounds: the model answers each prompt several times, every answer is graded (its code is run with the prompt's tests, or a judge model scores it), the best answer of each prompt is trained on, and the test suite runs on the new adapter. The adapter is kept only if no test got worse.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gt-model">Model (HF folder)</label>
+                <input class="st-input mono" id="ws-gt-model" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gt-adapter">Start from an adapter <output>optional</output></label>
+                <input class="st-input mono" id="ws-gt-adapter" data-ws-pick="adapters" autocomplete="off" placeholder="without one, the base"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gt-data">Prompts (.jsonl)</label>
+                <input class="st-input mono" id="ws-gt-data" data-ws-pick="datasets" autocomplete="off" placeholder="~/data/prompts.jsonl"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gt-suite">Suite</label>
+                <input class="st-input mono" id="ws-gt-suite" data-ws-pick="suites" autocomplete="off" placeholder="~/workshop/suites/core.json"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-grader">Grader</label>
+                <select class="st-input" id="ws-gt-grader"><option value="code" selected>Run the code</option><option value="judge">The judge model</option></select></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-samples">Answers per prompt</label><input class="st-input" id="ws-gt-samples" type="number" min="1" max="64" value="4"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-rounds">Rounds</label><input class="st-input" id="ws-gt-rounds" type="number" min="1" max="20" value="1"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-temp">Temperature</label><input class="st-input" id="ws-gt-temp" type="number" min="0" max="2" step="0.1" value="0.8"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-tokens">Longest answer <output>tokens</output></label><input class="st-input" id="ws-gt-tokens" type="number" min="1" value="512"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-lr">Learning rate</label><input class="st-input" id="ws-gt-lr" value="2e-4"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-epochs">Epochs</label><input class="st-input" id="ws-gt-epochs" type="number" min="0.1" max="100" step="0.1" value="2"></div>
+              <div class="ws-field"><label class="st-label" for="ws-gt-passes">Passes <output>looped models</output></label><input class="st-input mono" id="ws-gt-passes" placeholder="its own"></div>
+              <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                <div class="seg ws-devs" id="ws-gt-devs" role="radiogroup" aria-label="Devices">
+                  <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                  <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                  <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-gt-out">Output folder <output>optional</output></label>
+                <input class="st-input mono" id="ws-gt-out" placeholder="in the Workshop's grade-train folder"></div>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-gt-start">Start the rounds</button></div>
+          </div>
+          <div class="st-card ws-block" id="ws-gt-result" hidden><div class="ws-curve__head"><span class="card-title" id="ws-gt-result-title">Rounds</span><span class="muted small" id="ws-gt-result-note"></span></div>
+            <div id="ws-gt-result-body"></div></div>
+          <p class="muted small">Code prompts: <code>{"prompt", "test"}</code> (Python appended after the answer) or <code>{"prompt", "cases": [{"input", "output"}]}</code>; judge prompts: <code>{"prompt", "reference"}</code>. Training on pairs of best and worst answers (DPO) is not here yet.</p>
+          </div>
+        </section>
+        <section class="ws-panel" data-ws-panel="abliterate" hidden>
+          <header class="ws-panel__head"><h3>Abliterate a model</h3><p class="muted">Finds the direction a model's hidden state takes before it refuses (from prompts it refuses and ordinary ones, one per line) and removes it from every matrix that writes that state. The copy answers instead of refusing; check its answers before you use it. Works on Llama and Qwen models, looped ones too.</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+              <div class="ws-form">
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-a-in">Model (HF folder)</label>
+                  <input class="st-input mono" id="ws-a-in" data-ws-pick="hf" autocomplete="off" placeholder="~/models/Qwen3-8B"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-a-harmful">Prompts it refuses <output>a .txt file, one per line</output></label>
+                  <input class="st-input mono" id="ws-a-harmful" data-ws-pick="prompts" autocomplete="off" placeholder="~/data/refused.txt"></div>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-a-harmless">Ordinary prompts <output>a .txt file, one per line, or a chat .jsonl</output></label>
+                  <input class="st-input mono" id="ws-a-harmless" data-ws-pick="prompts" autocomplete="off" placeholder="~/data/ordinary.txt"></div>
+                <div class="ws-field"><label class="st-label" for="ws-a-layer">Layer <output>auto, N or N:pass</output></label>
+                  <input class="st-input mono" id="ws-a-layer" autocomplete="off" value="auto"></div>
+                <div class="ws-field"><label class="st-label" for="ws-a-scale">Strength</label>
+                  <input class="st-input" id="ws-a-scale" type="number" min="0.1" max="2" step="0.1" value="1"></div>
+                <div class="ws-field"><label class="st-label" for="ws-a-check">Check answers <output>prompts of each list</output></label>
+                  <input class="st-input" id="ws-a-check" type="number" min="0" max="256" value="8"></div>
+                <fieldset class="ws-field ws-field--wide ws-fieldset"><legend class="st-label">Devices</legend>
+                  <div class="seg ws-devs" id="ws-a-devs" role="radiogroup" aria-label="Devices">
+                    <button type="button" role="radio" data-dev="cpu" aria-checked="true">CPU</button>
+                    <button type="button" role="radio" data-dev="cuda:0" aria-checked="false">GPU 0</button>
+                    <button type="button" role="radio" data-dev="cuda:0,cuda:1" aria-checked="false">GPU 0 + 1</button></div></fieldset>
+                <div class="ws-field ws-field--wide"><label class="st-label" for="ws-a-out">Output folder <output>optional</output></label>
+                  <input class="st-input mono" id="ws-a-out" placeholder="in the Workshop folder, as …-abliterated"></div>
+              </div>
+              <div class="ws-est" id="ws-a-est" aria-live="polite"></div>
+              <p class="small ws-private"><span class="ws-tag ws-tag--private">private</span> Abliterated models stay on this PC; they are marked private.</p>
+              <div class="ws-actions"><span class="muted small ws-actions__note">The check answers each held-out prompt before and after, a few words each; on a large model that takes a while.</span>
+                <button type="button" class="st-btn st-btn--primary" id="ws-abliterate">Make the abliterated copy</button></div>
+          </div>
+          <div class="st-card ws-block" id="ws-a-result" hidden><div class="ws-curve__head"><span class="card-title" id="ws-a-result-title">Result</span><span class="muted small" id="ws-a-result-note"></span></div>
+            <div id="ws-a-result-body"></div></div>
+          <p class="muted small">From a terminal: <code>am2strata-workshop abliterate &lt;hf-folder&gt; --harmful refused.txt --harmless ordinary.txt --check 8 --devices cuda:0,cuda:1 --out &lt;folder&gt;</code> (<code>--estimate</code> first to see what it needs). An ordinary list from your own chat data: <code>am2strata-workshop prompts &lt;folders of .jsonl&gt; --latin --out ordinary.txt</code>. Then convert it (Package › Convert) and make it Strata-ready: it is installed as <code>…-abliterated</code>, private and uncensored, and every chat with it goes through the minor-safety check.</p>
           </div>
         </section>
         <section class="ws-panel" data-ws-panel="merge" hidden>
@@ -727,12 +1228,44 @@
               <div class="ws-field"><label class="st-label" for="ws-s-display">Display name <output>optional</output></label>
                 <input class="st-input" id="ws-s-display" placeholder="My model Q4_K"></div>
               <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-s-over"> Replace a model with the same name</label>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-s-pack"> Also make its Kosha pack and install it (<code>…-pack</code>)</label>
             </div>
             <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-strata">Install</button></div>
           </div>
           </div>
         </section>
+        <section class="ws-panel" data-ws-panel="pack" hidden>
+          <header class="ws-panel__head"><h3>Make a Kosha pack</h3><p class="muted">One <code>.kosha</code> file holding the model (its tensor bytes copied unchanged, the experts one record each, hottest first with a profile) and its image projector, for a fast load on the Rust engine. Built on the CPU and the disk; the GPUs are not touched. Installed, it shows in the model list as <code>&lt;name&gt;-pack</code>, and a private or abliterated GGUF keeps its marks (the minor-safety check applies).</p></header>
+          <div class="ws-panel__body">
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-in">GGUF</label>
+                <input class="st-input mono" id="ws-p-in" data-ws-pick="gguf" autocomplete="off" placeholder="~/models/model-Q4_K.gguf"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-name">Name <output>optional</output></label>
+                <input class="st-input mono" id="ws-p-name" placeholder="from the file name"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-display">Display name <output>optional</output></label>
+                <input class="st-input" id="ws-p-display" placeholder="My model Q4_K (pack)"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-mmproj">Image projector <output>optional</output></label>
+                <input class="st-input mono" id="ws-p-mmproj" data-ws-pick="gguf" autocomplete="off" placeholder="mmproj-F16.gguf"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-profile">Expert profile <output>optional</output></label>
+                <input class="st-input mono" id="ws-p-profile" placeholder="expert-profile.strp"></div>
+              <div class="ws-field"><label class="st-label" for="ws-p-defaults">Run defaults <output>optional</output></label>
+                <input class="st-input mono" id="ws-p-defaults" placeholder="defaults.json"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="ws-p-out">Output file <output>optional</output></label>
+                <input class="st-input mono" id="ws-p-out" placeholder="in the packs folder (aipacs)"></div>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-p-install" checked> Install it as a model Prastara runs</label>
+              <label class="ws-field--wide small ws-check"><input type="checkbox" id="ws-p-over"> Replace a pack and model with the same name</label>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="ws-pack">Make pack</button></div>
+          </div>
+          <p class="muted small">From a terminal: <code>am2strata-run workshop pack &lt;gguf&gt; [--name N] [--mmproj p.gguf] [--profile f.strp] [--no-install]</code>, or by hand <code>am2strata-run pack build --model m.gguf --out m.kosha</code>.</p>
+          </div>
+        </section>
       </main>
+      <aside class="ws-ctx" id="ws-ctx" aria-label="This machine and activity">
+        <section class="st-card ws-ctx__card"><h3>This machine</h3><div id="ws-ctx-machine"><p class="muted small">Reading…</p></div></section>
+        <section class="st-card ws-ctx__card"><h3>Activity <span class="muted small" id="ws-ctx-count"></span></h3><div id="ws-ctx-activity"><p class="muted small">Reading…</p></div></section>
+      </aside>
       <aside class="ws-side" id="ws-side" aria-label="Workshop jobs">
         <div class="ws-side__head">
           <div class="ws-side__title"><h3>Jobs</h3><span class="muted small" id="ws-jobs-sum"></span>
@@ -765,6 +1298,190 @@
           <button type="button" class="st-btn st-btn--secondary" id="ws-up-cancel">Cancel</button></div>
         <div class="st-progress"><div class="st-progress__bar" id="ws-up-bar" style="width:0%"></div></div>
       </div>
+    </div>
+  </section>
+
+  <!-- ============================ Vani (the voice studio: vani.js, the server's vani.rs) ============================ -->
+  <section class="view view--vani" id="view-vani" role="tabpanel" aria-labelledby="tab-btn-vani" hidden>
+    <div class="vn" id="vn">
+      <nav class="ws-rail vn-rail" aria-label="Vani">
+        <div class="ws-rail__title"><h2>Vani</h2>
+          <p class="muted small">Your voice studio: speech in any voice, voices cloned or designed, dubs, transcripts and audiobooks, all on this PC.</p>
+          <button type="button" class="st-btn st-btn--primary vn-talk-btn" id="vn-talk">Talk with the model</button></div>
+        <div class="ws-rail__list" id="vn-steps" role="tablist" aria-orientation="vertical">
+          <button type="button" role="tab" data-vn-step="speak" aria-selected="true"><span>Speak</span></button>
+          <button type="button" role="tab" data-vn-step="clone" aria-selected="false"><span>Clone a voice</span></button>
+          <button type="button" role="tab" data-vn-step="design" aria-selected="false"><span>Design a voice</span></button>
+          <button type="button" role="tab" data-vn-step="dub" aria-selected="false"><span>Dub</span></button>
+          <button type="button" role="tab" data-vn-step="transcribe" aria-selected="false"><span>Transcribe</span></button>
+          <button type="button" role="tab" data-vn-step="audiobook" aria-selected="false"><span>Audiobook</span></button>
+          <button type="button" role="tab" data-vn-step="dictate" aria-selected="false"><span>Dictation</span></button>
+          <button type="button" role="tab" data-vn-step="batch" aria-selected="false"><span>Batch</span></button>
+          <button type="button" role="tab" data-vn-step="watch" aria-selected="false"><span>Watch folders</span></button>
+          <button type="button" role="tab" data-vn-step="voices" aria-selected="false"><span>Voice library</span></button>
+          <button type="button" role="tab" data-vn-step="engines" aria-selected="false"><span>Engines and licences</span></button>
+        </div>
+        <p class="ws-rail__cli muted small">From a terminal: <code>am2strata-run vani speak|clone|design|dub|transcribe|audiobook|dictate|batch|watch …</code></p>
+      </nav>
+      <main class="ws-work vn-work" id="vn-work">
+        <div class="msg-error" id="vn-error" hidden></div>
+
+        <section class="ws-panel" data-vn-panel="speak">
+          <header class="ws-panel__head"><h3>Speak</h3><p class="muted">Text read aloud in a voice from your library or a preset, by the engine you pick.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-field ws-field--wide"><label class="st-label" for="vn-s-text">Text</label>
+              <textarea class="st-input" id="vn-s-text" rows="6" placeholder="What to say. Any language the engine speaks."></textarea></div>
+            <div class="ws-form vn-common" data-vn-common="speak"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="speak">Speak</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="clone" hidden>
+          <header class="ws-panel__head"><h3>Clone a voice</h3><p class="muted">A short clip of one person speaking (5 to 20 seconds, little background) becomes a voice in your library. Whisper writes down what it says unless you do. In Hindi, Tamil, Malayalam and the other Indian languages Maya 2 Native clones it (Apache-2.0: fine for monetised work); set the clip's language.</p></header>
+          <div class="st-card ws-block">
+            <p class="vn-consent" role="note"><svg class="st-icon st-icon--sm" aria-hidden="true"><use href="web/sprite.svg#i-shield"/></svg>
+              <b id="vn-consent-text">Only clone voices you have permission to use.</b></p>
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-c-name">Name</label><input class="st-input" id="vn-c-name" placeholder="e.g. Asha, calm"></div>
+              <div class="ws-field"><label class="st-label" for="vn-c-file">Clip</label>
+                <div class="ws-pathrow"><input class="st-input" type="file" id="vn-c-file" accept="audio/*">
+                  <button type="button" class="st-btn st-btn--secondary" id="vn-c-rec" aria-pressed="false">Record</button></div>
+                <audio id="vn-c-play" controls hidden></audio></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-c-transcript">What the clip says (optional)</label>
+                <input class="st-input" id="vn-c-transcript" placeholder="Left empty: Whisper hears it"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-c-preview">A line to hear the new voice say (optional)</label>
+                <input class="st-input" id="vn-c-preview" placeholder="Hello, this is my voice."></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="clone"></div>
+            <label class="ws-check small"><input type="checkbox" id="vn-c-consent"> I have the speaker's permission to clone this voice</label>
+            <label class="ws-check small"><input type="checkbox" id="vn-c-commercial"> The speaker agreed to commercial use (else: personal use only)</label>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="clone">Clone</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="design" hidden>
+          <header class="ws-panel__head"><h3>Design a voice</h3><p class="muted">Describe a voice in words; Parler-TTS (or OmniVoice) makes it, and the sample is kept in your library so cloning engines can speak in it too.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-field ws-field--wide"><label class="st-label" for="vn-d-desc">The voice</label>
+              <textarea class="st-input" id="vn-d-desc" rows="3" placeholder="A warm male voice with a slightly low pitch, speaking calmly at a moderate pace, very close up, no background noise."></textarea></div>
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-d-name">Name</label><input class="st-input" id="vn-d-name" placeholder="e.g. Warm narrator"></div>
+              <div class="ws-field"><label class="st-label" for="vn-d-text">Sample line (optional)</label><input class="st-input" id="vn-d-text" placeholder="A line in the voice's language"></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="design"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="design">Design</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="dub" hidden>
+          <header class="ws-panel__head"><h3>Dub</h3><p class="muted">Speech heard by Whisper, translated line by line by the loaded text model (or your own lines), spoken in the chosen voice and placed at the same times, so the picture does not move.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-u-file">Speech to dub (WAV, MP3, …)</label><input class="st-input" type="file" id="vn-u-file" accept="audio/*,video/mp4"></div>
+              <div class="ws-field"><label class="st-label" for="vn-u-bg">Music or background to keep (optional)</label><input class="st-input" type="file" id="vn-u-bg" accept="audio/*"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-diarize"> Several speakers: a voice each</label>
+                <input class="st-input" id="vn-u-voices" placeholder="S1=Asha, S2=laura (the rest: the voice below)"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-u-isolate"> Separate the voice from the music first</label>
+                <span class="muted small">Demucs takes the voice out: Whisper hears it alone, and the music stays under the new voice.</span></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-u-lines">Your own translation (optional: one line per heard line)</label>
+                <textarea class="st-input" id="vn-u-lines" rows="3" placeholder="Left empty: the loaded model translates"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="dub"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="dub">Dub</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="transcribe" hidden>
+          <header class="ws-panel__head"><h3>Transcribe</h3><p class="muted">Speech to text with Whisper, as text or subtitles.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-t-file">Audio</label><input class="st-input" type="file" id="vn-t-file" accept="audio/*,video/mp4"></div>
+              <div class="ws-field"><label class="st-label" for="vn-t-format">As</label>
+                <select class="st-input" id="vn-t-format"><option value="text">Text</option><option value="srt">Subtitles (SRT)</option>
+                  <option value="vtt">Subtitles (WebVTT)</option><option value="verbose_json">JSON with times</option></select></div>
+              <div class="ws-field"><label class="st-label" for="vn-t-lang">Language</label><input class="st-input" id="vn-t-lang" placeholder="auto (or hi, ml, ta …)"></div>
+              <div class="ws-field"><label class="ws-check small"><input type="checkbox" id="vn-t-diarize"> Name the speakers (S1, S2 …)</label>
+                <input class="st-input" id="vn-t-speakers" type="number" min="1" max="10" placeholder="How many (blank: find out)"></div>
+            </div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="transcribe">Transcribe</button></div>
+            <pre class="ws-cmd vn-out" id="vn-t-out" hidden></pre>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="audiobook" hidden>
+          <header class="ws-panel__head"><h3>Audiobook</h3><p class="muted">A book in Markdown or plain text: each <code># heading</code> starts a chapter. The chapters are made one after another (a restart goes on from the last one) and joined into one WAV with chapter marks.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-a-title">Title</label><input class="st-input" id="vn-a-title" placeholder="The book's title"></div>
+              <div class="ws-field"><label class="st-label" for="vn-a-file">Or a file</label><input class="st-input" type="file" id="vn-a-file" accept=".md,.txt,text/*"></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-a-text">Text</label>
+                <textarea class="st-input" id="vn-a-text" rows="10" placeholder="# Chapter one&#10;Once upon a time…"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="audiobook"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" data-vn-go="audiobook">Make the audiobook</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="dictate" hidden>
+          <header class="ws-panel__head"><h3>Dictation</h3><p class="muted">Hold the button (or hold <kbd>Alt</kbd>+<kbd>Space</kbd> anywhere in the app) and speak; Whisper writes as you talk, over the live connection. Let go and the text goes into the chat box, or is copied.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-x-model">Speech-to-text model</label><select class="st-input" id="vn-x-model"></select></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-lang">Language</label><input class="st-input" id="vn-x-lang" placeholder="auto (or hi, ml, ta …)" list="vn-langs"></div>
+              <div class="ws-field"><label class="st-label" for="vn-x-to">When you let go</label>
+                <select class="st-input" id="vn-x-to"><option value="chat">Put it in the chat box</option><option value="copy">Copy it</option><option value="here">Keep it here</option></select></div>
+            </div>
+            <div class="vn-ptt"><button type="button" class="st-btn st-btn--primary vn-ptt__btn" id="vn-x-btn" aria-pressed="false">
+              <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-mic"/></svg><span>Hold to talk</span></button>
+              <span class="muted small" id="vn-x-state"></span></div>
+            <textarea class="st-input" id="vn-x-text" rows="5" placeholder="What you say appears here."></textarea>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--secondary" id="vn-x-copy">Copy</button>
+              <button type="button" class="st-btn st-btn--secondary" id="vn-x-chat">Send to the chat box</button></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="batch" hidden>
+          <header class="ws-panel__head"><h3>Batch</h3><p class="muted">Many texts at once, in one voice: each becomes a job (a Markdown text with <code># headings</code> an audiobook) and they run one after another. Their progress is in the jobs column.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-files">Text or Markdown files</label><input class="st-input" type="file" id="vn-b-files" accept=".txt,.md,text/*" multiple></div>
+              <div class="ws-field ws-field--wide"><label class="st-label" for="vn-b-text">Or texts, separated by a line with three dashes (---)</label>
+                <textarea class="st-input" id="vn-b-text" rows="6"></textarea></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="batch"></div>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-b-go">Queue them</button></div>
+            <div id="vn-b-out" class="small"></div>
+          </div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="watch" hidden>
+          <header class="ws-panel__head"><h3>Watch folders</h3><p class="muted">A folder on the server (inside the Workshop's folders) where every new or changed <code>.txt</code> or <code>.md</code> file becomes audio in the chosen voice, saved in its output folder.</p></header>
+          <div class="st-card ws-block">
+            <div class="ws-form">
+              <div class="ws-field"><label class="st-label" for="vn-w-folder">Folder to watch</label><input class="st-input" id="vn-w-folder" placeholder="/home/…/Strata-data/scripts"></div>
+              <div class="ws-field"><label class="st-label" for="vn-w-out">Save the audio in (optional)</label><input class="st-input" id="vn-w-out" placeholder="default: vani-audio inside the folder"></div>
+            </div>
+            <div class="ws-form vn-common" data-vn-common="watch"></div>
+            <p class="muted small" id="vn-w-allowed"></p>
+            <div class="ws-actions"><button type="button" class="st-btn st-btn--primary" id="vn-w-add">Watch it</button></div>
+          </div>
+          <div id="vn-w-list"></div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="voices" hidden>
+          <header class="ws-panel__head"><h3>Voice library</h3><p class="muted">Your cloned and designed voices, and the preset ones. Each shows the engine it was made for and whether it may be used commercially.</p></header>
+          <div class="vn-voices" id="vn-voices"><p class="muted small">Loading…</p></div>
+        </section>
+
+        <section class="ws-panel" data-vn-panel="engines" hidden>
+          <header class="ws-panel__head"><h3>Engines and licences</h3><p class="muted">What each speech engine's weights may be used for. A job marked <b>monetised</b> refuses the non-commercial ones.</p></header>
+          <div class="vn-engines" id="vn-engines"><p class="muted small">Loading…</p></div>
+        </section>
+      </main>
+      <aside class="ws-side vn-side" aria-label="Vani jobs">
+        <div class="ws-side__head"><div class="ws-side__title"><h3>Jobs</h3><span class="muted small" id="vn-jobs-sum"></span></div></div>
+        <div class="ws-jobs" id="vn-jobs"><p class="muted small">No Vani jobs yet.</p></div>
+      </aside>
     </div>
   </section>
 
@@ -1137,6 +1854,8 @@
               <button type="button" role="radio" data-v="#F2B84B" style="background:#F2B84B" aria-label="Amber"></button>
               <button type="button" role="radio" data-v="#C297FF" style="background:#C297FF" aria-label="Violet"></button>
             </span></div>
+          <div class="st-card toggle-row"><span>Tell me when something finishes<br><span class="muted small" id="notify-hint">A chat reply that took over a minute, or a Workshop job: a notification from the browser while this tab is in the background. Kept in this browser.</span></span>
+            <button type="button" class="st-btn st-btn--secondary" id="notify-btn" aria-pressed="false">Turn on</button></div>
         </section>
 
         <section class="set-panel" id="sec-cluster" aria-labelledby="h-cluster" hidden>
@@ -1311,6 +2030,82 @@
       </div>
     </section>
 
+  <!-- ============================ Skills ============================ -->
+  <section class="view view--skills" id="view-skills" role="tabpanel" aria-labelledby="tab-btn-skills" hidden>
+    <div class="sk">
+      <div class="st-tabs sk-tabs" role="tablist" aria-label="Skills tools">
+        <button class="st-tab" role="tab" aria-selected="true" data-sk="skills">Skills</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="writing">Writing lint</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="design">Design audit</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="diagram">Diagrams</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="fetch">Fetch</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="research">Research</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="workflow">Content workflow</button>
+        <button class="st-tab" role="tab" aria-selected="false" data-sk="connect">Connect</button>
+      </div>
+      <div class="sk-pane" data-pane="skills">
+        <p class="muted small">Skills are instructions the server attaches to a chat or an agent run, with their tools. A request picks them with
+          <code>"strata_skills": "humanizer"</code> (a name or a list) or <code>true</code> (by topic); a client key with the set <code>skills</code> gets them by topic.</p>
+        <div class="sk-split">
+          <div class="sk-list" id="sk-list" role="list"></div>
+          <div class="st-card sk-view"><div class="cv-bar"><strong id="sk-name">Pick a skill</strong><span class="cv-spacer"></span>
+            <select class="st-input" id="sk-part" aria-label="Part" style="width:auto" hidden></select></div>
+            <p class="muted small" id="sk-meta"></p><pre class="sk-text" id="sk-text"></pre></div>
+        </div>
+      </div>
+      <div class="sk-pane" data-pane="writing" hidden>
+        <p class="muted small">Scores a text for the signs of AI-generated writing (the humanizer skill's patterns) and lists each tell with its passage.</p>
+        <textarea class="st-input" id="sk-lint-in" rows="9" placeholder="Paste the text to check"></textarea>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-lint-run">Check the writing</button><span class="muted small" id="sk-lint-score" role="status"></span></div>
+        <div id="sk-lint-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="design" hidden>
+        <p class="muted small">Checks HTML or CSS source for generic-AI design patterns (impeccable's catalog) and the Hallmark floor rules. Source only: nothing is rendered.</p>
+        <textarea class="st-input bv-code" id="sk-audit-in" rows="10" spellcheck="false" placeholder="<!doctype html> ... or CSS"></textarea>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-audit-run">Audit</button><span class="muted small" id="sk-audit-score" role="status"></span></div>
+        <div id="sk-audit-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="diagram" hidden>
+        <div class="cv-bar"><label class="small">Type <select class="st-input" id="sk-dg-type" style="width:auto"></select></label>
+          <button type="button" class="st-btn st-btn--primary" id="sk-dg-run">Render</button>
+          <a class="st-btn st-btn--secondary" id="sk-dg-open" target="_blank" rel="noopener" hidden>Open the file</a>
+          <span class="muted small" id="sk-dg-msg" role="status"></span></div>
+        <p class="muted small" id="sk-dg-about"></p>
+        <div class="sk-split sk-split--even">
+          <textarea class="st-input bv-code" id="sk-dg-spec" rows="16" spellcheck="false" aria-label="Diagram spec (JSON)"></textarea>
+          <iframe class="sk-frame" id="sk-dg-frame" title="Diagram preview" sandbox=""></iframe>
+        </div>
+      </div>
+      <div class="sk-pane" data-pane="fetch" hidden>
+        <p class="muted small">Reads a page through the server's polite fetch path: robots.txt obeyed, requests to one site spaced, an honest User-Agent, answers cached. Sites that refuse automated access are reported, never worked around.</p>
+        <div class="cv-vm__grid">
+          <label class="small">Address<input class="st-input" id="sk-f-url" placeholder="https://example.com/page" autocomplete="off"></label>
+          <label class="small">Format<select class="st-input" id="sk-f-format"><option>markdown</option><option>text</option><option>links</option><option>html</option></select></label>
+          <label class="small">CSS selector (optional)<input class="st-input" id="sk-f-sel" placeholder="article h2"></label>
+          <label class="small sk-check"><input type="checkbox" id="sk-f-adaptive"> Find it again if the site changes</label>
+        </div>
+        <div class="cv-bar"><button type="button" class="st-btn st-btn--primary" id="sk-f-run">Fetch</button><span class="muted small" id="sk-f-msg" role="status"></span></div>
+        <pre class="sk-text" id="sk-f-out"></pre>
+      </div>
+      <div class="sk-pane" data-pane="research" hidden>
+        <p class="muted small">Gathers what was published about a topic in the last days: month-scoped web searches (Reddit, Hacker News, YouTube, GitHub, news),
+          Hacker News's public API, and YouTube's API when a key is set. Chats with the <code>last30days</code> skill write the cited summary from this.</p>
+        <div class="cv-bar"><input class="st-input" id="sk-r-topic" placeholder="Topic, e.g. local LLM servers" style="flex:1;min-width:14rem">
+          <label class="small">Days <input class="st-input" id="sk-r-days" type="number" min="1" max="90" value="30" style="width:5rem"></label>
+          <button type="button" class="st-btn st-btn--primary" id="sk-r-run">Research</button></div>
+        <p class="muted small" id="sk-r-keys"></p>
+        <div id="sk-r-out"></div>
+      </div>
+      <div class="sk-pane" data-pane="workflow" hidden>
+        <div id="sk-wf"></div>
+      </div>
+      <div class="sk-pane" data-pane="connect" hidden>
+        <p class="small">Any MCP client or coding agent gets the skills (as MCP prompts) and their tools from this server, with nothing to set up on its side.</p>
+        <pre class="bv-code small sk-text" id="sk-mcp"></pre>
+      </div>
+    </div>
+  </section>
+
   <!-- ============================ API calls ============================ -->
   <section class="view view--browser" id="view-browser" role="tabpanel" aria-labelledby="tab-btn-browser" hidden>
     <div class="bv">
@@ -1473,6 +2268,9 @@
     <div class="toggle-row"><span>Use a browser<br><span class="muted small">the model may open pages in a browser on the
       server (a fresh profile, no logins of yours) and click and type there; passwords and sending forms ask you first</span></span>
       <button class="st-toggle" id="s-browser" role="switch" aria-checked="false" aria-label="Use a browser"></button></div>
+    <div class="toggle-row"><span>Tools for <b id="lean-model-name">this model</b><br><span class="muted small">off: its chats
+      carry no web, browser, MCP, memory or media instructions, so a model that reads slowly gets a much shorter prompt</span></span>
+      <button class="st-toggle" id="s-lean" role="switch" aria-checked="true" aria-label="Tools for this model"></button></div>
     <div class="toggle-row" id="esp-row" hidden><span>Experimental speed projection<br><span class="muted small">the
       engine's control vector; off = the stock model. Switching reads the chat again once</span></span>
       <button class="st-toggle" id="s-esp" role="switch" aria-checked="true" aria-label="Experimental speed projection"></button></div>
@@ -1513,8 +2311,41 @@
     </div>
   </div>
   <button type="button" class="viewer-open" id="viewer-open" hidden>Open large</button>
+<!-- Vani Talk: a spoken conversation over the live channel (vani.js, the server's vani_talk.rs) -->
+<div class="vt" id="vt" role="dialog" aria-modal="true" aria-labelledby="vt-title" hidden>
+  <div class="vt__box">
+    <header class="vt__head"><h2 id="vt-title">Talk</h2>
+      <span class="vt__state" id="vt-state" data-state="off">Off</span><span class="cv-spacer"></span>
+      <button type="button" class="st-btn st-btn--icon" id="vt-debug-btn" title="Latency of each stage" aria-pressed="false">ms</button>
+      <button type="button" class="st-btn st-btn--icon" id="vt-close" aria-label="End the conversation">&times;</button></header>
+    <div class="vt__orb" id="vt-orb" aria-hidden="true"></div>
+    <div class="vt__captions" id="vt-captions" aria-live="polite"></div>
+    <div class="vt__debug" id="vt-debug" hidden></div>
+    <div class="vt__controls">
+      <label class="small">Voice<select class="st-input" id="vt-voice"></select></label>
+      <label class="small">Engine<select class="st-input" id="vt-engine"></select></label>
+      <label class="small">Language<input class="st-input" id="vt-lang" placeholder="auto" list="vn-langs"></label>
+      <label class="small">Mode<select class="st-input" id="vt-mode"><option value="hands-free">Hands-free</option><option value="ptt">Hold to talk</option></select></label>
+    </div>
+    <div class="vt__actions">
+      <button type="button" class="st-btn st-btn--primary vt__talk" id="vt-ptt" hidden>Hold to talk</button>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone">Clone a voice</button>
+      <button type="button" class="st-btn st-btn--danger" id="vt-stop">Stop</button>
+    </div>
+    <div class="vt__clone" id="vt-clone-box" hidden>
+      <p class="vn-consent small"><b>Only clone voices you have permission to use.</b></p>
+      <input class="st-input" id="vt-clone-name" placeholder="The voice's name">
+      <label class="ws-check small"><input type="checkbox" id="vt-clone-ok"> I have the speaker's permission</label>
+      <button type="button" class="st-btn st-btn--secondary" id="vt-clone-rec">Record 8 s</button>
+      <span class="muted small" id="vt-clone-state"></span>
+    </div>
+    <p class="muted small vt__note" id="vt-note">Speak; a short pause ends your turn. Start speaking to interrupt.</p>
+  </div>
+</div>
 <script src="web/app.js"></script>
 <script src="web/api-keys.js"></script>
 <script src="web/browser.js"></script>
+<script src="web/vani.js"></script>
+<script src="web/skills.js"></script>
 </body>
 </html>

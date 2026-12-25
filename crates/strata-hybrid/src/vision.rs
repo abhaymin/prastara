@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 use std::path::Path;
-use strata_pack::num::{f16_to_f32, f32_to_f16};
+use strata_pack::num::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 
 pub struct Linear {
     /// [n_out][n_in], row-major
@@ -19,6 +19,8 @@ pub struct Linear {
     n_out: usize,
     /// the weight was F16: its input is rounded to f16 first
     f16: bool,
+    /// the weight was BF16: its input is rounded to bf16 first (ggml's BF16 vec_dot_type)
+    bf16: bool,
 }
 
 struct Block {
@@ -69,6 +71,35 @@ fn round16(v: &mut [f32]) {
 }
 
 impl Linear {
+    /// A matrix `[n_out][n_in]` (row-major) and its bias.
+    pub fn new(w: Vec<f32>, b: Option<Vec<f32>>, n_in: usize, n_out: usize, f16: bool) -> Linear {
+        assert_eq!(w.len(), n_in * n_out, "a {n_out} x {n_in} matrix");
+        Linear { w, b, n_in, n_out, f16, bf16: false }
+    }
+
+    /// The weight was BF16: each product takes its input rounded to bf16 (round to nearest even), as ggml's CPU
+    /// backend does, unless `f32_act`.
+    pub fn with_bf16_input(mut self) -> Linear {
+        self.bf16 = true;
+        self
+    }
+
+    pub fn n_in(&self) -> usize {
+        self.n_in
+    }
+
+    pub fn n_out(&self) -> usize {
+        self.n_out
+    }
+
+    pub fn weights(&self) -> &[f32] {
+        &self.w
+    }
+
+    pub fn bias(&self) -> Option<&[f32]> {
+        self.b.as_deref()
+    }
+
     /// y = W x + b for `n` inputs ([n][n_in] -> [n][n_out]).
     pub fn forward(&self, x: &[f32], n: usize, f32_act: bool) -> Vec<f32> {
         debug_assert_eq!(x.len(), n * self.n_in);
@@ -76,6 +107,10 @@ impl Linear {
         let x = if self.f16 && !f32_act {
             xr = x.to_vec();
             round16(&mut xr);
+            &xr[..]
+        } else if self.bf16 && !f32_act {
+            xr = x.to_vec();
+            xr.par_iter_mut().for_each(|v| *v = bf16_to_f32(f32_to_bf16(*v)));
             &xr[..]
         } else {
             x
@@ -102,7 +137,7 @@ impl Linear {
 }
 
 /// ggml_norm then weight and bias, row by row (the sums in f64, as ggml's ggml_float).
-fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+pub fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
     out.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| {
         let mean = (r.iter().map(|v| *v as f64).sum::<f64>() / d as f64) as f32;
@@ -115,7 +150,7 @@ fn layer_norm(x: &[f32], d: usize, w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     out
 }
 
-fn gelu_erf(v: &mut [f32]) {
+pub fn gelu_erf(v: &mut [f32]) {
     const SQRT_2_INV: f32 = 0.707_106_77;
     v.par_iter_mut().for_each(|x| *x = 0.5 * *x * (1.0 + libm::erff(*x * SQRT_2_INV)));
 }
@@ -212,7 +247,7 @@ impl Encoder {
             } else {
                 None
             };
-            Ok(Linear { w, b, n_in, n_out, f16 })
+            Ok(Linear { w, b, n_in, n_out, f16, bf16: false })
         };
         let n_embd = u("embedding_length")?;
         let n_layer = u("block_count")?;
@@ -238,7 +273,7 @@ impl Encoder {
         if pdims != [patch as u64, patch as u64, 3, n_embd as u64] {
             return Err(format!("v.patch_embd.weight: shape {pdims:?}"));
         }
-        let patch_embd = Linear { w: pw, b: None, n_in: 3 * patch * patch, n_out: n_embd, f16: pf16 };
+        let patch_embd = Linear::new(pw, None, 3 * patch * patch, n_embd, pf16);
         let pos = vecf("v.position_embd.weight")?;
         let side = ((pos.len() / n_embd) as f64).sqrt() as usize;
         if side * side * n_embd != pos.len() {
@@ -389,7 +424,7 @@ impl Encoder {
 }
 
 /// Full (non-causal) multi-head attention: q, k, v are [n][n_head * hd]; the result is the same shape.
-fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize) -> Vec<f32> {
+pub fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, hd: usize) -> Vec<f32> {
     let d = n_head * hd;
     let split = |m: &[f32]| -> Vec<f32> {
         let mut o = vec![0f32; n * d];
@@ -442,7 +477,7 @@ mod tests {
     use super::*;
 
     fn tiny() -> Encoder {
-        let lin = |i: usize, o: usize| Linear { w: vec![0.0; i * o], b: None, n_in: i, n_out: o, f16: false };
+        let lin = |i: usize, o: usize| Linear::new(vec![0.0; i * o], None, i, o, false);
         Encoder {
             patch: 20, merge: 2, n_embd: 4, n_head: 1, out_dim: 4, eps: 1e-5, mean: [0.5; 3], std: [0.5; 3], max_tokens: 4096,
             patch_embd: lin(1200, 4), pos: vec![0.0; 4], side: 1, cls: vec![0.0; 4], pre_ln: (vec![1.0; 4], vec![0.0; 4]),
@@ -518,7 +553,7 @@ mod tests {
         let w: Vec<f32> = (0..i * o).map(|k| ((k * 13 % 17) as f32 - 8.0) / 8.0).collect();
         let b: Vec<f32> = (0..o).map(|k| k as f32 * 0.1).collect();
         let x: Vec<f32> = (0..i * n).map(|k| ((k * 5 % 11) as f32 - 5.0) / 4.0).collect();
-        let lin = Linear { w: w.clone(), b: Some(b.clone()), n_in: i, n_out: o, f16: false };
+        let lin = Linear::new(w.clone(), Some(b.clone()), i, o, false);
         let y = lin.forward(&x, n, true);
         for t in 0..n {
             for r in 0..o {
