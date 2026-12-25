@@ -27,6 +27,9 @@ python3 -I - "$tmp/llama" "$tmp/ours" "$tmp/cases.jsonl" <<'PY'
 import json, sys
 a = open(sys.argv[1]).read().splitlines(); b = open(sys.argv[2]).read().splitlines()
 cases = [json.loads(l) for l in open(sys.argv[3], encoding="utf-8")]
+if not (len(a) == len(b) == len(cases)):
+    print(f"line counts differ: llama.cpp {len(a)}, ours {len(b)}, cases {len(cases)}: not a full comparison")
+    sys.exit(1)
 bad = 0
 for i, (x, y, c) in enumerate(zip(a, b, cases)):
     if x != y:

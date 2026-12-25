@@ -1140,7 +1140,8 @@ pub async fn watch_delete(State(s): State<AppState>, headers: HeaderMap, Path(id
 /// The text and Markdown files of a folder (not in sub-folders), with their modification time and size.
 pub fn watch_candidates(dir: &std::path::Path) -> Vec<(PathBuf, u64, u64)> {
     let mut v: Vec<(PathBuf, u64, u64)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter(|e| e.path().is_file())
+        // the entry itself, not where a symlink points: a link could lead out of the Workshop's folders
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter(|e| e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "txt" | "md")))
         .filter_map(|e| {
             let m = e.metadata().ok()?;

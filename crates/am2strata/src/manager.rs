@@ -438,7 +438,8 @@ impl Manager {
             Some(m) => m.to_string(),
             None => match self.queue.resident() {
                 crate::queue::Resident::Text(id) => id,
-                _ => return false,
+                // nothing resident: the request runs on the model it will load, so judge that one
+                _ => self.wanted_id(),
             },
         };
         self.entry(&id).is_some_and(|e| crate::minor_safety::applies(&e.id, &e.cfg))
