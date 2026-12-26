@@ -3,6 +3,7 @@
 //! nothing changes; on, every client API reaches both provider APIs, streamed and not, with the server's own tool
 //! loop, the usage counts, the key's permissions and the mix; the provider's key is never in an answer, the log or
 //! the API monitor.
+#![cfg(unix)] // the content gate's stand-in is a shell script
 
 mod common;
 
@@ -707,6 +708,40 @@ fn a_busy_local_model_overflows_to_the_remote_one_through_the_gate() {
     assert_eq!((code, header(&h, "x-strata-routed").as_str()), (200, ""), "{body}");
     assert!(!mock.bodies().iter().any(|b| b.to_string().contains("TOOLWORD")), "an agent's request stays with the model it named");
     let _ = again.join();
+}
+
+/// A private, uncensored or abliterated model's chats never leave this machine: no overflow while it is busy.
+#[test]
+fn a_busy_uncensored_model_never_overflows_to_a_remote_one() {
+    let (port, mock) = mock_providers();
+    let mut block = remote_block(port);
+    block["overflow"] = json!("openai/busy-model");
+    let long = ids(&format!("Thinking.\n</think>\n\n{}", "slow ".repeat(30)));
+    let s = start(port, json!({"remote": block, "uncensored": true}), &vec![long; 4], json!({"delay_ms": 150}));
+    let base = s.base.clone();
+    let busy = std::thread::spawn(move || {
+        let _ = reqwest::blocking::Client::new().post(format!("{base}/v1/chat/completions")).bearer_auth(KEY)
+            .json(&json!({"model": "mock-a", "messages": [{"role": "user", "content": "go"}]})).timeout(Duration::from_secs(60)).send();
+    });
+    let t0 = Instant::now();
+    while s.get("/api/queue", true).1["running"].is_null() && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    for body in [json!({"model": "mock-a", "messages": [user("hi PRIVWORD")]}), json!({"messages": [user("hi NOMODELWORD")]})] {
+        let (code, h, text) = call(&s, KEY, "/v1/chat/completions", &body);
+        assert_eq!((code, header(&h, "x-strata-routed").as_str()), (200, ""), "{text}");
+    }
+    // a job over private data (datagen, regress, grade-train with --local-only) marks every chat local-only: a remote
+    // model or a mix named is refused, and with the local model busy it waits rather than overflow
+    for m in ["openai/busy-model", "mix"] {
+        let (code, _, text) = call(&s, KEY, "/v1/chat/completions", &json!({"model": m, "strata_local_only": true, "messages": [user("hi LOCALWORD")]}));
+        assert_eq!(code, 400, "{m}: {text}");
+        assert!(text.contains("local-only"), "{text}");
+    }
+    let (code, h, text) = call(&s, KEY, "/v1/chat/completions", &json!({"model": "mock-a", "strata_local_only": true, "messages": [user("hi LOCALWORD")]}));
+    assert_eq!((code, header(&h, "x-strata-routed").as_str()), (200, ""), "{text}");
+    assert!(!mock.bodies().iter().any(|b| { let b = b.to_string(); b.contains("PRIVWORD") || b.contains("NOMODELWORD") || b.contains("LOCALWORD") }), "nothing left this machine");
+    let _ = busy.join();
 }
 
 #[test]

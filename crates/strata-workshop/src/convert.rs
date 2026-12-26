@@ -247,7 +247,8 @@ type TensorF32 = (Vec<usize>, Vec<f32>);
 pub fn read_tensors(dir: &Path) -> Result<BTreeMap<String, TensorF32>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                    && p.file_name().and_then(|s| s.to_str()) != Some(crate::carry::DIRECTION_FILE))
         .collect();
     files.sort();
     if files.is_empty() {
@@ -535,8 +536,24 @@ fn model_size_label(params: u64) -> String {
 
 /// Write the GGUF file. `dir` holds the HF checkpoint (config/tokenizer/shards); `out` is the destination path.
 pub fn convert(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Option<&str>) -> Result<()> {
+    convert_with(dir, out, outtype, pre_tokenizer, None)
+}
+
+/// YaRN added at conversion (`am2strata-workshop convert --yarn <factor>`) to a folder that has no position scaling:
+/// the factor and the original length it stretches (Qwen's recommendation for Qwen3: 4 over 32,768, 131,072 tokens).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddYarn {
+    pub factor: f64,
+    pub original: usize,
+}
+
+/// `convert`, with YaRN added (Qwen3 folders only).
+pub fn convert_with(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Option<&str>, yarn: Option<AddYarn>) -> Result<()> {
     if is_qwen3(dir) {
-        return convert_qwen3(dir, out, outtype, pre_tokenizer);
+        return convert_qwen3(dir, out, outtype, pre_tokenizer, yarn);
+    }
+    if yarn.is_some() {
+        bail!("--yarn is for Qwen3 folders (the Llama converter does not write position scaling)");
     }
     let hparams = HfConfig::load(dir)?;
     if !hparams.is_llama() {
@@ -629,6 +646,12 @@ pub fn convert(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Option<&
         for (name, vals) in gates {
             mapped.push(Mapped { name, shape: vec![vals.len() as u64], vals });
         }
+    }
+
+    // an abliterated (private) model says so in its GGUF too, so the mark survives quantize and install
+    let raw_cfg: Json = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Json::Null);
+    for (k, v) in prastara_marks(&raw_cfg) {
+        kv.push((Box::leak(k.into_boxed_str()), v));
     }
 
     let specs: Vec<TensorSpec> = mapped.iter().map(|m| {
@@ -776,7 +799,7 @@ mod tests {
 /// The loop (Avarta, model.rs `LoopSpec`) a converted model carries: `<arch>.loop.start`, `.end`, `.count` and the
 /// gates `loop.gate.<p>` (F32, one value per hidden channel, p = 1..count-1). Gates missing from `loop.safetensors`
 /// are zeros, as the Workshop reads them (a model just converted to a loop is exactly its base).
-fn loop_parts(dir: &Path, arch: &str, hidden: usize, layers: usize) -> Result<Option<(Vec<(String, Kv)>, Vec<(String, Vec<f32>)>)>> {
+pub(crate) fn loop_parts(dir: &Path, arch: &str, hidden: usize, layers: usize) -> Result<Option<(Vec<(String, Kv)>, Vec<(String, Vec<f32>)>)>> {
     let c: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
     let Some(l) = crate::model::LoopSpec::from_json(&c["prastara_loop"], layers)? else { return Ok(None) };
     let kv = vec![(format!("{arch}.loop.start"), Kv::U32(l.start as u32)), (format!("{arch}.loop.end"), Kv::U32(l.end as u32)),
@@ -798,7 +821,7 @@ fn loop_parts(dir: &Path, arch: &str, hidden: usize, layers: usize) -> Result<Op
     Ok(Some((kv, gates)))
 }
 
-fn tensor_f32(s: &safetensors_io::Shard, t: &safetensors_io::TensorDesc, f: &Path) -> Result<Vec<f32>> {
+pub(crate) fn tensor_f32(s: &safetensors_io::Shard, t: &safetensors_io::TensorDesc, f: &Path) -> Result<Vec<f32>> {
     let raw = s.bytes(t);
     Ok(match t.dtype() {
         safetensors_io::Dtype::F32 => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
@@ -845,28 +868,43 @@ type HashMapStr = std::collections::HashMap<String, u32>;
 /// is NEOX; per-head q/k norms `attn_q_norm` / `attn_k_norm`; head size in `attention.key_length`), with the loop when
 /// the folder has one. The tensors are read one at a time from the mapped shards, so the memory needed is one tensor,
 /// not the model.
-pub fn convert_qwen3(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Option<&str>) -> Result<()> {
+///
+/// Long context (docs/MULA-PLAN.md L1, L2, L5): a YaRN `rope_scaling` (or one added with `yarn`) is written as the
+/// keys llama.cpp's converter writes and the engine's `Rope::from_gguf` reads (`rope.scaling.type` yarn, `.factor`,
+/// `.original_context_length`, `.yarn_beta_fast` / `_slow`, and `.attn_factor` when the config's attention factor is
+/// not YaRN's own 0.1 ln(factor) + 1), with `context_length` the stretched length; sliding-window layers
+/// (`layer_types`, `sliding_window`, as the Workshop's `context` command writes them) as `attention.sliding_window`
+/// and the per-layer `attention.sliding_window_pattern` (true: the layer slides).
+pub fn convert_qwen3(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Option<&str>, add_yarn: Option<AddYarn>) -> Result<()> {
     let d = dir.display();
     let c: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).with_context(|| format!("reading config for {d}"))?)?;
     let n = |k: &str| c[k].as_f64().ok_or_else(|| anyhow!("{d}: config.{k} missing or not a number"));
-    let (hidden, layers, heads) = (n("hidden_size")? as usize, n("num_hidden_layers")? as usize, n("num_attention_heads")? as usize);
-    let kv_heads = c["num_key_value_heads"].as_f64().map_or(heads, |v| v as usize);
-    let head_dim = c["head_dim"].as_f64().map_or(hidden / heads, |v| v as usize);
-    let theta = c["rope_theta"].as_f64().or_else(|| c["rope_parameters"]["rope_theta"].as_f64()).unwrap_or(1_000_000.0);
-    let rope_type = c["rope_scaling"]["rope_type"].as_str().or_else(|| c["rope_parameters"]["rope_type"].as_str()).unwrap_or("default");
-    if rope_type != "default" {
-        bail!("{d}: rope type {rope_type:?}: the engine's long-context path (docs/MULA-PLAN.md L5) is not written yet; convert the model before the long-context step");
+    let (hidden, layers) = (n("hidden_size")? as usize, n("num_hidden_layers")? as usize);
+    // the Workshop's own reading of the config (the trainer's): YaRN and the sliding layers, checked
+    let cfg = crate::model::ModelConfig::from_json(&c).with_context(|| format!("{d}"))?;
+    let yarn = match (cfg.yarn, add_yarn) {
+        (Some(_), Some(_)) => bail!("{d} already has YaRN positions (rope_scaling); convert it without --yarn"),
+        (Some(y), None) => Some((y, cfg.max_position_embeddings)),
+        (None, Some(a)) => {
+            if a.factor <= 1.0 || a.original == 0 {
+                bail!("--yarn {}: a factor above 1 over an original length above 0", a.factor);
+            }
+            let y = crate::model::Yarn::new(a.factor, a.original);
+            Some((y, (a.factor * a.original as f64).round() as usize))
+        }
+        (None, None) => None,
+    };
+    if let Some((y, _)) = &yarn {
+        if !y.truncate {
+            bail!("{d}: rope_scaling yarn with truncate false: the engine rounds the ramp's ends as llama.cpp does");
+        }
     }
-    if c["layer_types"].as_array().is_some_and(|a| a.iter().any(|t| t != "full_attention")) {
-        bail!("{d}: sliding-window layers: the engine's long-context path (docs/MULA-PLAN.md L5) is not written yet");
-    }
-    let vocab_size = n("vocab_size")? as usize;
     let arch = "qwen3";
 
     // the weights: every shard but the loop's gates
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-                    && p.file_name().and_then(|s| s.to_str()) != Some(crate::model::LOOP_FILE)).collect();
+                    && !matches!(p.file_name().and_then(|s| s.to_str()), Some(crate::model::LOOP_FILE | crate::carry::DIRECTION_FILE))).collect();
     files.sort();
     anyhow::ensure!(!files.is_empty(), "{d}: no *.safetensors shards found");
     let shards: Vec<safetensors_io::Shard> = files.iter().map(|f| safetensors_io::Shard::open(f)).collect::<Result<_>>()?;
@@ -892,52 +930,17 @@ pub fn convert_qwen3(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Op
     let lp = loop_parts(dir, arch, hidden, layers)?;
     let total_params: u64 = located.iter().map(|(_, _, t)| t.numel()).sum();
 
-    let pre = model_pre_tokenizer(dir, pre_tokenizer)?;
-    let (tokens, types, merges, ids) = full_vocab(dir, vocab_size)?;
-    let tc: Json = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Json::Null);
-    let id_of = |key: &str| special_text(&tc, key).and_then(|t| ids.get(&t).copied());
-    let eos = id_of("eos_token").or_else(|| c["eos_token_id"].as_u64().map(|v| v as u32)).unwrap_or(0);
-    let bos = id_of("bos_token").or_else(|| c["bos_token_id"].as_u64().map(|v| v as u32)).unwrap_or(eos);
-    let mut chat = chat_template(&tc);
-    if chat.is_empty() {
-        chat = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap_or_default();
-    }
-
-    let folder = dir.file_name().and_then(|n| n.to_str());
-    let mut kv: Vec<(String, Kv)> = vec![
-        ("general.architecture".into(), Kv::Str(arch.into())),
-        ("general.type".into(), Kv::Str("model".into())),
-        ("general.name".into(), Kv::Str(folder.map_or("qwen3".into(), id_to_title))),
-        ("general.size_label".into(), Kv::Str(model_size_label(total_params))),
-        (format!("{arch}.block_count"), Kv::U32(layers as u32)),
-        (format!("{arch}.context_length"), Kv::U32(n("max_position_embeddings")? as u32)),
-        (format!("{arch}.embedding_length"), Kv::U32(hidden as u32)),
-        (format!("{arch}.feed_forward_length"), Kv::U32(n("intermediate_size")? as u32)),
-        (format!("{arch}.attention.head_count"), Kv::U32(heads as u32)),
-        (format!("{arch}.attention.head_count_kv"), Kv::U32(kv_heads as u32)),
-        (format!("{arch}.rope.freq_base"), Kv::F32(theta as f32)),
-        (format!("{arch}.attention.layer_norm_rms_epsilon"), Kv::F32(n("rms_norm_eps")? as f32)),
-        (format!("{arch}.attention.key_length"), Kv::U32(head_dim as u32)),
-        (format!("{arch}.attention.value_length"), Kv::U32(head_dim as u32)),
-        ("general.file_type".into(), Kv::U32(outtype.file_type())),
-        ("general.quantization_version".into(), Kv::U32(2)),
-        ("tokenizer.ggml.model".into(), Kv::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Kv::Str(pre)),
-        ("tokenizer.ggml.tokens".into(), Kv::Strings(tokens)),
-        ("tokenizer.ggml.token_type".into(), Kv::Ints(types)),
-        ("tokenizer.ggml.merges".into(), Kv::Strings(merges)),
-        ("tokenizer.ggml.eos_token_id".into(), Kv::U32(eos)),
-        ("tokenizer.ggml.bos_token_id".into(), Kv::U32(bos)),
-        ("tokenizer.ggml.add_bos_token".into(), Kv::Bool(get_bool(&tc, "add_bos_token"))),
-    ];
-    if let Some(p) = id_of("pad_token") {
-        kv.push(("tokenizer.ggml.padding_token_id".into(), Kv::U32(p)));
-    }
-    if !chat.is_empty() {
-        kv.push(("tokenizer.chat_template".into(), Kv::Str(chat)));
-    }
+    let mut kv = qwen3_header(dir, &c, arch, total_params, outtype.file_type(), pre_tokenizer)?;
     let (loop_kv, gates) = lp.unwrap_or_default();
     kv.extend(loop_kv);
+    kv.extend(long_context_kv(arch, yarn, &cfg.layer_sliding, cfg.sliding_window));
+    if let Some((_, length)) = yarn {
+        for (k, v) in kv.iter_mut() {
+            if *k == format!("{arch}.context_length") {
+                *v = Kv::U32(length as u32);
+            }
+        }
+    }
 
     let mut specs: Vec<TensorSpec> = located.iter().map(|(g, _, t)| {
         let (ggml_type, ot) = tensor_type(t.shape(), outtype);
@@ -960,6 +963,117 @@ pub fn convert_qwen3(dir: &Path, out: &Path, outtype: OutType, pre_tokenizer: Op
     }
     w.finish()?;
     Ok(())
+}
+
+/// The long-context keys (`convert_qwen3`): YaRN's, and the sliding layers'.
+pub(crate) fn long_context_kv(arch: &str, yarn: Option<(crate::model::Yarn, usize)>, sliding: &[bool], window: Option<usize>) -> Vec<(String, Kv)> {
+    let mut kv = vec![];
+    if let Some((y, _)) = yarn {
+        kv.push((format!("{arch}.rope.scaling.type"), Kv::Str("yarn".into())));
+        kv.push((format!("{arch}.rope.scaling.factor"), Kv::F32(y.factor as f32)));
+        kv.push((format!("{arch}.rope.scaling.original_context_length"), Kv::U32(y.original_max_position_embeddings as u32)));
+        kv.push((format!("{arch}.rope.scaling.yarn_beta_fast"), Kv::F32(y.beta_fast as f32)));
+        kv.push((format!("{arch}.rope.scaling.yarn_beta_slow"), Kv::F32(y.beta_slow as f32)));
+        // the engine (as llama.cpp) scales cos and sin by 0.1 ln(factor) + 1 itself; another factor is the ratio
+        let own = if y.factor <= 1.0 { 1.0 } else { 0.1 * y.factor.ln() + 1.0 };
+        if (y.attention_factor - own).abs() > 1e-9 {
+            kv.push((format!("{arch}.rope.scaling.attn_factor"), Kv::F32((y.attention_factor / own) as f32)));
+        }
+    }
+    if let (true, Some(w)) = (sliding.iter().any(|s| *s), window) {
+        kv.push((format!("{arch}.attention.sliding_window"), Kv::U32(w as u32)));
+        kv.push((format!("{arch}.attention.sliding_window_pattern"), Kv::Bools(sliding.to_vec())));
+    }
+    kv
+}
+
+/// The metadata a `qwen3` (or `qwen3moe`, as `arch`) GGUF starts with, as llama.cpp's `Qwen3Model` writes it: the
+/// hyper-parameters from `config.json` and the tokenizer from `tokenizer.json` / `tokenizer_config.json`.
+pub(crate) fn qwen3_header(dir: &Path, c: &Json, arch: &str, total_params: u64, file_type: u32, pre_tokenizer: Option<&str>) -> Result<Vec<(String, Kv)>> {
+    let d = dir.display();
+    let n = |k: &str| c[k].as_f64().ok_or_else(|| anyhow!("{d}: config.{k} missing or not a number"));
+    let (hidden, layers, heads) = (n("hidden_size")? as usize, n("num_hidden_layers")? as usize, n("num_attention_heads")? as usize);
+    let kv_heads = c["num_key_value_heads"].as_f64().map_or(heads, |v| v as usize);
+    let head_dim = c["head_dim"].as_f64().map_or(hidden / heads, |v| v as usize);
+    let theta = c["rope_theta"].as_f64().or_else(|| c["rope_parameters"]["rope_theta"].as_f64()).unwrap_or(1_000_000.0);
+    let vocab_size = n("vocab_size")? as usize;
+    let pre = model_pre_tokenizer(dir, pre_tokenizer)?;
+    let (tokens, types, merges, ids) = full_vocab(dir, vocab_size)?;
+    let tc: Json = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Json::Null);
+    let id_of = |key: &str| special_text(&tc, key).and_then(|t| ids.get(&t).copied());
+    let eos = id_of("eos_token").or_else(|| c["eos_token_id"].as_u64().map(|v| v as u32)).unwrap_or(0);
+    let bos = id_of("bos_token").or_else(|| c["bos_token_id"].as_u64().map(|v| v as u32)).unwrap_or(eos);
+    let mut chat = chat_template(&tc);
+    if chat.is_empty() {
+        chat = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap_or_default();
+    }
+
+    let folder = dir.file_name().and_then(|n| n.to_str());
+    let mut kv: Vec<(String, Kv)> = vec![
+        ("general.architecture".into(), Kv::Str(arch.into())),
+        ("general.type".into(), Kv::Str("model".into())),
+        ("general.name".into(), Kv::Str(folder.map_or(arch.into(), id_to_title))),
+        ("general.size_label".into(), Kv::Str(model_size_label(total_params))),
+        (format!("{arch}.block_count"), Kv::U32(layers as u32)),
+        (format!("{arch}.context_length"), Kv::U32(n("max_position_embeddings")? as u32)),
+        (format!("{arch}.embedding_length"), Kv::U32(hidden as u32)),
+        (format!("{arch}.feed_forward_length"), Kv::U32(n("intermediate_size")? as u32)),
+        (format!("{arch}.attention.head_count"), Kv::U32(heads as u32)),
+        (format!("{arch}.attention.head_count_kv"), Kv::U32(kv_heads as u32)),
+        (format!("{arch}.rope.freq_base"), Kv::F32(theta as f32)),
+        (format!("{arch}.attention.layer_norm_rms_epsilon"), Kv::F32(n("rms_norm_eps")? as f32)),
+        (format!("{arch}.attention.key_length"), Kv::U32(head_dim as u32)),
+        (format!("{arch}.attention.value_length"), Kv::U32(head_dim as u32)),
+        ("general.file_type".into(), Kv::U32(file_type)),
+        ("general.quantization_version".into(), Kv::U32(2)),
+        ("tokenizer.ggml.model".into(), Kv::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Kv::Str(pre)),
+        ("tokenizer.ggml.tokens".into(), Kv::Strings(tokens)),
+        ("tokenizer.ggml.token_type".into(), Kv::Ints(types)),
+        ("tokenizer.ggml.merges".into(), Kv::Strings(merges)),
+        ("tokenizer.ggml.eos_token_id".into(), Kv::U32(eos)),
+        ("tokenizer.ggml.bos_token_id".into(), Kv::U32(bos)),
+        ("tokenizer.ggml.add_bos_token".into(), Kv::Bool(get_bool(&tc, "add_bos_token"))),
+    ];
+    if let Some(p) = id_of("pad_token") {
+        kv.push(("tokenizer.ggml.padding_token_id".into(), Kv::U32(p)));
+    }
+    if !chat.is_empty() {
+        kv.push(("tokenizer.chat_template".into(), Kv::Str(chat)));
+    }
+    kv.extend(prastara_marks(c));
+    Ok(kv)
+}
+
+/// The GGUF key that marks a model private: it stays on this PC (an abliterated model). `quantize` copies every key,
+/// and the server's install reads it (crates/am2strata/src/workshop.rs, kind "strata").
+pub const PRIVATE_KEY: &str = "prastara.private";
+/// The GGUF key that marks a model abliterated (its refusal direction removed): the server lists it as uncensored.
+pub const ABLITERATED_KEY: &str = "prastara.abliterated";
+
+/// The marks a folder's config.json carries into its GGUF: `"prastara_private": true` as [`PRIVATE_KEY`], and a
+/// `"prastara_abliterated"` block as [`ABLITERATED_KEY`] (true) and `prastara.abliterated.layer` / `.scale` (and
+/// `.carried` for a model trained from an abliterated base, [`crate::carry`]).
+pub fn prastara_marks(c: &Json) -> Vec<(String, Kv)> {
+    let mut kv = vec![];
+    let abl = &c["prastara_abliterated"];
+    if c["prastara_private"] == true || abl.is_object() {
+        kv.push((PRIVATE_KEY.to_string(), Kv::Bool(true)));
+    }
+    if abl.is_object() {
+        kv.push((ABLITERATED_KEY.to_string(), Kv::Bool(true)));
+        if let Some(l) = abl["layer"].as_u64() {
+            kv.push((format!("{ABLITERATED_KEY}.layer"), Kv::U32(l as u32)));
+        }
+        if let Some(s) = abl["scale"].as_f64() {
+            kv.push((format!("{ABLITERATED_KEY}.scale"), Kv::F32(s as f32)));
+        }
+        // a model trained from an abliterated base: whether its adapter's changes were kept off the direction (crate::carry)
+        if let Some(c) = abl["carried"].as_bool() {
+            kv.push((format!("{ABLITERATED_KEY}.carried"), Kv::Bool(c)));
+        }
+    }
+    kv
 }
 
 /// Whether a folder is a Qwen3ForCausalLM (`convert_qwen3`) rather than a Llama (`convert`).

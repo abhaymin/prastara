@@ -25,7 +25,7 @@ pub async fn health() -> Json<Value> {
 async fn resident(s: &AppState) -> Option<ModelEntry> {
     match s.mgr.current().await {
         Some(l) => Some(l.entry.clone()),
-        None => s.mgr.entry(&s.mgr.default_id),
+        None => s.mgr.entry(&s.mgr.wanted_id()),
     }
 }
 

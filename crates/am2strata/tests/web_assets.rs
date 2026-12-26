@@ -90,3 +90,20 @@ fn editing_a_key_reuses_the_new_form_and_saves_with_post() {
         assert!(html.contains(format!("id=\"{id}\"").as_str()), "the reused edit form has #{id}");
     }
 }
+
+/// The Skills tab: a main tab and its panel, shown by showTab, its script loaded, and every element id the script
+/// reads present in the page (a missing id would throw when the tab opens).
+#[test]
+fn skills_tab_is_wired_and_its_ids_exist() {
+    let html = web_asset("index.html");
+    let js = web_asset("skills.js");
+    let app = web_asset("app.js");
+    assert!(html.contains(r#"data-tab="skills""#) && html.contains(r#"id="view-skills""#) && html.contains("web/skills.js"));
+    assert!(app.contains(r#""browser", "skills", "settings""#) && app.contains("window.skillsTab"));
+    let re = regex::Regex::new(r#"el\("([a-z0-9-]+)"\)"#).unwrap();
+    for c in re.captures_iter(&js) {
+        let id = &c[1];
+        assert!(html.contains(&format!(r#"id="{id}""#)), "index.html has #{id} (skills.js reads it)");
+    }
+    assert!(js.contains("/api/skills/call") && js.contains("/api/web/fetch"));
+}

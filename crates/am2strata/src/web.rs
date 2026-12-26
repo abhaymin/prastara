@@ -12,12 +12,12 @@ use std::collections::HashMap;
 pub async fn health(State(s): State<AppState>) -> Json<Value> {
     let cur = s.mgr.current().await;
     let model = cur.as_ref().map(|l| l.entry.display_name()).unwrap_or_else(|| {
-        s.mgr.entry(&s.mgr.default_id).map(|e| e.display_name()).unwrap_or_default()
+        s.mgr.entry(&s.mgr.wanted_id()).map(|e| e.display_name()).unwrap_or_default()
     });
     Json(json!({
         "status": "ok", "alerts": s.mgr.monitor.alerts().len(), "model": model, "loaded": cur.is_some(),
         "images": cur.as_ref().is_some_and(|l| l.vision.is_some()),
-        "video": crate::media::ffmpeg_available(),
+        "video": crate::media::ffmpeg_cached(),
         "image_generation": s.media.available(),
         "hardware": s.mgr.hw,
         "adapted": cur.as_ref().map(|l| l.adapted.clone()).unwrap_or_default(),
@@ -83,7 +83,7 @@ pub async fn unload_model(State(s): State<AppState>, headers: HeaderMap) -> Resp
 async fn config_path(s: &AppState) -> Option<std::path::PathBuf> {
     match s.mgr.current().await {
         Some(l) => Some(l.entry.path.clone()),
-        None => s.mgr.entry(&s.mgr.default_id).map(|e| e.path.clone()),
+        None => s.mgr.entry(&s.mgr.wanted_id()).map(|e| e.path.clone()),
     }
 }
 
@@ -206,7 +206,7 @@ async fn engine_facts(s: &AppState) -> (Value, bool) {
             }
             f
         }
-        None => json!({"model": s.mgr.entry(&s.mgr.default_id).map(|e| e.display_name()), "max_context": null, "images": false}),
+        None => json!({"model": s.mgr.entry(&s.mgr.wanted_id()).map(|e| e.display_name()), "max_context": null, "images": false}),
     };
     (facts, cur.is_some())
 }
@@ -269,7 +269,7 @@ pub async fn agents(State(s): State<AppState>, headers: HeaderMap, Query(q): Que
         .unwrap_or_else(|| format!("http://{host}"));
     let list = s.mgr.list().await;
     let current = list["models"].as_array().and_then(|a| a.iter().find(|m| m["current"] == true)).and_then(|m| m["id"].as_str())
-        .map(str::to_string).unwrap_or_else(|| s.mgr.default_id.clone());
+        .map(str::to_string).unwrap_or_else(|| s.mgr.wanted_id());
     let model = q.get("model").filter(|m| !m.is_empty()).cloned().unwrap_or(current);
     let remote = q.contains_key("url");
     // a remote server's key is the user's to know; this one's: whether it has one
@@ -284,7 +284,60 @@ pub async fn queue(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !crate::authorized_or_master(&s, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
     }
-    Json(s.mgr.queue.snapshot()).into_response()
+    let mut v = s.mgr.queue.snapshot();
+    // the free memory a master reads before it sends this machine a media job (cluster.rs, `WorkerMem`)
+    if std::env::var("AM2_TEST_OLD_WORKER").is_err() {
+        v["memory"] = memory_status(&s);
+    }
+    Json(v).into_response()
+}
+
+/// This machine's free memory for its masters: RAM free and total; each GPU's free VRAM (on a Mac with unified memory
+/// the GPU's is the RAM figure, flagged `unified`); the resident text model and the memory it took when it loaded,
+/// which a GPU media job frees (unless `gpu_policy` is "keep"). In the tests AM2_TEST_MEM_GB stands in for the RAM and
+/// AM2_TEST_GPU_FREE_GB ("a,b") for the GPUs (none when unset), so the machine's own cards never count.
+fn memory_status(s: &AppState) -> Value {
+    let r1 = |x: f64| (x * 10.0).round() / 10.0;
+    let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let (free, total) = (crate::mem::available_gb(), crate::mem::total_gb());
+    let gpus: Vec<Value> = if unified {
+        vec![json!({"index": 0, "free_gb": r1(free), "total_gb": r1(total), "unified": true})]
+    } else if std::env::var("AM2_TEST_MEM_GB").is_ok() {
+        std::env::var("AM2_TEST_GPU_FREE_GB").unwrap_or_default().split(',').filter_map(|x| x.trim().parse::<f64>().ok())
+            .enumerate().map(|(i, f)| json!({"index": i, "free_gb": r1(f), "total_gb": null})).collect()
+    } else {
+        s.mgr.monitor.gpu_memory().into_iter().map(|(i, f, t)| json!({"index": i, "free_gb": r1(f), "total_gb": r1(t)})).collect()
+    };
+    let resident = match s.mgr.queue.resident() {
+        crate::queue::Resident::Text(m) => Some(m),
+        _ => None,
+    };
+    let resident_gb = resident.as_deref().and_then(|m| s.mgr.needs.get(m)).map(r1);
+    json!({"ram_free_gb": r1(free), "ram_total_gb": r1(total), "unified": unified, "gpus": gpus,
+           "resident_model": resident, "resident_gb": resident_gb, "media_unloads_text": !s.media.keep_text_model})
+}
+
+/// POST /api/queue/{id}/cancel: a waiting job leaves the queue; the running chat is stopped where it is (while its
+/// prompt is read too), and finishes with what it has. Other running work (a load, a media job) is not stopped here.
+pub async fn queue_cancel(State(s): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<u64>) -> Response {
+    if !authorized(&s, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("requests can be cancelled");
+    }
+    match s.mgr.queue.cancel(id) {
+        Some(("waiting", kind)) => Json(json!({"id": id, "cancelled": "waiting", "kind": kind})).into_response(),
+        Some((_, kind)) if kind == "chat" => match s.mgr.current().await {
+            Some(l) => {
+                l.engine.stop().await;
+                Json(json!({"id": id, "cancelled": "running", "kind": kind})).into_response()
+            }
+            None => error(StatusCode::CONFLICT, "invalid_request_error", "no model is loaded to stop"),
+        },
+        Some((_, kind)) => error(StatusCode::CONFLICT, "invalid_request_error", format!("a running {kind} job is not stopped from here")),
+        None => error(StatusCode::NOT_FOUND, "not_found_error", format!("no job {id} in the queue: it has ended")),
+    }
 }
 
 /// GET /metrics/prometheus.
@@ -426,6 +479,31 @@ pub async fn set_tuned(State(s): State<AppState>, headers: HeaderMap, axum::extr
     match crate::optimizer::set_enabled(&e.path, on) {
         Ok(()) => Json(json!({"model": id, "tuned": crate::optimizer::view(&e.path), "note": "used from the model's next load"})).into_response(),
         Err(err) => error(StatusCode::NOT_FOUND, "not_found", format!("{err:#}")),
+    }
+}
+
+/// POST /api/models/{id}/vision {"on": true|false}: switch the model's pictures on or off in its run config (the
+/// vision section is kept as "vision_off", so on puts it back; with none, one is made from the mmproj beside the
+/// model). A loaded model takes it at its next load: the answer says so ("reload": true).
+pub async fn set_vision(State(s): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>,
+                        Json(b): Json<Value>) -> Response {
+    if !authorized(&s, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("pictures can be switched");
+    }
+    let Some(e) = s.mgr.entry(&id) else {
+        return error(StatusCode::NOT_FOUND, "not_found", format!("no installed model is named {id:?}"));
+    };
+    let Some(on) = b["on"].as_bool() else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "send {\"on\": true|false}");
+    };
+    let loaded = s.mgr.current().await.is_some_and(|l| l.entry.id == e.id);
+    match strata_hub::config::set_vision(&s.mgr.models_dir(), &e.path, on) {
+        Ok(now) => Json(json!({"model": e.id, "vision_on": now, "reload": loaded,
+                               "note": if loaded { "used from the model's next load" } else { "used when the model loads" }})).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, "invalid_request_error", err),
     }
 }
 

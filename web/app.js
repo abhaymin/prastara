@@ -18,6 +18,35 @@ const store = {
 };
 
 // ------------------------------------------------------------------ toasts
+// "tell me when something finishes": a system notification while the tab is in the background (opt-in, kept in
+// this browser), a toast while it is in view
+function notifyDone(title, text, go) {
+  if (!document.hidden) { toast("success", title, text, 6000); return; }
+  let on = false;
+  try { on = localStorage.getItem("notify") === "on"; } catch (e) { /* storage off: no notifications */ }
+  if (!on || !("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const n = new Notification(title, {body: text, tag: title, icon: "web/favicon.svg"});
+    n.onclick = () => { window.focus(); if (go) go(); n.close(); };
+  } catch (e) { /* the browser refused */ }
+}
+function notifyButton() {
+  const b = $("notify-btn");
+  if (!b) return;
+  let on = false;
+  try { on = localStorage.getItem("notify") === "on"; } catch (e) { /* off */ }
+  // browsers allow notifications only on a secure page: the HTTPS address, or this PC's own localhost
+  if (!window.isSecureContext) {
+    b.textContent = "Needs the HTTPS address";
+    b.disabled = true;
+    $("notify-hint").textContent = "Browsers show notifications only on a secure page: open Prastara at its https:// address (Settings › Secure connection), then turn this on.";
+    return;
+  }
+  const can = "Notification" in window, denied = can && Notification.permission === "denied";
+  b.setAttribute("aria-pressed", String(on && can && Notification.permission === "granted"));
+  b.textContent = !can ? "Not available" : denied ? "Blocked by the browser" : b.getAttribute("aria-pressed") === "true" ? "On · turn off" : "Turn on";
+  b.disabled = !can || denied;
+}
 function toast(kind, title, text = "", ms = 3500, action = null) {
   const names = {info: "info", success: "check", warn: "warning", error: "error"};
   const el = document.createElement("div");
@@ -81,9 +110,9 @@ function refreshMedia() {
   try { if (health.image_generation) loadMediaModels(); } catch (e) { /* still starting */ }
 }
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"].includes(name) ? name : "chat";
+  tab = ["chat", "images", "monitor", "workshop", "vani", "computer", "browser", "skills", "settings", "calls"].includes(name) ? name : "chat";
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "workshop", "computer", "browser", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["chat", "images", "monitor", "workshop", "vani", "computer", "browser", "skills", "settings", "calls"]) $(`view-${v}`).hidden = v !== tab;
   // after app.js has finished loading (the Computer code is further down the file)
   queueMicrotask(() => { if (tab === "computer") { vmShow(); cvConnect(); } else { cvDisconnect(); vmShow(); } });
   if (tab === "images") { $("img-prompt").focus(); refreshMedia(); }
@@ -93,6 +122,8 @@ function showTab(name) {
   if (tab === "calls") refreshCalls();
   if (tab === "workshop") loadWorkshop();
   if (window.browserTab) window.browserTab(tab === "browser");
+  if (window.vaniTab) window.vaniTab(tab === "vani");
+  if (window.skillsTab) window.skillsTab(tab === "skills");
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -179,6 +210,8 @@ const live = (() => {
         ready = true; refused = false; tries = 0; allowed = m.topics || [];
         show();
         for (const t of topics.keys()) subscribe(t);
+      } else if (typeof m.type === "string" && m.type.startsWith("talk.")) {
+        for (const f of handlers["#talk"] || []) { try { f(m); } catch (e) { console.error(e); } }
       } else if (m.type === "update") {
         got.add(m.topic);
         for (const f of handlers[m.topic] || []) { try { f(m.data, m); } catch (e) { console.error(e); } }
@@ -218,6 +251,9 @@ const live = (() => {
       p.cancel = () => { sendNow({type: "cancel", id}); };
       return p;
     },
+    // Vani Talk (vani.js): its messages out, and the talk.* messages in
+    send(o) { return !!sendNow(o); },
+    onTalk(fn) { (handlers["#talk"] = handlers["#talk"] || []).push(fn); },
     // the key changed (Settings): connect again with it
     reconnect() { if (ws) { const w = ws; dropped(w, 1000); w.close(); } tries = 0; refused = false; show(); clearTimeout(timer); connect(); },
   };
@@ -266,6 +302,15 @@ async function loadHealth() {
   }
 }
 
+// a model whose replies usually take over two minutes is labelled with that time in the model list
+let replyTime = {};
+const slowLabel = (id) => replyTime[id] >= 120 ? ` · slow: replies take ~${wsDur(replyTime[id]).replace(/ \d+ s$/, "")}` : "";
+function slowNote() {
+  const id = $("model-select").value, t = replyTime[id], el = $("slow-note");
+  el.hidden = !(t >= 120);
+  if (!el.hidden) el.textContent = `Replies on this model usually take ~${wsDur(t).replace(/ \d+ s$/, "")} here (it runs on a slow engine path). ` +
+    "Most of that is reading the prompt: turning off web, browser and tool instructions makes it much shorter.";
+}
 // The installed models (GET api/models).  The list is shown when there is more than one to choose from; choosing
 // one switches the server to it, which stops the model in memory first and starts a new chat.
 async function loadModels() {
@@ -275,6 +320,12 @@ async function loadModels() {
     const r = await fetch("api/models", {headers: headers()});
     if (r.ok) models = (await r.json()).models || [];
   } catch (e) { return; }
+  // how long a reply usually takes on each model (the queue's learnt chat times): a slow one says so in the list
+  try {
+    const q = await fetch("api/queue", {headers: headers()});
+    if (q.ok) replyTime = Object.fromEntries(Object.entries((await q.json()).learnt_s || {})
+      .filter(([k]) => k.startsWith("chat:")).map(([k, v]) => [k.slice(5), v]));
+  } catch (e) { /* no times: no labels */ }
   // nothing loaded (a media job stopped it): the server's default, which a request loads; never the first in the list,
   // which a chat would load by name (it loaded the Rust CPU edition of the default model on 2026-11-09)
   // the owner's remote models and mixes (when the server has them on), grouped by provider after the local ones
@@ -287,12 +338,13 @@ async function loadModels() {
   sel.innerHTML = models.map((m) =>
     `<option value="${esc(m.id)}"${!remoteModel && pick && m.id === pick.id ? " selected" : ""}${m.status === "unavailable" ? " disabled" : ""}>` +
     `${esc(m.display_name && m.display_name !== m.id ? `${m.display_name} (${m.id})` : m.id)}` +
-    `${m.status === "unavailable" ? " - unavailable" : ""}</option>`).join("") +
+    `${m.status === "unavailable" ? " - unavailable" : ""}${slowLabel(m.id)}</option>`).join("") +
     Object.entries(groups).map(([g, list]) => `<optgroup label="${esc(g)}">` + list.map((m) =>
       `<option value="${esc(m.id)}" data-remote="1"${m.id === remoteModel ? " selected" : ""}>${esc(m.id)}</option>`).join("") + `</optgroup>`).join("");
   sel.hidden = models.length + far.length < 2;
   sel.dataset.current = (models.find((m) => m.current) || {}).id || "";
   installed = models;
+  slowNote();
   if (!$("gpus-line").dataset.loaded) { $("gpus-line").dataset.loaded = "1"; loadGpus(); }
   renderModels();
   // a tune started elsewhere (the API, another tab) is followed too
@@ -344,8 +396,10 @@ function renderModels() {
                        : `Tuned ${new Date(t.at * 1000).toLocaleDateString()}: no setting gained 3% (${t.baseline.decode_tok_s} tok/s), the run config is used`) : "";
     const tuneBtns = (job ? "" : `<button class="st-btn st-btn--secondary" data-tune="${esc(m.id)}" title="Try the engine's speed settings on this PC (about 10-20 minutes; chats wait meanwhile). The run config is never changed.">${t ? "Tune again" : "Tune"}</button>`) +
       (t && !job && (t.enabled || t.gain >= 1.03) ? `<button class="st-btn st-btn--secondary" data-tuned="${esc(m.id)}" data-on="${t.enabled ? "0" : "1"}">${t.enabled ? "Use the run config" : "Use the tuned settings"}</button>` : "");
+    // pictures: a switch when the model has a picture encoder (its mmproj), on by default (POST .../vision)
+    const visBtn = m.vision_available ? `<button class="st-btn st-btn--secondary" data-vision="${esc(m.id)}" data-on="${m.vision_on ? "0" : "1"}" aria-pressed="${m.vision_on ? "true" : "false"}" title="${m.vision_on ? "Pictures, video and PDF pages are read; switch off to load it as text only" : "This model has a picture encoder: switch on to read pictures, video and PDF pages"}">Vision: ${m.vision_on ? "on" : "off"}</button>` : "";
     return `<div class="model-row"><div class="model-row__name"><b>${esc(m.display_name || m.id)}</b><span>${esc(m.id)} · ${esc(facts)}</span>` +
-      (tunedLine ? `<span class="muted">${esc(tunedLine)}</span>` : "") + `</div>` + upd + tuneBtns +
+      (tunedLine ? `<span class="muted">${esc(tunedLine)}</span>` : "") + `</div>` + upd + visBtn + tuneBtns +
       `<span class="st-badge ${m.current ? "st-badge--generating" : ""}">${m.current ? "Loaded" : "Available"}</span>` +
       (m.current ? `<button class="st-btn st-btn--secondary" data-unload>Unload</button>`
                  : `<button class="st-btn st-btn--primary" data-load="${esc(m.id)}">Load</button>`) +
@@ -931,6 +985,29 @@ $("models-list").addEventListener("click", async (e) => {
     } catch (err) { toast("error", "Not changed", String(err.message || err), 8000); }
     return;
   }
+  const vis = e.target.closest("[data-vision]");
+  if (vis) {
+    const id = vis.dataset.vision, on = vis.dataset.on === "1";
+    vis.disabled = true;
+    try {
+      const r = await fetch(`api/models/${encodeURIComponent(id)}/vision`, {method: "POST", headers: headers(true), body: JSON.stringify({on})});
+      const j = await r.json();
+      if (!r.ok) throw new Error((j.error || {}).message || `HTTP ${r.status}`);
+      if (j.reload) {
+        // the loaded model: started again so the change applies now
+        if (running.size) toast("info", on ? "Vision on" : "Vision off", "From the model's next load (answers are still being written).");
+        else {
+          toast("info", on ? "Vision on" : "Vision off", "Loading the model again with it…", 8000);
+          await fetch("api/models/unload", {method: "POST", headers: headers(true), body: "{}"});
+          const l = await fetch("api/models/load", {method: "POST", headers: headers(true), body: JSON.stringify({model: id})});
+          if (!l.ok) throw new Error(((await l.json()).error || {}).message || `HTTP ${l.status}`);
+          toast("success", on ? "Vision on" : "Vision off", `${id} is loaded again.`);
+        }
+      } else toast("info", on ? "Vision on" : "Vision off", "Used when the model loads.");
+    } catch (err) { toast("error", "Not changed", String(err.message || err), 8000); }
+    loadModels(); loadHealth();
+    return;
+  }
   const rm = e.target.closest("[data-remove]");
   if (rm) {
     const id = rm.dataset.remove;
@@ -962,6 +1039,7 @@ $("models-list").addEventListener("click", async (e) => {
     loadModels(); loadHealth();
   }
 });
+$("model-select").addEventListener("change", slowNote);
 $("model-select").onchange = async () => {
   const sel = $("model-select"), name = sel.value, before = sel.dataset.current;
   if (running.size) { toast("warn", "Still writing", "Stop the answers first."); sel.value = remoteModel || before; return; }
@@ -1016,7 +1094,8 @@ $("metrics").innerHTML = METRICS.map((m) => `
 
 function spark(id, values, max) {
   const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
+  const raw = (values || []).map((x) => (x == null ? 0 : x));
+  const v = raw.map((x, i) => (raw[Math.max(0, i - 1)] + x + raw[Math.min(raw.length - 1, i + 1)]) / 3);
   if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
   const top = Math.max(max || 0, ...v, 1);
   const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
@@ -1124,6 +1203,24 @@ function mediaLabel(kind) {
 // speech counts its parts (sentences); images and video their steps
 const mediaUnit = (kind) => /speech|translation/.test(kind || "") ? "part" : "step";
 
+// prompt reading: the rate (the engine's mean, else what was read over the time so far) and the time left
+function promptEta(live) {
+  if (!live || live.state !== "reading" || !live.prompt_total) return null;
+  const rate = live.prefill_tok_s_mean || (live.elapsed_s ? live.prompt_read / live.elapsed_s : 0);
+  if (!rate) return null;
+  return {rate, left: Math.max(0, (live.prompt_total - live.prompt_read) / rate)};
+}
+// how the loaded model runs, in plain words, and why that is slow when it is (from the engine's INFO line)
+function enginePath(eng) {
+  if (!eng || !eng.version) return "";
+  const gpus = eng.devices ? String(eng.devices).split(",").filter(Boolean).length : 0;
+  if (eng.version !== "am2strata-hybrid") return `${eng.version}`;
+  if (eng.graph) return `Rust engine, the fused GPU path${gpus ? ` on ${gpus} GPU${gpus > 1 ? "s" : ""}` : ""}`;
+  const why = eng.loop || /loop/.test(eng.arch || "") ? "the fast GPU path doesn't run looped models yet"
+    : /qwen4exp/.test(eng.arch || "") ? "the fast GPU path doesn't run this model's hyper-connections yet"
+    : /moe|inkling/.test(eng.arch || "") ? "the fast GPU path doesn't run mixture-of-experts models yet" : "";
+  return gpus ? `Rust engine, one matrix at a time on ${gpus} GPU${gpus > 1 ? "s" : ""}${why ? ` (${why})` : ""}` : "Rust engine on the CPU";
+}
 function render(m) {
   if (m.version && $("brand-ver").textContent !== `v${m.version}`) $("brand-ver").textContent = `v${m.version}`;
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
@@ -1131,7 +1228,8 @@ function render(m) {
   // the header pill
   if (live.state === "reading") {
     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
-    setPill("reading", pct != null ? `Reading prompt · ${pct}%` : "Reading prompt");
+    const eta = promptEta(live);
+    setPill("reading", pct != null ? `Reading prompt · ${pct}%${eta && eta.left > 20 ? ` · ~${wsDur(eta.left)}` : ""}` : "Reading prompt");
   } else if (live.state === "generating") {
     setPill("generating", `Generating · ${fmt(live.tok_s, 1)} tok/s`);
   } else if (live.state === "media") {
@@ -1153,17 +1251,45 @@ function render(m) {
 
 // Recent requests' top rows: what runs now and what waits (each chat waiting in the queue gets its own row), and the
 // requests a cluster worker is answering now, so a second chat is visible while the first one, or a media job, runs
+// what each queue kind is, in plain words (the Monitor's rows show it on hover)
+const QUEUE_KINDS = {chat: "a chat request", optimise: "tuning a model's run settings (Settings › Models › Tune)",
+  switch: "loading another model", unload: "unloading the model", media: "a media job on the GPU", remove: "removing a model",
+  clear: "clearing saved prompt snapshots"};
+// when a waiting job starts: while a prompt is read, from the time left on it (the queue's own estimate learns
+// only from finished jobs, so it says "2 s" for a 20-minute read), plus what the queue counts for the jobs ahead
+function queueStarts(q, w) {
+  const eta = promptEta(lastMetrics?.live), first = (q.waiting || [])[0];
+  if (eta && first && first.eta_s != null && w.eta_s != null) return eta.left + Math.max(0, w.eta_s - first.eta_s);
+  return w.eta_s;
+}
+async function queueCancel(id, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(`api/queue/${id}/cancel`, {method: "POST", headers: headers(true), body: "{}"});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
+    toast("success", j.cancelled === "running" ? "Stopped" : "Cancelled", j.cancelled === "running" ? "the request ends with what it has" : "it left the queue");
+  } catch (e) { toast("error", "Could not cancel", e.message); if (btn) btn.disabled = false; }
+}
+document.addEventListener("click", (e) => { const b = e.target.closest("[data-q-cancel]"); if (b) queueCancel(b.dataset.qCancel, b); });
 function renderNow(q, remote) {
   q = q || {};
   const label = (x) => x.label || (x.kind === "chat" ? "a chat" : x.kind ? `a ${x.kind} job` : "a request");
   const need = (n) => !n ? "" : n === "gpu" ? "the GPU" : n === "any" ? "" : n.text_model || "";
   const rows = [];
-  if (q.running) rows.push(`<tr><td class="muted">now</td><td><span class="st-badge st-badge--generating">Running</span> <span class="st-badge st-badge--reading">${esc(q.running.kind || "")}</span></td>
-    <td class="req-model" title="${esc(label(q.running))}">${esc(label(q.running))}</td><td colspan="6" class="muted">${esc(need(q.running.need))}</td><td class="num">${fmt(q.running.running_s)} s</td></tr>`);
+  const cancel = (x, word) => x.kind === "chat" || word === "Cancel" ? ` <button class="st-btn st-btn--secondary req-cancel" data-q-cancel="${esc(x.id)}">${word}</button>` : "";
+  if (q.running) {
+    const lv = lastMetrics?.live, eta = promptEta(lv);
+    const doing = lv && lv.state === "reading" && lv.prompt_total
+      ? `prompt ${fmt(lv.prompt_read)} of ${fmt(lv.prompt_total)}${eta ? ` · about ${wsDur(eta.left)} left` : ""}`
+      : lv && lv.state === "generating" ? `writing · ${fmt(lv.generated)} tokens at ${fmt(lv.tok_s, 1)} tok/s` : need(q.running.need);
+    rows.push(`<tr><td class="muted">now</td><td><span class="st-badge st-badge--generating">Running</span> <span class="st-badge st-badge--reading" title="${esc(QUEUE_KINDS[q.running.kind] || "")}">${esc(q.running.kind || "")}</span></td>
+    <td class="req-model" title="${esc(label(q.running))}">${esc(label(q.running))}</td><td colspan="6" class="muted">${esc(doing)}${cancel(q.running, "Stop")}</td><td class="num">${fmt(q.running.running_s)} s</td></tr>`);
+  }
   for (const r of Array.isArray(remote) ? remote : []) rows.push(`<tr><td class="muted">now</td><td><span class="st-badge st-badge--generating">Running</span></td>
     <td class="req-model">${esc(r.model || "–")} <span class="st-badge st-badge--reading">${esc(r.machine || "")}</span></td><td colspan="6" class="muted">answered by ${esc(r.machine || "a worker")}</td><td class="num">${fmt(r.elapsed_s)} s</td></tr>`);
-  for (const w of Array.isArray(q.waiting) ? q.waiting : []) rows.push(`<tr><td class="muted">#${esc(w.position)}</td><td><span class="st-badge st-badge--queued">Waiting</span> <span class="st-badge st-badge--reading">${esc(w.kind || "")}</span></td>
-    <td class="req-model" title="${esc(label(w))}">${esc(label(w))}</td><td colspan="6" class="muted">${esc([w.client, need(w.need) && `needs ${need(w.need)}`, w.eta_s != null ? `about ${fmt(w.eta_s)} s to go` : ""].filter(Boolean).join(" · "))}</td><td class="num">${fmt(w.waiting_s)} s</td></tr>`);
+  for (const w of Array.isArray(q.waiting) ? q.waiting : []) rows.push(`<tr><td class="muted">#${esc(w.position)}</td><td><span class="st-badge st-badge--queued">Waiting</span> <span class="st-badge st-badge--reading" title="${esc(QUEUE_KINDS[w.kind] || "")}">${esc(w.kind || "")}</span></td>
+    <td class="req-model" title="${esc(label(w))}">${esc(label(w))}</td><td colspan="6" class="muted">${esc([w.client, need(w.need) && `needs ${need(w.need)}`, queueStarts(q, w) != null ? `starts in ~${wsDur(queueStarts(q, w))}` : ""].filter(Boolean).join(" · "))}${cancel(w, "Cancel")}</td><td class="num">${fmt(w.waiting_s)} s</td></tr>`);
   $("req-now").innerHTML = rows.join("");
 }
 
@@ -1242,10 +1368,32 @@ async function renderMachines(live, hw, remote) {
   }).join("");
 }
 
+// "Turn off tools for this model" in the Why it is slow line (its HTML is redrawn with each update)
+$("state-why").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-lean]");
+  if (!b || !b.dataset.lean) return;
+  setLean(b.dataset.lean, true);
+  b.replaceWith(document.createTextNode("Tools are off for this model's chats from the next message (Chat settings turns them back on)."));
+  toast("success", "Tools off for this model", "Its next chats carry no web, browser, MCP, memory or media instructions.");
+});
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, rp) {
   // model state
   const on = live.queued > 0 ? "queued" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", b.dataset.s === on || b.dataset.s === live.state);
+  // why it is slow: shown while a prompt is read slowly or a reply is written slowly, with the engine's path
+  {
+    const why = $("state-why"), path = enginePath(eng), eta = promptEta(live);
+    const slow = (eta && eta.rate < 50) || (live.state === "generating" && live.tok_s && live.tok_s < 15);
+    why.hidden = !(slow && path);
+    if (!why.hidden) {
+      const key = health.model || "";
+      why.innerHTML = `<b>Why it is slow:</b> ${esc(path)}.` + (eta && live.prompt_total > 2000
+        ? (isLean(key) ? ` The prompt is ${fmt(live.prompt_total)} tokens, with this model's tools already off in this browser.`
+          : ` The prompt is ${fmt(live.prompt_total)} tokens, mostly web, browser and tool instructions.
+             <button class="st-btn st-btn--secondary state-why-act" type="button" data-lean="${esc(key)}">Turn off tools for this model</button>`)
+        : "");
+    }
+  }
   const prog = $("state-progress");
   let label = "Waiting for a request", detail = "", pct = 0;
   if (live.state === "reading") {
@@ -1253,7 +1401,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, rp) {
     prog.dataset.tone = "info";
     if (live.prompt_total) {
       pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
+      const eta = promptEta(live);
+      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%` +
+               (eta ? ` · ${fmt(eta.rate, 1)} tok/s · about ${wsDur(eta.left)} left` : "");
     } else {
       detail = `${fmt(live.prompt_tokens)} tokens`;
     }
@@ -1289,20 +1439,23 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, rp) {
               `${now ? "Now" : "Last"}: ${mediaLabel(media.kind).toLowerCase()}`);
     setMetric("prefill", media.seed == null ? null : String(media.seed), "", now ? "Seed now" : "Seed of the last one");
   } else {
-    const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
+    // both numbers from one time: the request running now (writing has not started while it reads), else the last one
+    const busy = live.state === "reading" || live.state === "generating";
+    const speed = busy ? (live.state === "generating" ? live.tok_s : null) : last ? last.decode_tok_s : null;
     setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-              live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
-    const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+              busy ? (live.state === "generating" ? "Writing now" : "Writing: after the prompt") : last ? "Writing, last request" : "Writing");
+    const prefill = busy ? live.prefill_tok_s_mean
                   : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
-    setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-              live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : last ? "Prefill last request" : "Prefill");
+    setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s", busy ? "Reading now" : last ? "Reading, last request" : "Reading");
   }
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
   const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
-  setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
+  // two cards: both values as the headline (an average hid an idle card beside a busy one)
+  const pair = (f) => (hw.gpus || []).length === 2 && hw.gpus.every((g) => f(g) != null) ? hw.gpus.map((g) => fmt(f(g))).join(" · ") : null;
+  setMetric("gpu", pair((g) => g.util) ?? (hw.gpu_util == null ? null : fmt(hw.gpu_util)), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
   spark("sp-gpu", h.gpu_util, 100);
   setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
@@ -1312,7 +1465,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, rp) {
   setMetric("ram", hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB",
             hw.ram_total ? `${fmt((100 * hw.ram_used) / hw.ram_total)}% used · ${gb(hw.ram_total - hw.ram_used)} GB free` : "");
   spark("sp-ram", h.ram_used, hw.ram_total);
-  setMetric("temp", hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C",
+  setMetric("temp", pair((g) => g.temp) ?? (hw.gpu_temp == null ? null : fmt(hw.gpu_temp)), "°C",
             multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : "");
   spark("sp-temp", h.gpu_temp, 90);
   setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W", hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : "");
@@ -1934,6 +2087,142 @@ const running = new Map();
 let busy = null;                      // the current chat's entry of `running`, or null
 const isStreaming = (m) => [...running.values()].some((b) => b.msg === m);
 function syncBusy() { busy = running.get(current) || null; setBusy(!!busy); }
+
+// ------------------------------------------------------------------ "/" skills
+// Typing "/" at the start of a message lists the server's skills (the Skills tab's list); "/name" before the text
+// attaches that skill and is taken off the text when it is sent. A skill attached once stays for the rest of the chat:
+// each request carries every skill its user messages named (strata_skills). "/name" with nothing else loads it for
+// the next message.
+let skillCatalog = null;              // the server's skills, fetched on the first "/"
+let pendingSkills = [];               // loaded by a "/name" alone, for the next message
+const slashMenu = {open: false, items: [], sel: 0, start: 0};
+async function skillList() {
+  if (skillCatalog) return skillCatalog;
+  try {
+    const r = await fetch("api/skills", {headers: headers()});
+    if (!r.ok) return [];             // not kept: the next "/" asks again (a key added meanwhile)
+    skillCatalog = ((await r.json()).skills || []).map((s) => ({name: s.name, title: s.title || s.name, summary: s.summary || ""}));
+  } catch (e) { return []; }
+  return skillCatalog;
+}
+// the leading "/name" tokens of a message, as known skills, and the text after them; an unknown "/word" ends them
+function takeSkills(text) {
+  const names = [];
+  let rest = text;
+  for (;;) {
+    const m = /^\/([\w-]+)(?:\s+|$)/.exec(rest);
+    const s = m && (skillCatalog || []).find((x) => x.name === m[1].toLowerCase());
+    if (!s) break;
+    if (!names.includes(s.name)) names.push(s.name);
+    rest = rest.slice(m[0].length);
+  }
+  return {names, rest: rest.trim()};
+}
+// every skill this chat's user messages attached, up to the answer asked for now (as apiMessages)
+function chatSkills() {
+  const end = busy && busy.cutoff != null ? busy.cutoff + 1 : messages.length;
+  const out = [];
+  for (let k = 0; k < end; k++) for (const s of messages[k].skills || []) if (!out.includes(s)) out.push(s);
+  return out;
+}
+function renderSkillChips() {
+  const box = $("skill-chips");
+  if (!box) return;
+  const inChat = chatSkills().filter((s) => !pendingSkills.includes(s));
+  box.innerHTML = "";
+  box.hidden = !inChat.length && !pendingSkills.length;
+  for (const s of inChat) {
+    const c = document.createElement("span");
+    c.className = "chip chip--skill";
+    c.title = "Attached earlier in this chat: every answer here follows it";
+    c.textContent = `/${s}`;
+    box.appendChild(c);
+  }
+  for (const s of pendingSkills) {
+    const c = document.createElement("span");
+    c.className = "chip chip--skill chip--pending";
+    c.title = "Loaded for your next message";
+    c.append(`/${s}`);
+    const x = document.createElement("button");
+    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", `Remove the ${s} skill`);
+    x.innerHTML = icon("close", "st-icon st-icon--sm");
+    x.onclick = () => { pendingSkills = pendingSkills.filter((n) => n !== s); renderSkillChips(); $("input").focus(); };
+    c.appendChild(x);
+    box.appendChild(c);
+  }
+}
+// the "/word" being typed: only "/name " tokens may come before it, and the caret is at its end
+function slashToken() {
+  const t = $("input");
+  if (t.selectionStart !== t.selectionEnd) return null;
+  const m = /^(\s*(?:\/[\w-]+\s+)*)\/([\w-]*)$/.exec(t.value.slice(0, t.selectionStart));
+  return m ? {start: m[1].length, query: m[2].toLowerCase()} : null;
+}
+function closeSlash() {
+  slashMenu.open = false;
+  $("slash-menu").hidden = true;
+  $("input").removeAttribute("aria-activedescendant");
+  $("input").setAttribute("aria-expanded", "false");
+}
+function drawSlashMenu() {
+  const box = $("slash-menu");
+  if (!slashMenu.items.length) {
+    box.innerHTML = `<div class="slash-empty">No skill matches. The Skills tab lists them all.</div>`;
+    $("input").removeAttribute("aria-activedescendant");
+  } else {
+    box.innerHTML = slashMenu.items.map((s, k) => `<div class="slash-item" role="option" id="slash-${k}" data-k="${k}" aria-selected="${k === slashMenu.sel}">` +
+      `<b>/${esc(s.name)}</b><small>${esc(s.summary)}</small></div>`).join("");
+    for (const d of box.querySelectorAll(".slash-item")) {
+      d.onmousedown = (e) => { e.preventDefault(); pickSlash(+d.dataset.k); };   // keeps the textarea's focus
+    }
+    $("input").setAttribute("aria-activedescendant", `slash-${slashMenu.sel}`);
+    const on = box.querySelector('[aria-selected="true"]');
+    if (on) on.scrollIntoView({block: "nearest"});
+  }
+  box.hidden = false;
+  slashMenu.open = true;
+  $("input").setAttribute("aria-expanded", "true");
+}
+async function updateSlash() {
+  const tok = slashToken();
+  if (!tok) { closeSlash(); return; }
+  const list = await skillList();
+  const now = slashToken();
+  if (!now || now.query !== tok.query) return;           // typed on while the list was fetched
+  if (!list.length) { closeSlash(); return; }
+  const q = tok.query;
+  const hit = (s) => !q || s.name.includes(q) || s.title.toLowerCase().includes(q);
+  slashMenu.items = list.filter(hit).sort((a, b) => Number(b.name.startsWith(q)) - Number(a.name.startsWith(q)));
+  slashMenu.sel = 0;
+  slashMenu.start = tok.start;
+  drawSlashMenu();
+}
+function pickSlash(k) {
+  const s = slashMenu.items[k];
+  if (!s) return;
+  const t = $("input"), c = t.selectionStart;
+  const after = t.value.slice(c).replace(/^[\w-]*\s*/, "");   // the rest of a word the caret was inside
+  const head = t.value.slice(0, slashMenu.start) + `/${s.name} `;
+  t.value = head + after;
+  t.selectionStart = t.selectionEnd = head.length;
+  closeSlash();
+  autosize();
+  t.focus();
+}
+// the menu's keys; true when the key was the menu's
+function slashKey(e) {
+  if (!slashMenu.open) return false;
+  const n = slashMenu.items.length;
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+    e.preventDefault();
+    slashMenu.sel = (slashMenu.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+    drawSlashMenu();
+    return true;
+  }
+  if (((e.key === "Enter" && !e.shiftKey && !e.isComposing) || e.key === "Tab") && n) { e.preventDefault(); pickSlash(slashMenu.sel); return true; }
+  if (e.key === "Escape") { e.preventDefault(); closeSlash(); return true; }
+  return false;
+}
 // a chat is actively driving the computer or browser; the floating pill offers to stop it (reuses busy's controller)
 let usingComputer = false, usingBrowser = false;
 function updateUsePill() {
@@ -1974,8 +2263,20 @@ function saveChat() {
   store.set("current-chat", current);
   renderChatList();
 }
+// Vani Talk's way into the chat on screen: the history it continues, and its turns added as messages
+window.chatBridge = {
+  history(max = 20) {
+    return messages.filter((m) => (m.role === "user" || m.role === "assistant") && (m.text || "").trim())
+      .slice(-max).map((m) => ({role: m.role, content: m.text}));
+  },
+  append(role, text, extra = {}) {
+    messages.push({role, text, time: Date.now(), ...extra});
+    saveChat();
+    renderChat();
+  },
+};
 function newChat() {
-  messages = []; current = null; attachments = []; renderAttachments();
+  messages = []; current = null; attachments = []; pendingSkills = []; renderAttachments();
   store.set("current-chat", null);
   syncBusy(); clearUsing();
   renderChat(); renderChatList(); openChats(false);
@@ -1984,7 +2285,7 @@ function newChat() {
 function openChat(id) {
   const c = chats.find((x) => x.id === id);
   if (!c) return;
-  current = id; messages = c.messages; store.set("current-chat", id);
+  current = id; messages = c.messages; pendingSkills = []; store.set("current-chat", id);
   syncBusy();
   renderChat(); renderChatList(); openChats(false);
 }
@@ -2048,6 +2349,18 @@ function msgEl(m, i) {
   el.className = `st-msg st-msg--${m.role}`;
   el.dataset.i = i;
   if (m.role === "user") {
+    if (m.skills && m.skills.length) {          // the "/name" skills this message attached
+      const wrap = document.createElement("div");
+      wrap.className = "msg-skills";
+      for (const s of m.skills) {
+        const c = document.createElement("span");
+        c.className = "chip chip--skill";
+        c.title = "A skill this message attached; it stays for the rest of the chat";
+        c.textContent = `/${s}`;
+        wrap.appendChild(c);
+      }
+      el.appendChild(wrap);
+    }
     if (m.files && m.files.length) {
       const wrap = document.createElement("div");
       wrap.className = "msg-images";
@@ -2304,6 +2617,7 @@ function updateAssistant(el, m, streaming) {
   if (cnt) cnt.textContent = n > 1 ? `${idx + 1}/${n}` : "";
 }
 function renderChat() {
+  renderSkillChips();
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
@@ -2424,11 +2738,30 @@ function setBusy(on) {
 }
 
 async function send() {
-  const text = $("input").value.trim();
+  closeSlash();
+  let text = $("input").value.trim();
   if ((!text && !attachments.length) || running.has(current)) return;
+  // leading "/name" skills: taken off the text and attached to this message (and so to the rest of the chat)
+  if (text.startsWith("/")) await skillList();
+  const took = takeSkills(text);
+  text = took.rest;
+  if (!text && !attachments.length) {            // "/name" alone: loaded for the next message
+    if (took.names.length) {
+      for (const n of took.names) if (!pendingSkills.includes(n)) pendingSkills.push(n);
+      $("input").value = "";
+      autosize();
+      renderSkillChips();
+      toast("info", took.names.length > 1 ? "Skills loaded" : "Skill loaded", `${took.names.join(", ")}: from your next message on, for the rest of this chat.`);
+    }
+    return;
+  }
+  const skills = [...pendingSkills];
+  for (const n of took.names) if (!skills.includes(n)) skills.push(n);
   messages.push({role: "user", text, images: attachments.filter((a) => a.kind === "image"),
                  files: attachments.filter((a) => a.kind === "file"),
-                 media: attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now()});
+                 media: attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now(),
+                 ...(skills.length ? {skills} : {})});
+  pendingSkills = [];
   attachments = [];
   renderAttachments();
   $("input").value = "";
@@ -2452,6 +2785,9 @@ async function send() {
    }
    running.delete(chatId);
    syncBusy();
+   if (!m.error && !m.stopped && Date.now() - m.time > 60000) {
+     notifyDone("Your reply is ready", `after ${wsDur((Date.now() - m.time) / 1000)}: ${(m.text || "").slice(0, 80)}`, () => showTab("chat"));
+   }
    if (chatId === current) clearUsing();   // the answer is done - hide the pill even if it was driving the computer or browser
   updateAssistant(el, m, false);
   saveChat();
@@ -2628,6 +2964,17 @@ async function streamLive(body, st, signal) {
   return true;
 }
 
+// Models whose chats carry no tool instructions (web, browser, MCP, memory, media), chosen per model in this browser:
+// on a model that reads prompts slowly those instructions are most of the prompt. Attached "/name" skills still go.
+const chatModelKey = () => remoteModel || health.model || "";
+function isLean(key = chatModelKey()) { return !!(key && store.get("lean-models", {})[key]); }
+function setLean(key, on) {
+  if (!key) return;
+  const m = {...store.get("lean-models", {})};
+  if (on) m[key] = true; else delete m[key];
+  store.set("lean-models", m);
+}
+
 // The request and its stream into answer `m` (shared by send and regenerate). A Stop returns normally with m.stopped
 // set (the partial answer is kept); any other failure is thrown.
 async function streamInto(m, el, signal) {
@@ -2643,14 +2990,17 @@ async function streamInto(m, el, signal) {
   // how many tool rounds (searches, pages, tools) the model may take for one answer (the server's default is 100)
   if (settings.rounds) body.strata_max_rounds = Math.min(500, Math.max(1, +settings.rounds));
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
-  if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
-  if (settings.web === true) body.strata_web = true;                         // web_search / fetch_url, run by this server
-  if (settings.browser === true) {
+  const lean = isLean();                                                      // Tools for this model: off
+  if (!lean && settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
+  const skills = chatSkills();
+  if (skills.length) body.strata_skills = skills;                            // "/name" skills attached in this chat
+  if (!lean && settings.web === true) body.strata_web = true;                         // web_search / fetch_url, run by this server
+  if (!lean && settings.browser === true) {
     let t = ""; try { t = localStorage.getItem("am2-browser-chat-target") || ""; } catch (e) { /* storage off */ }
     body.strata_browser = t || true;
   }                 // a browser on the server (computer use)
-  if (store.get("memory-web", true)) body.strata_memory = true;              // Settings > Memory
-  if (store.get("media-chat", true) && (media.models || []).some((x) => x.downloaded && x.kind !== "3d")) body.strata_media = true;  // Settings > Models
+  if (!lean && store.get("memory-web", true)) body.strata_memory = true;              // Settings > Memory
+  if (!lean && store.get("media-chat", true) && (media.models || []).some((x) => x.downloaded && x.kind !== "3d")) body.strata_media = true;  // Settings > Models
 
   const st = chatStream(m, el);
   try {
@@ -2694,10 +3044,13 @@ function stopChat() { const b = running.get(current); if (b) b.controller.abort(
 $("stop-btn").onclick = stopChat;
 $("use-pill-stop").onclick = stopChat;
 $("input").addEventListener("keydown", (e) => {
+  if (slashKey(e)) return;
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.4)}px`; }
-$("input").addEventListener("input", autosize);
+$("input").addEventListener("input", () => { autosize(); updateSlash(); });
+$("input").addEventListener("click", () => { if (slashMenu.open || $("input").value.startsWith("/")) updateSlash(); });
+$("input").addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== $("input")) closeSlash(); }, 120));
 
 $("new-btn").onclick = () => { if (newChat()) $("input").focus(); };
 $("export-btn").onclick = () => {
@@ -2876,6 +3229,8 @@ function loadDrawer(s = settings) {
   $("s-mcp").setAttribute("aria-checked", String(s.mcp !== false));
   $("s-web").setAttribute("aria-checked", String(s.web === true));
   $("s-browser").setAttribute("aria-checked", String(s.browser === true));
+  $("s-lean").setAttribute("aria-checked", String(!isLean()));
+  $("lean-model-name").textContent = chatModelKey() || "this model";
   $("s-flows").setAttribute("aria-checked", String(s.flows !== false));
   $("s-share").setAttribute("aria-checked", String(sharedOn));
   outputs();
@@ -2929,6 +3284,7 @@ $("s-esp").onclick = () => $("s-esp").setAttribute("aria-checked", String($("s-e
 $("s-mcp").onclick = () => $("s-mcp").setAttribute("aria-checked", String($("s-mcp").getAttribute("aria-checked") !== "true"));
 $("s-web").onclick = () => $("s-web").setAttribute("aria-checked", String($("s-web").getAttribute("aria-checked") !== "true"));
 $("s-browser").onclick = () => $("s-browser").setAttribute("aria-checked", String($("s-browser").getAttribute("aria-checked") !== "true"));
+$("s-lean").onclick = () => $("s-lean").setAttribute("aria-checked", String($("s-lean").getAttribute("aria-checked") !== "true"));
 $("s-flows").onclick = () => $("s-flows").setAttribute("aria-checked", String($("s-flows").getAttribute("aria-checked") !== "true"));
 $("s-share").onclick = () => $("s-share").setAttribute("aria-checked", String($("s-share").getAttribute("aria-checked") !== "true"));
 $("s-reset").onclick = () => loadDrawer(DEFAULTS);
@@ -2944,6 +3300,7 @@ $("s-apply").onclick = async () => {
               browser: $("s-browser").getAttribute("aria-checked") === "true",
               flows: $("s-flows").getAttribute("aria-checked") === "true"};
   store.set("sampling", settings);
+  setLean(chatModelKey(), $("s-lean").getAttribute("aria-checked") !== "true");
   renderThinking(); loadDefaults();
   const share = $("s-share").getAttribute("aria-checked") === "true";
   openDrawer(false);
@@ -3016,7 +3373,7 @@ function renderTls(j) {
       `<dt>SHA-256</dt><dd class="mono small" style="word-break:break-all">${esc(c.sha256 || "")}</dd></dl>`;
     $("tls-port").value = j.https_port; $("tls-http").value = j.http;
   }
-  if (j.tailscale) html += `<p class="muted small">Tailscale: ${esc(j.tailscale.name || "no MagicDNS name")} · ${(j.tailscale.ips || []).map(esc).join(", ")}</p>`;
+  if (j.tailscale) html += `<p class="muted small">Tailscale: ${esc(j.tailscale.name || "no MagicDNS name")} · ${(j.tailscale.ips || []).join(", ")}</p>`;
   else html += `<p class="muted small">Tailscale is not running on this PC (or not logged in).</p>`;
   if (j.last_error) html += `<div class="msg-error">${esc(j.last_error)}</div>`;
   $("tls-status").innerHTML = html;
@@ -4364,6 +4721,7 @@ $("audio-device").onchange = async () => {
   } catch (e) { toast("error", "Not changed", String(e.message || e), 6000); }
 };
 // the chat: dictate a message; read an answer aloud
+$("talk-btn").onclick = () => { if (window.vaniTalk) window.vaniTalk.open(); };
 $("mic-btn").onclick = async () => {
   const b = $("mic-btn");
   try {
@@ -4650,16 +5008,36 @@ if (tab === "settings" && section === "connect") { renderAppSetup(); renderAgent
 
 // ------------------------------------------------------------------ Workshop: the rail, the jobs, your models (workshop.rs)
 let wsTimer = null;
-const ws = {files: {hf: [], adapters: [], gguf: [], datasets: []}, jobs: [], filter: "all"};
+const ws = {files: {hf: [], adapters: [], gguf: [], datasets: [], prompts: []}, jobs: [], filter: "all"};
 async function wsFetch(path, opts = {}) {
   const r = await fetch(path, {...opts, headers: {...headers(), ...(opts.body ? {"Content-Type": "application/json"} : {})}});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error?.message || (r.status === 401 ? "The Workshop needs the server's API key (Settings › Server and access)." : `HTTP ${r.status}`));
   return j;
 }
+// the cluster's machines for "Run on" (shown only when this server has workers)
+async function wsNodes() {
+  try {
+    const n = await wsFetch("api/cluster/workshop");
+    const sel = $("ws-node"), was = sel.value;
+    const opts = [`<option value="">This machine${n.this?.node ? ` (${esc(n.this.node)})` : ""}</option>`, `<option value="any">Any (the idlest that can)</option>`];
+    for (const w of n.workers || []) {
+      const c = w.caps, gpu = c?.gpu?.cuda ? "CUDA" : c?.gpu?.metal ? "Metal" : "CPU";
+      const why = !w.ready ? "not answering" : !c ? "no Workshop jobs" : !c.installed ? "no Workshop command" : `${gpu}, ${c.ram_free_gb} GB free`;
+      opts.push(`<option value="${esc(w.name)}"${w.ready && c?.installed ? "" : " disabled"}>${esc(w.name)} · ${esc(why)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    sel.value = [...sel.options].some((o) => o.value === was && !o.disabled) ? was : "";
+    $("ws-runon").hidden = !(n.workers || []).length;
+    $("ws-keep-wrap").hidden = !sel.value || sel.value === "any";
+  } catch { $("ws-runon").hidden = true; }
+}
+$("ws-node").onchange = () => { $("ws-keep-wrap").hidden = !$("ws-node").value || $("ws-node").value === "any"; };
 async function loadWorkshop() {
+  wsNodes();
   await wsFiles();
   refreshJobs();
+  wsCtxRefresh();
 }
 let wsKnownDatasets = "";
 const wsBase = (p) => String(p || "").replace(/\/+$/, "").split("/").pop();
@@ -4677,8 +5055,9 @@ function wsAgo(t) {
 async function wsFiles() {
   try {
     const f = await wsFetch("v1/workshop/files");
-    ws.files = {hf: (f.hf_models || []).map(wsItem), adapters: (f.adapters || []).map(wsItem), gguf: (f.gguf || []).map(wsItem),
-                datasets: (f.datasets || []).map(wsItem)};
+    ws.files = {hf: (f.hf_models || []).map(wsItem), adapters: (f.adapters || []).map(wsItem), gguf: (f.gguf || []).map(wsItem), packs: (f.packs || []).map(wsItem),
+                datasets: (f.datasets || []).map(wsItem), prompts: (f.prompts || []).map(wsItem),
+                suites: (f.suites || []).map(wsItem), reports: (f.reports || []).map(wsItem)};
     const ds = ws.files.datasets.map((x) => x.path);
     wsKnownDatasets = ds.join("\n");
     const pick = $("ws-r-pick"), was = pick.value;
@@ -4687,13 +5066,14 @@ async function wsFiles() {
     $("ws-folders").textContent = `It works in ${(f.folders || []).join(", ")}; results go to ${f.output_folder}.` +
       (f.installed ? "" : " (The am2strata-workshop command is not installed beside the server.)");
     wsOverview();
+    wsUpcycleEst(); wsExportEst();
   } catch (e) { wsError(e.message); }
 }
 function wsError(m) { $("ws-error").textContent = m || ""; $("ws-error").hidden = !m; if (m) $("ws-work").scrollTo({top: 0, behavior: "smooth"}); }
 
 // which rail step a job belongs to, and what a job read and wrote
-const WS_STEP_OF = {datagen: "data", loop: "loop", train: "train", merge: "merge", convert: "convert", quantize: "quantize", strata: "install"};
-const wsJobIn = (x) => { const r = x.request || {}; return r.input || r.base || r.seeds || (r.sources || [])[0] || ""; };
+const WS_STEP_OF = {datagen: "data", "private-data": "private", "private-import": "private", clean: "clean", loop: "loop", upcycle: "upcycle", "export-moe": "upcycle", branch: "branch", heal: "branch", "merge-branches": "merge-branches", grow: "grow", abliterate: "abliterate", train: "train", merge: "merge", convert: "convert", quantize: "quantize", strata: "install", pack: "pack", regress: "test", "grade-train": "grade"};
+const wsJobIn = (x) => { const r = x.request || {}; return r.input || r.base || r.model || r.seeds || (r.sources || [])[0] || (r.inputs || [])[0] || ""; };
 const wsJobOut = (x) => x.result?.output || x.output || "";
 function wsJobCard(x) {
   const now = Date.now() / 1000, p = x.progress, running = x.state === "running";
@@ -4711,20 +5091,21 @@ function wsJobCard(x) {
     line = `${p.done} of ${p.total}${p.message ? ` · ${p.message}` : ""}${eta != null && p.done < p.total ? ` · about ${wsDur(eta)} left` : ""}`;
   }
   const out = wsJobOut(x), inp = wsJobIn(x);
-  const name = x.kind === "strata" && x.result?.model ? x.result.model : wsBase(out) || wsBase(inp) || x.kind;
+  const name = (x.kind === "strata" || x.kind === "pack") && x.result?.model ? x.result.model : wsBase(out) || wsBase(inp) || x.kind;
   const size = x.result?.bytes ? fmtBytes(x.result.bytes) : "";
   const acts = [];
   if (x.state === "queued" || running) acts.push(`<button class="st-btn st-btn--danger" data-ws-cancel="${x.id}">Cancel</button>`);
-  if (x.state === "done" && ["merge", "convert", "quantize", "loop"].includes(x.kind) && x.result) acts.push(`<button class="st-btn st-btn--secondary" data-ws-next="${x.id}">Use next</button>`);
-  if (x.kind === "datagen" && ["done", "cancelled"].includes(x.state)) acts.push(`<button class="st-btn st-btn--secondary" data-ws-review="${esc(x.output)}">Review</button>`);
-  if (x.state === "done" && x.kind === "strata") acts.push(`<button class="st-btn st-btn--secondary" data-ws-load="${esc(x.result?.model || "")}">Load it</button>`);
-  const rows = [["Input", inp], ["Output", out], ["Queued", x.queued_at ? new Date(x.queued_at * 1000).toLocaleString() : ""]].filter((r) => r[1]);
+  if (x.state === "done" && ["merge", "convert", "quantize", "loop", "upcycle", "export-moe", "abliterate", "train", "branch", "heal", "merge-branches", "grow"].includes(x.kind) && x.result) acts.push(`<button class="st-btn st-btn--secondary" data-ws-next="${x.id}">Use next</button>`);
+  if ((x.kind === "datagen" && ["done", "cancelled"].includes(x.state)) || (x.kind === "clean" && x.state === "done")) acts.push(`<button class="st-btn st-btn--secondary" data-ws-review="${esc(x.output)}">Review</button>`);
+  if (x.state === "done" && (x.kind === "strata" || (x.kind === "pack" && x.result?.model))) acts.push(`<button class="st-btn st-btn--secondary" data-ws-load="${esc(x.result?.model || "")}">Load it</button>`);
+  const rows = [["Input", inp], ["Output", out], ["Node", x.node || ""], ["On the node", x.result?.remote_output || ""],
+                ["Queued", x.queued_at ? new Date(x.queued_at * 1000).toLocaleString() : ""]].filter((r) => r[1]);
   return `<article class="ws-job" data-state="${esc(x.state)}">
     <div class="ws-job__top"><span class="ws-job__kind">${esc(x.kind)}</span><span class="ws-job__id">#${x.id}</span>
-      <span class="st-badge ${badge}">${esc(x.state)}</span><span class="ws-job__time">${esc(time)}</span></div>
+      <span class="st-badge ${badge}">${esc(x.state)}</span>${x.node ? `<span class="st-badge st-badge--reading ws-job__node" title="runs on ${esc(x.node)}; its files travel by hash">${esc(x.node)}</span>` : ""}<span class="ws-job__time">${esc(time)}</span></div>
     <div class="ws-job__name" title="${esc(out || inp)}"><span>${esc(name)}</span><span class="muted">${esc(size)}</span></div>
     ${bar}${line && !x.error ? `<div class="ws-job__line" title="${esc(line)}">${esc(line)}</div>` : ""}
-    ${x.error ? `<div class="ws-job__err" title="${esc(x.error)}">${esc(x.error)}</div>` : ""}
+    ${x.error ? `<div class="ws-job__err" title="${esc(x.error)}">${esc(short(x.error))}</div>` : ""}
     ${acts.length ? `<div class="ws-job__actions">${acts.join("")}</div>` : ""}
     ${rows.length ? `<details><summary>Details</summary><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` +
       (x.last ? `<pre>${esc(x.last)}</pre>` : "") + `</details>` : ""}
@@ -4735,7 +5116,17 @@ async function refreshJobs(pushed = null) {
   clearTimeout(wsTimer);
   try {
     const j = pushed || await wsFetch("v1/workshop/jobs");
-    const jobs = ws.jobs = j.jobs || [];
+    const jobs = j.jobs || [];
+    // a job that just ended: said once (not on the first look at the list)
+    if (ws.seen) for (const x of jobs) {
+      const was = ws.seen.get(x.id);
+      if (was && was !== x.state && ["done", "failed"].includes(x.state)) {
+        notifyDone(x.state === "done" ? `Workshop: ${x.kind} done` : `Workshop: ${x.kind} failed`,
+          x.state === "done" ? `#${x.id} ${wsBase(wsJobOut(x))}` : `#${x.id} ${x.error || ""}`.slice(0, 140), () => showTab("workshop"));
+      }
+    }
+    ws.seen = new Map(jobs.map((x) => [x.id, x.state]));
+    ws.jobs = jobs;
     const active = jobs.filter((x) => x.state === "queued" || x.state === "running").length;
     const failed = jobs.filter((x) => x.state === "failed").length;
     $("ws-jobs-sum").textContent = jobs.length ? [active && `${active} active`, `${jobs.length - active - failed} done`, failed && `${failed} failed`].filter(Boolean).join(" · ") : "";
@@ -4759,12 +5150,28 @@ async function refreshJobs(pushed = null) {
       const x = jobs.find((y) => String(y.id) === b.dataset.wsNext);
       if (!x) return;
       const o = x.result.output;
-      if (x.kind === "loop" || x.kind === "merge") wsUse("convert", "ws-c-in", o);   // a model folder → convert
+      if (["loop", "merge", "abliterate"].includes(x.kind)) wsUse("convert", "ws-c-in", o); // a model folder → convert
+      if (x.kind === "upcycle") wsUse("train", "ws-t-model", o);                    // an upcycled folder → train it
+      if (x.kind === "export-moe") wsUse("install", "ws-s-in", o);                  // the qwen3moe GGUF → install
+      if (x.kind === "branch") {                                                    // a branch → the merge's list
+        const ta = $("ws-mb-branches"), have = ta.value.split("\n").map((l) => l.trim()).filter(Boolean);
+        if (!have.includes(x.output || o)) ta.value = [...have, x.output || o].join("\n");
+        if (!$("ws-mb-root").value.trim()) $("ws-mb-root").value = x.request?.model || "";
+        wsUse("merge-branches", "ws-mb-branches", ta.value); wsMbEst();
+      }
+      if (x.kind === "heal") wsUse("branch", "ws-b-root", o);                       // the healed root → branch from it
+      if (x.kind === "merge-branches" || x.kind === "grow") wsUse("install", "ws-s-in", o); // the mixture → install
       if (x.kind === "convert") wsUse("quantize", "ws-q-in", o);                    // GGUF → quantize
+      if (x.kind === "train") { $("ws-m-base").value = x.request?.model || ""; wsUse("merge", "ws-m-adapter", x.output || o); } // adapter → merge
       if (x.kind === "quantize") wsUse("install", "ws-s-in", o);                    // quantized GGUF → install
     };
     for (const b of document.querySelectorAll("[data-ws-load]")) b.onclick = () => { showTab("settings"); showSection("models"); };
     for (const b of document.querySelectorAll("[data-ws-review]")) b.onclick = () => wsReviewOpen(b.dataset.wsReview);
+    wsCurveRefresh(jobs);
+    wsAblitRefresh(jobs);
+    wsTestRefresh(jobs);
+    wsGradeRefresh(jobs);
+    wsPiRefresh(jobs);
     // something a job just made appears in the pickers and the overview
     const made = jobs.filter((x) => x.state === "done").map(wsJobOut).join("\n");
     if (made !== ws.made) { const first = ws.made === undefined; ws.made = made; if (!first) wsFiles(); else wsOverview(); }
@@ -4790,17 +5197,138 @@ async function wsSubmit(body, btn) {
   const label = btn.textContent; btn.disabled = true;
   try {
     for (const k of Object.keys(body)) if (body[k] === "") delete body[k];
+    // a training on a released private dataset (Use in Drishti training) never names another machine
+    const privateTrain = body.kind === "train" && $("ws-t-data").dataset.private === "1";
+    const node = $("ws-runon").hidden || privateTrain ? "" : $("ws-node").value;
+    if (node) { body.node = node; if (node !== "any" && $("ws-keep").checked) body.keep_on_node = true; }
     const j = await wsFetch("v1/workshop/jobs", {method: "POST", body: JSON.stringify(body)});
-    toast("success", `Job #${j.id} queued`, `${body.kind}: it shows under Jobs`);
+    toast("success", `Job #${j.id} queued`, `${body.kind}${j.node ? ` on ${j.node}` : j.picked ? ` on ${j.picked}` : ""}: it shows under Jobs`);
     refreshJobs();
   } catch (e) { wsError(e.message); }
   finally { btn.disabled = false; btn.textContent = label; }
 }
 $("ws-loop").onclick = (e) => wsSubmit({kind: "loop", input: $("ws-lp-in").value.trim(), start: Number($("ws-lp-start").value),
   end: Number($("ws-lp-end").value), passes: Number($("ws-lp-passes").value), output: $("ws-lp-out").value.trim()}, e.currentTarget);
+$("ws-upcycle").onclick = (e) => wsSubmit({...wsUpReq(), output: $("ws-u-out").value.trim()}, e.currentTarget);
+$("ws-u-train").onclick = () => {
+  const done = ws.jobs.find((x) => x.kind === "upcycle" && x.state === "done");
+  const up = ws.files.hf.find((x) => x.moe);
+  wsUse("train", "ws-t-model", done?.result?.output || up?.path || "");
+};
+$("ws-export-moe").onclick = (e) => wsSubmit({kind: "export-moe", input: $("ws-x-in").value.trim(), adapter: $("ws-x-adapter").value.trim(),
+  type: $("ws-x-type").value, pre_tokenizer: $("ws-x-pre").value.trim(), output: $("ws-x-out").value.trim(), pack: $("ws-x-pack").checked}, e.currentTarget);
+
+// LoRA upcycling: a model's size as a mixture, counted as the Workshop counts it (model.rs MoeSpec::params): each
+// block's feed-forward becomes `experts` experts of `ffE` neurons (the whole feed-forward at full width), `top_k` of
+// them per token, plus a router per block
+function wsMoeCount(d, experts, topK, ffE) {
+  const n = (v) => Number(v) || 0;
+  const [h, ff, layers, vocab, heads] = [n(d.hidden), n(d.intermediate), n(d.layers), n(d.vocab), n(d.heads)];
+  if (!h || !ff || !layers || !vocab || !heads) return null;
+  const kv = n(d.kv_heads) || heads, hd = n(d.head_dim) || h / heads;
+  const extra = d.family === "qwen2" ? heads * hd + 2 * kv * hd : d.family === "qwen3" ? 2 * hd : 0;
+  const block = 2 * h * heads * hd + 2 * h * kv * hd + 3 * h * ff + 2 * h + extra;
+  const dense = vocab * h * (d.tied ? 1 : 2) + layers * block + h;
+  const ffn = 3 * h * ff, expert = 3 * h * (ffE > 0 && ffE < ff ? ffE : ff), router = experts * h;
+  return {dense, total: dense + layers * (experts * expert - ffn + router), active: dense + layers * (topK * expert - ffn + router),
+          groups: ffE > 0 && ffE < ff ? ff / ffE : 1, ff,
+          // the export at about 4.5, 8.5 and 16 bits a weight (the routers and norms stay f32)
+          bytes: (bits) => (dense + layers * (experts * expert - ffn)) * bits / 8};
+}
+const wsParams = (p) => p >= 1e9 ? `${(p / 1e9).toFixed(2)} B` : p >= 1e6 ? `${(p / 1e6).toFixed(1)} M` : `${Math.round(p / 1e3)} K`;
+function wsUpcycleEst() {
+  const box = $("ws-u-est");
+  const path = $("ws-u-in").value.trim();
+  const experts = Math.max(2, Number($("ws-u-experts").value) || 10), topK = Math.min(experts, Math.max(1, Number($("ws-u-topk").value) || 1));
+  const ffE = Number($("ws-u-ff").value) || 0;
+  const m = (ws.files?.hf || []).find((x) => x.path === path);
+  // the fine-grained fields show when the width is below the model's feed-forward
+  const fineShown = ffE > 0 && (!m?.dims?.intermediate || ffE < Number(m.dims.intermediate));
+  for (const el of document.querySelectorAll("[data-ws-fine]")) el.hidden = !fineShown;
+  if (!m) { box.innerHTML = `<p class="muted small">${path ? "Not a model folder the Workshop has listed, so its size is not known here; the job says it when it runs." : "Choose a model to see its size as a mixture."}</p>`; return; }
+  if (m.moe) { box.innerHTML = `<p class="muted small">This folder is upcycled already (${m.moe.experts} experts${m.moe.expert_ff ? ` of ${m.moe.expert_ff} neurons` : ""}, top-${m.moe.top_k}). Train it, or export it below.</p>`; return; }
+  const c = m.dims && wsMoeCount(m.dims, experts, topK, ffE);
+  if (!c) { box.innerHTML = '<p class="muted small">Its config.json does not give the sizes needed to count the parameters.</p>'; return; }
+  const q4 = m.dims.vocab ? c.bytes(4.5) : 0;
+  box.innerHTML = `<dl class="ws-moe-nums"><div><dt>Dense now</dt><dd>${wsParams(c.dense)}</dd></div><div><dt>Total as a mixture</dt><dd>${wsParams(c.total)}</dd></div>` +
+    `<div><dt>Active per token</dt><dd>${wsParams(c.active)}</dd></div><div><dt>Export, Q4_K</dt><dd>about ${fmtBytes(q4)}</dd></div>` +
+    `<div><dt>Q8_0</dt><dd>about ${fmtBytes(c.bytes(8.5))}</dd></div><div><dt>F16</dt><dd>about ${fmtBytes(c.bytes(16))}</dd></div></dl>` +
+    (c.groups > 1
+      ? `<p class="muted small">${c.groups} neuron groups of ${ffE}, ${experts / c.groups} copies each${experts % c.groups ? ` <strong class="msg-error">(the experts must be a multiple of ${c.groups})</strong>` : ""}. ` +
+        `Each token uses ${topK} × ${ffE} of the ${c.ff} neurons, so it costs about ${(c.active / c.dense).toFixed(2)}× the dense model, and the copy is <strong>not</strong> the dense model at the start: the dense-start check measures the gap that training wins back.</p>`
+      : `<p class="muted small">${topK === 1 ? "One expert per token: each token costs what it does on the dense model." : `${topK} experts per token: each token costs about ${(c.active / c.dense).toFixed(1)}× the dense model.`}</p>`) +
+    `<p class="muted small">The copy links the weights, so it takes no extra disk until it is exported.</p>`;
+}
+function wsExportEst() {
+  const box = $("ws-x-est");
+  const m = (ws.files?.hf || []).find((x) => x.path === $("ws-x-in").value.trim());
+  if (!m?.moe || !m.dims) { box.innerHTML = m && !m.moe ? '<p class="muted small">This folder is not upcycled: make the upcycled copy first.</p>' : ""; return; }
+  const c = wsMoeCount(m.dims, m.moe.experts, m.moe.top_k, Number(m.moe.expert_ff) || 0);
+  const bits = {q4_k: 4.5, q8_0: 8.5, q6_k: 6.6, q5_k: 5.5, f16: 16, f32: 32}[$("ws-x-type").value] || 4.5;
+  box.innerHTML = c ? `<p class="muted small">${m.moe.experts} experts, top-${m.moe.top_k}: ${wsParams(c.total)} parameters, ${wsParams(c.active)} active per token. ` +
+    `The file is about ${fmtBytes(c.bytes(bits))}, written one tensor at a time, so it needs that much free disk and no more.</p>` : "";
+}
+for (const id of ["ws-u-in", "ws-u-experts", "ws-u-topk", "ws-u-ff"]) $(id).addEventListener("input", wsUpcycleEst);
+$("ws-u-in").addEventListener("change", wsUpcycleEst);
+for (const id of ["ws-x-in", "ws-x-type"]) { $(id).addEventListener("input", wsExportEst); $(id).addEventListener("change", wsExportEst); }
+// abliterate, upcycle and export-moe: the server's estimate (the job's own command with --estimate), shown under the form
+const wsAblitReq = () => ({kind: "abliterate", input: $("ws-a-in").value.trim(), harmful: $("ws-a-harmful").value.trim(),
+  harmless: $("ws-a-harmless").value.trim(), layer: $("ws-a-layer").value.trim() || "auto", scale: Number($("ws-a-scale").value) || 1,
+  check: Number($("ws-a-check").value) || 0, devices: $("ws-a-devs").querySelector('[aria-checked="true"]')?.dataset.dev || "cpu",
+  output: $("ws-a-out").value.trim() || undefined});
+const wsJobEstSeq = {};
+async function wsJobEstimate(req, boxId, ready) {
+  const box = $(boxId);
+  if (!ready) { box.innerHTML = ""; return; }
+  const seq = (wsJobEstSeq[boxId] = (wsJobEstSeq[boxId] || 0) + 1);
+  box.innerHTML = '<p class="muted small">Estimating…</p>';
+  try {
+    const e = await wsFetch("v1/workshop/estimate", {method: "POST", body: JSON.stringify(req)});
+    if (seq !== wsJobEstSeq[boxId]) return;
+    const warn = (l) => /NOT ENOUGH|DOES NOT FIT|THIS IS OVER/.test(l);
+    box.innerHTML = `<ul class="small">${(e.lines || []).map((l) => `<li${warn(l) ? ' class="msg-error"' : ""}>${esc(l)}</li>`).join("")}</ul>`;
+  } catch (err) { if (seq === wsJobEstSeq[boxId]) box.innerHTML = `<p class="msg-error small">${esc(err.message)}</p>`; }
+}
+let wsJobEstTimer = {};
+function wsJobEstimateSoon(boxId, make, ready) { clearTimeout(wsJobEstTimer[boxId]); wsJobEstTimer[boxId] = setTimeout(() => wsJobEstimate(make(), boxId, ready()), 700); }
+const wsAblitEstSoon = () => wsJobEstimateSoon("ws-a-est", wsAblitReq, () => { const r = wsAblitReq(); return !!(r.input && r.harmful && r.harmless); });
+for (const id of ["ws-a-in", "ws-a-harmful", "ws-a-harmless", "ws-a-check"]) $(id).addEventListener("change", wsAblitEstSoon);
+$("ws-a-devs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dev]");
+  if (!b) return;
+  for (const x of $("ws-a-devs").children) x.setAttribute("aria-checked", String(x === b));
+  wsAblitEstSoon();
+});
+$("ws-abliterate").onclick = (e) => {
+  const req = wsAblitReq();
+  // on the GPUs it takes them from the chat model, as training does: the owner's yes first
+  if (wsGpuYes(req.devices, "This abliteration")) wsSubmit(req, e.currentTarget);
+};
+function wsUpReq() {
+  const r = {kind: "upcycle", input: $("ws-u-in").value.trim(), experts: Number($("ws-u-experts").value) || 10, top_k: Number($("ws-u-topk").value) || 1};
+  const m = (ws.files?.hf || []).find((x) => x.path === r.input);
+  const ffE = Number($("ws-u-ff").value) || 0;
+  if (ffE > 0 && (!m?.dims?.intermediate || ffE < Number(m.dims.intermediate))) {
+    const rank = $("ws-u-rank").value.trim(), calib = $("ws-u-calib").value.trim();
+    Object.assign(r, {expert_ff: ffE, split: $("ws-u-split").value});
+    if (calib) r.calib = calib;
+    if (rank !== "") { r.expert_rank = Number(rank); if ($("ws-u-shared").checked) r.shared_a = true; }
+    if (calib && $("ws-u-check").checked) r.dense_start_check = true;
+  }
+  return r;
+}
+const wsUpEstSoon = () => wsJobEstimateSoon("ws-u-train-est", wsUpReq, () => { const m = (ws.files?.hf || []).find((x) => x.path === $("ws-u-in").value.trim()); return !!m && !m.moe; });
+for (const id of ["ws-u-in", "ws-u-experts", "ws-u-topk", "ws-u-ff", "ws-u-split", "ws-u-rank", "ws-u-calib", "ws-u-shared", "ws-u-check"]) $(id).addEventListener("change", wsUpEstSoon);
+const wsXReq = () => ({kind: "export-moe", input: $("ws-x-in").value.trim(), adapter: $("ws-x-adapter").value.trim() || undefined, type: $("ws-x-type").value,
+  output: $("ws-x-out").value.trim() || undefined});
+const wsXEstSoon = () => wsJobEstimateSoon("ws-x-srv-est", wsXReq, () => !!(ws.files?.hf || []).find((x) => x.path === $("ws-x-in").value.trim() && x.moe));
+for (const id of ["ws-x-in", "ws-x-adapter", "ws-x-type"]) $(id).addEventListener("change", wsXEstSoon);
 $("ws-merge").onclick = (e) => wsSubmit({kind: "merge", base: $("ws-m-base").value.trim(), adapter: $("ws-m-adapter").value.trim(), output: $("ws-m-out").value.trim()}, e.currentTarget);
 $("ws-convert").onclick = (e) => wsSubmit({kind: "convert", input: $("ws-c-in").value.trim(), outtype: $("ws-c-type").value, pre_tokenizer: $("ws-c-pre").value.trim(), output: $("ws-c-out").value.trim()}, e.currentTarget);
-$("ws-strata").onclick = (e) => wsSubmit({kind: "strata", input: $("ws-s-in").value.trim(), name: $("ws-s-name").value.trim(), display_name: $("ws-s-display").value.trim(), overwrite: $("ws-s-over").checked}, e.currentTarget);
+$("ws-strata").onclick = (e) => wsSubmit({kind: "strata", input: $("ws-s-in").value.trim(), name: $("ws-s-name").value.trim(), display_name: $("ws-s-display").value.trim(), overwrite: $("ws-s-over").checked, pack: $("ws-s-pack").checked}, e.currentTarget);
+$("ws-pack").onclick = (e) => wsSubmit({kind: "pack", input: $("ws-p-in").value.trim(), name: $("ws-p-name").value.trim(), display_name: $("ws-p-display").value.trim(),
+  mmproj: $("ws-p-mmproj").value.trim(), profile: $("ws-p-profile").value.trim(), defaults: $("ws-p-defaults").value.trim(), output: $("ws-p-out").value.trim(),
+  install: $("ws-p-install").checked, overwrite: $("ws-p-over").checked}, e.currentTarget);
 $("ws-quantize").onclick = (e) => wsSubmit({kind: "quantize", input: $("ws-q-in").value.trim(), type: $("ws-q-type").value, output: $("ws-q-out").value.trim()}, e.currentTarget);
 
 // the rail: one step at a time (the last one chosen is remembered)
@@ -4811,9 +5339,18 @@ function wsStep(id) {
   store.set("ws-step", id);
   $("ws-work").scrollTop = 0;
   if (id === "library") wsLibLoad();
+  if (id === "train") { wsCurveId = null; wsCurveRefresh(); }
+  if (id === "abliterate") { wsAblitId = null; wsAblitRefresh(); wsAblitEstSoon(); }
+  if (id === "test") { wsTestId = null; wsTestRefresh(); }
+  if (id === "grade") { wsGradeId = null; wsGradeRefresh(); }
+  if (id === "upcycle") { wsUpcycleEst(); wsExportEst(); wsUpEstSoon(); wsXEstSoon(); }
   if (id === "overview") wsOverview();
+  if (id === "private") { wsPdModels(); wsPdList(); }
 }
-function wsUse(step, inputId, path) { wsStep(step); $(inputId).value = path; wsPick.quiet = true; $(inputId).focus(); wsPick.quiet = false; }
+function wsUse(step, inputId, path) {
+  wsStep(step); $(inputId).value = path; wsPick.quiet = true; $(inputId).focus(); wsPick.quiet = false;
+  if (step === "upcycle") { wsUpcycleEst(); wsExportEst(); wsUpEstSoon(); wsXEstSoon(); }
+}
 $("ws-steps").addEventListener("click", (e) => { const b = e.target.closest("[data-ws-step]"); if (b) wsStep(b.dataset.wsStep); });
 $("ws-steps").addEventListener("keydown", (e) => {
   if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
@@ -4838,17 +5375,21 @@ function wsOverview() {
       ${from(x.path) ? `<div class="ws-art__from">${esc(from(x.path))}</div>` : ""}
       <div class="ws-art__actions">${actions}</div></article>`;
   const tag = (t, cls = "") => `<span class="ws-tag${cls}">${esc(t)}</span>`;
-  const installed = ws.jobs.filter((x) => x.kind === "strata" && x.state === "done" && x.result?.model);
+  const installed = ws.jobs.filter((x) => (x.kind === "strata" || x.kind === "pack") && x.state === "done" && x.result?.model);
   const groups = [
     ["Installed models", installed.map((x) => `<article class="st-card ws-art"><div class="ws-art__name">${esc(x.result.display_name || x.result.model)}</div>
       <div class="ws-art__meta">${tag(x.result.architecture || "model")}<span>${esc(x.result.model)}</span></div>
       <div class="ws-art__from">${esc(from(x.result.output) || `installed by #${x.id} from ${wsBase(wsJobIn(x))}`)}</div>
       <div class="ws-art__actions"><button class="st-btn st-btn--secondary" data-ws-load>Load it</button></div></article>`)],
     ["Model folders", ws.files.hf.map((x) => card(x, [x.arch ? tag(x.arch) : "", x.loop ? tag(`loop ${x.loop.start}–${x.loop.end - 1} ×${x.loop.passes}`, " ws-tag--loop") : "",
-        x.private ? tag("private", " ws-tag--private") : ""],
-      btn("Convert", "convert", "ws-c-in", x.path) + (x.loop ? "" : btn("Loop", "loop", "ws-lp-in", x.path)) + btn("Merge into", "merge", "ws-m-base", x.path)))],
+        x.moe ? tag(`MoE ${x.moe.experts}×top-${x.moe.top_k}`, " ws-tag--moe") : "", x.private ? tag("private", " ws-tag--private") : ""],
+      (x.moe ? btn("Train", "train", "ws-t-model", x.path) + btn("Export MoE", "upcycle", "ws-x-in", x.path)
+             : btn("Convert", "convert", "ws-c-in", x.path) + btn("Upcycle", "upcycle", "ws-u-in", x.path))
+        + (x.loop ? "" : btn("Loop", "loop", "ws-lp-in", x.path)) + btn("Merge into", "merge", "ws-m-base", x.path)
+        + (x.private ? "" : btn("Abliterate", "abliterate", "ws-a-in", x.path))))],
     ["Adapters", ws.files.adapters.map((x) => card(x, [tag("LoRA")], btn("Merge", "merge", "ws-m-adapter", x.path)))],
-    ["GGUF files", ws.files.gguf.map((x) => card(x, [tag("GGUF")], btn("Quantize", "quantize", "ws-q-in", x.path) + btn("Install", "install", "ws-s-in", x.path)))],
+    ["GGUF files", ws.files.gguf.map((x) => card(x, [tag("GGUF")], btn("Quantize", "quantize", "ws-q-in", x.path) + btn("Install", "install", "ws-s-in", x.path) + btn("Make pack", "pack", "ws-p-in", x.path)))],
+    ["Kosha packs", (ws.files.packs || []).map((x) => card(x, [tag("Kosha")], ""))],
     ["Datasets", ws.files.datasets.map((x) => card(x, [tag("JSONL")], `<button class="st-btn st-btn--secondary" data-ws-review="${esc(x.path)}">Review</button>`))],
   ].filter(([, items]) => items.length);
   box.innerHTML = groups.length ? groups.map(([h, items]) => `<section class="ws-ov__group"><h4>${h} · ${items.length}</h4><div class="ws-ov__grid">${items.join("")}</div></section>`).join("")
@@ -4942,6 +5483,267 @@ $("ws-datagen").onclick = (e) => {
     if (body.recipe === "code") body.check_code = $("ws-d-check").checked;
   }
   wsSubmit(body, e.currentTarget);
+};
+
+// ------------------------------------------------------------------ Workshop: private data (docs/internal/PRIVATE-DATA.md)
+// the Model list: only local models the job accepts (a mark: private, uncensored or abliterated; never remote or a mix)
+async function wsPdModels() {
+  let models = [];
+  try { const r = await fetch("api/models", {headers: headers()}); if (r.ok) models = (await r.json()).models || []; } catch (e) { return; }
+  const sel = $("ws-p-model"), was = sel.value;
+  const ok = models.filter((m) => (m.marks || []).length && !m.remote && !m.mix && m.status !== "remote");
+  // always a named model: the job uses exactly the one shown, never "whatever is loaded"
+  sel.innerHTML = ok.length ? ok.map((m) =>
+    `<option value="${esc(m.id)}">${esc(m.id)} · ${m.multimodal ? "reads images" : "text only"} · ${esc(m.marks.join(", "))}</option>`).join("")
+    : `<option value="">(no accepted model installed)</option>`;
+  const keep = was || store.get("ws-p-model", "");
+  if (ok.some((m) => m.id === keep)) sel.value = keep;
+  else if (ok.length) sel.value = (ok.find((m) => m.multimodal) || ok[0]).id;
+  $("ws-p-model-hint").textContent = ok.length ? "local models marked private, uncensored or abliterated"
+    : "none installed: a run config needs \"private\", \"uncensored\" or \"abliterated\": true";
+}
+// the viewer: kept pictures (fetched with the key, shown from memory, never cached) and the dropped files (names only)
+let wsPdUrls = [], wsPdOffset = 0;
+const WS_PD_PAGE = 48;
+const WS_PD_REASON = {minor_safety: "minor-safety check", age_minor: "age: minor", age_uncertain: "age: uncertain",
+  age_not_adult: "age: no answer", blocked_before: "blocked earlier", real_person: "real person (kept, no prompt)",
+  model_error: "model gave no answer", unparsable: "unreadable reply", decode_error: "video not decoded", read_error: "file not readable", owner_blocked: "blocked by you"};
+const WS_PD_ACTION = {keep_blocked: "Keep blocked", delete_file: "Delete file", retry: "Retry", owner_blocked: "Blocked by you"};
+async function wsPdList() {
+  let l;
+  try { l = await wsFetch("v1/workshop/private-data"); } catch (e) { $("ws-pd-summary").textContent = e.message; return; }
+  const sel = $("ws-pd-set"), was = sel.value || store.get("ws-pd-set", "");
+  const sets = l.datasets || [];
+  sel.innerHTML = sets.length ? sets.map((d) => `<option value="${esc(d.name)}">${esc(d.name)} · ${d.kept} kept · ${d.dropped} dropped` +
+    (d.unreviewed ? ` · ${d.unreviewed} to review` : "") + `</option>`).join("") : `<option value="">(none yet)</option>`;
+  if (sets.some((d) => d.name === was)) sel.value = was;
+  wsPdOffset = 0;
+  wsPdShow();
+}
+async function wsPdShow() {
+  const name = $("ws-pd-set").value;
+  for (const u of wsPdUrls) URL.revokeObjectURL(u);
+  wsPdUrls = [];
+  $("ws-pd-grid").innerHTML = ""; $("ws-pd-dropped").innerHTML = ""; $("ws-pd-detail").hidden = true;
+  $("ws-pd-prev").hidden = $("ws-pd-next").hidden = $("ws-pd-retry").hidden = true;
+  if (!name) { $("ws-pd-summary").textContent = "No private dataset yet."; return; }
+  store.set("ws-pd-set", name);
+  let d;
+  try { d = await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}?offset=${wsPdOffset}&limit=${WS_PD_PAGE}`); }
+  catch (e) { $("ws-pd-summary").textContent = e.message; return; }
+  const queued = d.dropped.filter((r) => r.retry_queued).length;
+  $("ws-pd-summary").textContent = `${d.total} kept · ${d.dropped.length} dropped` + (queued ? ` · ${queued} sent back` : "");
+  $("ws-pd-retry").hidden = !queued;
+  $("ws-pd-retry").textContent = `Read ${queued} sent-back file${queued === 1 ? "" : "s"} again`;
+  $("ws-pd-prev").hidden = wsPdOffset === 0;
+  $("ws-pd-next").hidden = wsPdOffset + WS_PD_PAGE >= d.total;
+  $("ws-pd-grid").innerHTML = d.items.map((it) => `<button type="button" class="ws-pd-item" data-pd-id="${it.id}" aria-pressed="false">` +
+    `<img alt="kept item ${it.id}" loading="lazy"><span>${esc(it.name || "")}${it.frame_t != null ? ` · ${esc(it.frame_t)} s` : ""}</span></button>`).join("")
+    || `<p class="muted">Nothing kept.</p>`;
+  const byId = Object.fromEntries(d.items.map((it) => [it.id, it]));
+  for (const b of $("ws-pd-grid").querySelectorAll("[data-pd-id]")) {
+    b.onclick = () => {
+      for (const o of $("ws-pd-grid").querySelectorAll("[data-pd-id]")) o.setAttribute("aria-pressed", String(o === b));
+      const it = byId[b.dataset.pdId], box = $("ws-pd-detail");
+      box.innerHTML = `<p class="mono">${esc(it.file)}</p><p>${esc(it.description || "")}</p>` +
+        (it.tags?.length ? `<p class="muted">${it.tags.map(esc).join(", ")}</p>` : "") +
+        `<p><button type="button" class="st-btn st-btn--ghost" id="ws-pd-block">Block this</button> ` +
+        `<span class="muted">takes it out of the dataset and blocks its file for every later run${it.frame_t != null ? " (the whole video)" : ""}</span></p>`;
+      box.hidden = false;
+      $("ws-pd-block").onclick = (e) => wsPdBlock(name, it, e.currentTarget);
+    };
+    // one at a time, so a page of pictures never floods the server
+    wsPdPicture(name, b);
+  }
+  const rows = d.dropped.map((r) => `<tr><td>${esc(r.name || "")}</td><td class="mono">${esc(r.file)}</td>` +
+    `<td>${esc(WS_PD_REASON[r.reason] || r.reason)}<br><span class="muted">${esc(r.detail)}</span></td>` +
+    `<td>${r.review ? esc(WS_PD_ACTION[r.review] || r.review.replace("_", " ")) : r.reason === "real_person" ? "" : "<em>to review</em>"}${r.retry_queued ? " · sent back" : ""}</td>` +
+    `<td>${r.actions.filter((a) => !(a === "retry" && (r.retry_queued || r.review === "retry")) && r.review !== "delete_file").map((a) =>
+      `<button type="button" class="st-btn st-btn--ghost" data-pd-act="${a}" data-pd-sha="${esc(r.sha256)}" data-pd-file="${esc(r.file)}">${WS_PD_ACTION[a]}</button>`).join("")}</td></tr>`);
+  $("ws-pd-dropped").innerHTML = rows.length ? `<table class="ws-pd-table"><thead><tr><th>File</th><th>Path</th><th>Why</th><th>Review</th><th></th></tr></thead>` +
+    `<tbody>${rows.join("")}</tbody></table>` : `<p class="muted">Nothing dropped.</p>`;
+  for (const b of $("ws-pd-dropped").querySelectorAll("[data-pd-act]")) b.onclick = () => wsPdReview(name, b);
+}
+const wsPdQueue = [];
+let wsPdBusy = false;
+function wsPdPicture(name, btn) { wsPdQueue.push([name, btn]); if (!wsPdBusy) wsPdNext(); }
+async function wsPdNext() {
+  const job = wsPdQueue.shift();
+  if (!job) { wsPdBusy = false; return; }
+  wsPdBusy = true;
+  const [name, btn] = job;
+  if (btn.isConnected && name === $("ws-pd-set").value) {
+    try {
+      const r = await fetch(`v1/workshop/private-data/${encodeURIComponent(name)}/image/${btn.dataset.pdId}`, {headers: headers(), cache: "no-store"});
+      if (r.ok) {
+        const u = URL.createObjectURL(await r.blob());
+        wsPdUrls.push(u);
+        btn.querySelector("img").src = u;
+      } else {
+        btn.querySelector("img").alt = (await r.json().catch(() => ({}))).error?.message || `HTTP ${r.status}`;
+      }
+    } catch (e) { /* the next one */ }
+  }
+  wsPdNext();
+}
+async function wsPdReview(name, b) {
+  const act = b.dataset.pdAct;
+  if (act === "delete_file" && !confirm(`Delete ${b.dataset.pdFile} from its folder? This cannot be undone. Its hash stays blocked if it was.`)) return;
+  b.disabled = true;
+  try {
+    await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}/review`, {method: "POST", body: JSON.stringify({sha256: b.dataset.pdSha, action: act})});
+    toast("success", WS_PD_ACTION[act], b.dataset.pdFile);
+    wsPdShow();
+  } catch (e) { toast("error", "Not done", e.message); b.disabled = false; }
+}
+async function wsPdBlock(name, it, b) {
+  if (!confirm(`Block ${it.file}? It leaves this dataset${it.frame_t != null ? " with every frame of that video" : ""} and no later run reads it. This only makes the dataset stricter.`)) return;
+  b.disabled = true;
+  try {
+    const r = await wsFetch(`v1/workshop/private-data/${encodeURIComponent(name)}/block`, {method: "POST", body: JSON.stringify({id: it.id})});
+    toast("success", "Blocked", `${r.file} · ${r.rows_removed} kept row(s) removed`);
+    wsPdList();
+  } catch (e) { toast("error", "Not blocked", e.message); b.disabled = false; }
+}
+$("ws-p-model").onchange = () => store.set("ws-p-model", $("ws-p-model").value);
+$("ws-pd-set").onchange = () => { wsPdOffset = 0; wsPdShow(); };
+$("ws-pd-reload").onclick = () => wsPdList();
+$("ws-pd-prev").onclick = () => { wsPdOffset = Math.max(0, wsPdOffset - WS_PD_PAGE); wsPdShow(); };
+$("ws-pd-next").onclick = () => { wsPdOffset += WS_PD_PAGE; wsPdShow(); };
+$("ws-pd-retry").onclick = (e) => {
+  if (!$("ws-p-model").value) { toast("error", "Pick a model", "Choose the model in the Model field first."); return; }
+  // never sent to another machine: no "node"
+  wsPiStart({kind: "private-data", retry_of: $("ws-pd-set").value, model: $("ws-p-model").value}, e.currentTarget);
+};
+$("ws-private").onclick = (e) => {
+  if (!$("ws-p-model").value) { toast("error", "Pick a model", "Choose the local model that reads your files in the Model field."); return; }
+  const n = (id) => { const v = $(id).value.trim(); return v === "" ? "" : Number(v); };
+  wsSubmit({kind: "private-data", name: $("ws-p-name").value.trim(), sources: wsLines("ws-p-sources"), model: $("ws-p-model").value.trim(),
+    text_count: n("ws-p-count"), every_s: n("ws-p-every"), max_frames: n("ws-p-frames")}, e.currentTarget);
+};
+
+// ------------------------------------------------------------------ Workshop: private import (docs/internal/PRIVATE-DATA.md)
+// The source and its size go in a confirm dialog first; nothing is fetched before the yes. Only counts and reasons are
+// shown: never an item, a file name or a preview of anything in quarantine or in a private dataset.
+const WS_PI_HINT = {folder: ["a folder inside the Workshop's folders", "/mnt/nas-download/my-set"],
+  url: ["a direct https link to an archive or a file", "https://example.com/set.zip"], hf: ["a Hugging Face dataset id", "owner/name"]};
+$("ws-pi-kind").onchange = () => {
+  const k = $("ws-pi-kind").value;
+  $("ws-pi-src-hint").textContent = WS_PI_HINT[k][0];
+  $("ws-pi-src").placeholder = WS_PI_HINT[k][1];
+  for (const el of document.querySelectorAll("[data-pi-hf]")) el.hidden = k !== "hf";
+};
+function wsPiSource() {
+  const k = $("ws-pi-kind").value, v = $("ws-pi-src").value.trim();
+  if (k === "hf") return {hf: v, revision: $("ws-pi-rev").value.trim() || undefined, pattern: $("ws-pi-pattern").value.trim() || undefined};
+  return {[k]: v};
+}
+async function wsPiStart(body, btn) {
+  wsError("");
+  for (const k of Object.keys(body)) if (body[k] === "" || body[k] === undefined) delete body[k];
+  btn.disabled = true;
+  try {
+    // never sent to another machine: no "node", whatever the Run on choice is
+    const j = await wsFetch("v1/workshop/jobs", {method: "POST", body: JSON.stringify(body)});
+    toast("success", `Job #${j.id} queued`, body.retry_of ? "sent-back files: read again with every check on" : body.kind === "private-data" ? "Drishti captions: the counts go on the dataset's card" : "private import: its counts show below");
+    refreshJobs();
+  } catch (e) { wsError(e.message); }
+  finally { btn.disabled = false; }
+}
+$("ws-pi-go").onclick = async (e) => {
+  const btn = e.currentTarget, name = $("ws-pi-name").value.trim(), source = wsPiSource();
+  if (!name || !Object.values(source)[0]) { wsError("Give the import a name and a source."); return; }
+  wsError("");
+  btn.disabled = true;
+  let p;
+  try { p = await wsFetch("v1/workshop/private-import/probe", {method: "POST", body: JSON.stringify({source})}); }
+  catch (err) { wsError(err.message); btn.disabled = false; return; }
+  btn.disabled = false;
+  const what = p.network ? "Fetch" : "Copy";
+  if (!confirm(`${what} this source into the private quarantine?\n\n${p.what}\n${fmtBytes(p.bytes || 0)} (${p.bytes} bytes) in ${p.files} files` +
+    `${p.commit ? `\ncommit ${p.commit}` : ""}\n\nNothing is released until every item has passed the checks on this PC.`)) return;
+  wsPiStart({kind: "private-import", name, source, attestation: $("ws-pi-attest").value.trim(), confirm_bytes: p.bytes,
+    drishti: $("ws-pi-drishti").checked}, btn);
+};
+const wsPiCounts = (c) => c ? `fetched ${c.fetched ?? 0} · checked ${c.checked ?? 0} of ${c.items ?? 0} · rejected ${c.rejected ?? 0} · ` +
+  `deleted ${c.deleted ?? 0} · released ${c.released ?? 0}` + (c.drishti_pairs || c.captions ? ` · Drishti pairs ${c.drishti_pairs ?? 0}` : "") : "";
+let wsPiAt = 0;
+async function wsPiRefresh(jobs) {
+  const live = jobs.filter((x) => (x.kind === "private-import" || x.kind === "private-data") && (x.state === "running" || x.state === "queued"));
+  const last = jobs.find((x) => x.kind === "private-import");
+  const job = live[0] || last;
+  $("ws-pi-status").innerHTML = job ? `<p><strong>#${job.id} ${esc(job.state)}</strong>${job.progress?.counts ? ` · ${esc(wsPiCounts(job.progress.counts))}` : ""}</p>` +
+    (job.state === "failed" && job.error ? `<p class="muted">Stopped: ${esc(job.error)}</p>` : "") : "";
+  if (Date.now() - wsPiAt < 3000 && live.length) return;
+  wsPiAt = Date.now();
+  let l;
+  try { l = await wsFetch("v1/workshop/private-imports"); } catch (e) { return; }
+  const rows = (l.imports || []).map((i) => `<li><span class="mono">${esc(i.id)}</span> · ${esc(i.status)} · ${esc(wsPiCounts(i.counts))}` +
+    (i.reason ? `<br><span class="muted">${esc(i.reason)}</span>` : "") +
+    (live.length ? "" : ` <button type="button" class="st-btn st-btn--ghost" data-pi-resume="${esc(i.id)}" data-pi-name="${esc(i.name)}">Check again</button>` +
+      ` <button type="button" class="st-btn st-btn--ghost" data-pi-discard="${esc(i.id)}">Discard</button>`) + "</li>");
+  const sets = (l.datasets || []).map((d) => `<li><span class="ws-tag ws-tag--private">private</span> <span class="mono">${esc(d.name)}</span>` +
+    (live.length ? "" : ` <button type="button" class="st-btn st-btn--ghost" data-pi-caption="${esc(d.name)}" title="Describe its pictures with the local private model (Private data's model, else the loaded one); each caption is checked again">Caption for Drishti</button>`) +
+    (d.drishti ? ` <button type="button" class="st-btn st-btn--ghost" data-pi-drishti="${esc(d.drishti)}">Use in Drishti training</button>` : "") + "</li>");
+  $("ws-pi-list").innerHTML = (rows.length ? `<p>In quarantine (nothing in it is used or shown):</p><ul>${rows.join("")}</ul>` : "") +
+    (sets.length ? `<p>Released:</p><ul>${sets.join("")}</ul>` : "") +
+    `<p class="muted">Check models go in <code>${esc(l.check_models || "")}</code> (see docs/internal/PRIVATE-DATA.md).</p>`;
+  for (const b of document.querySelectorAll("[data-pi-resume]")) b.onclick = (e) =>
+    wsPiStart({kind: "private-import", name: b.dataset.piName, resume: b.dataset.piResume}, e.currentTarget);
+  // the Train step pre-filled with the released pairs; it is marked private there, so it never gets a "node"
+  for (const b of document.querySelectorAll("[data-pi-drishti]")) b.onclick = () => wsUseForDrishti(b.dataset.piDrishti);
+  // pictures without captions: described by a local private model that reads images (never a remote one), each caption
+  // through the fixed gates and the text check models, into the dataset's drishti.jsonl (resumable; asks nothing twice)
+  for (const b of document.querySelectorAll("[data-pi-caption]")) b.onclick = (e) => {
+    const model = $("ws-p-model").value.trim();
+    if (!model) { toast("error", "Pick a model", "Choose the model in Private data's Model field first."); return; }
+    if (!confirm(`Caption the pictures of ${b.dataset.piCaption} for Drishti with ${model}?\n\n` +
+      "Only a local model marked private, uncensored or abliterated that reads images is used. A caption flagged as involving " +
+      "a minor deletes its picture from the dataset and blocks it; other refusals only leave the pair out.")) return;
+    wsPiStart({kind: "private-data", from_import: b.dataset.piCaption, model, drishti: true}, e.currentTarget);
+  };
+  for (const b of document.querySelectorAll("[data-pi-discard]")) b.onclick = async () => {
+    if (!confirm(`Delete everything import ${b.dataset.piDiscard} holds in quarantine? It cannot be undone.`)) return;
+    try { await wsFetch(`v1/workshop/private-imports/${encodeURIComponent(b.dataset.piDiscard)}/discard`, {method: "POST"}); } catch (e) { wsError(e.message); }
+    wsPiAt = 0; refreshJobs();
+  };
+}
+
+// A released private dataset's drishti.jsonl into the Train step. The data field carries data-private (the job is sent
+// without "node": the server keeps a training on private data on this PC anyway) and data-drishti-vision (the pairs
+// are picture + caption rows for the vision projector). The step switches to vision training: the image encoder's
+// field (sent as "vision", `train --vision`) shows and takes the focus.
+function wsUseForDrishti(path) {
+  const data = $("ws-t-data");
+  data.value = path;
+  data.dataset.private = "1";
+  data.dataset.drishtiVision = "1";
+  wsStep("train");
+  $("ws-t-vision-field").hidden = false;
+  data.dispatchEvent(new Event("change"));
+  $("ws-t-vision").focus();
+  toast("info", "Train step filled", "the Drishti pairs are private: this training runs on this PC only, and what it makes is marked private; pick the image encoder (SigLIP2)");
+}
+$("ws-t-data").addEventListener("input", () => {
+  delete $("ws-t-data").dataset.private;
+  delete $("ws-t-data").dataset.drishtiVision;
+  $("ws-t-vision-field").hidden = true;
+});
+
+// ------------------------------------------------------------------ Workshop: cleaning a dataset
+const wsLines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);
+$("ws-c-add-btn").onclick = () => {
+  const p = $("ws-c-add").value.trim();
+  if (!p) return;
+  if (!wsLines("ws-c-inputs").includes(p)) { const box = $("ws-c-inputs"); box.value = (box.value.trim() ? box.value.trim() + "\n" : "") + p; }
+  $("ws-c-add").value = "";
+};
+$("ws-clean").onclick = (e) => {
+  const n = (id) => { const v = $(id).value.trim(); return v === "" ? "" : Number(v); };
+  wsSubmit({kind: "clean", inputs: wsLines("ws-c-inputs"), exclude: wsLines("ws-c-exclude"), model: $("ws-c-model").value.trim(),
+    max_len: n("ws-c-maxlen"), min_answer_tokens: n("ws-c-min"), min_answer_ratio: n("ws-c-ratio"), max_repeat: n("ws-c-repeat"),
+    dedupe: $("ws-c-dedupe").value, near: n("ws-c-near"), lang_match: $("ws-c-lang").checked, cap_per_language: n("ws-c-cap"),
+    seed: n("ws-c-seed"), output: $("ws-c-out").value.trim()}, e.currentTarget);
 };
 
 // ------------------------------------------------------------------ Workshop: the model library (recipes)
@@ -5076,8 +5878,8 @@ $("ws-r-del").onclick = async () => {
 // Paths are the server's: jobs run there. From another device, Upload sends a file or a whole folder into the
 // server's uploads folder (streamed, any size) and fills the field with its server path.
 const WS_PICK_FOLDER = {hf: true, adapters: true};
-const WS_PICK_EXT = {gguf: ".gguf", datasets: ".jsonl"};
-const WS_PICK_KIND = {hf: "hf-model", adapters: "adapter", gguf: "gguf", datasets: "dataset"};
+const WS_PICK_EXT = {gguf: ".gguf", datasets: ".jsonl", prompts: ".txt"};
+const WS_PICK_KIND = {hf: "hf-model", adapters: "adapter", gguf: "gguf", datasets: "dataset", prompts: "prompts"};
 for (const input of document.querySelectorAll("[data-ws-pick]")) {
   const row = document.createElement("div");
   row.className = "ws-pathrow";
@@ -5196,6 +5998,373 @@ async function wsUploadRun(items, folderName) {
   finally { $("ws-upload").hidden = true; wsUp.xhr = null; }
 }
 $("ws-up-cancel").onclick = () => { wsUp.cancelled = true; wsUp.xhr?.abort(); };
+
+// ------------------------------------------------------------------ Workshop › Train: the form, its estimate, the curve
+const wsTrainDev = () => $("ws-t-devs").querySelector('[aria-checked="true"]')?.dataset.dev || "cpu";
+$("ws-t-devs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dev]");
+  if (!b) return;
+  for (const x of $("ws-t-devs").children) x.setAttribute("aria-checked", String(x === b));
+  wsTrainEstimateSoon();
+});
+function wsTrainReq() {
+  const num = (id) => { const v = $(id).value.trim(); return v === "" ? undefined : Number(v); };
+  const targets = [...$("ws-t-targets").querySelectorAll("input:checked")].map((c) => c.value);
+  const stream = $("ws-t-stream").value, lisa = num("ws-t-lisa");
+  return {kind: "train", model: $("ws-t-model").value.trim(), data: $("ws-t-data").value.trim(), devices: wsTrainDev(),
+          rank: num("ws-t-rank"), epochs: num("ws-t-epochs"), lr: num("ws-t-lr"), max_len: num("ws-t-len"), train_layers: num("ws-t-layers"),
+          targets: targets.length ? targets.join(",") : undefined, gradient_checkpointing: $("ws-t-ckpt").checked,
+          stream_layers: stream || undefined, stream_buffers: stream ? num("ws-t-buffers") : undefined,
+          lisa_layers: lisa, lisa_interval: lisa ? num("ws-t-lisa-every") : undefined,
+          vision: (!$("ws-t-vision-field").hidden && $("ws-t-vision").value.trim()) || undefined,
+          output: $("ws-t-out").value.trim() || undefined};
+}
+// layer by layer: the buffers and the interval only mean something with streaming and LISA on
+function wsTrainLayerFields() {
+  const stream = !!$("ws-t-stream").value, lisa = $("ws-t-lisa").value.trim() !== "";
+  $("ws-t-buffers").disabled = !stream;
+  $("ws-t-lisa-every").disabled = !lisa;
+  // streaming replays each block from its streamed weights: checkpointing is on with it
+  if (stream) $("ws-t-ckpt").checked = true;
+  $("ws-t-ckpt").disabled = stream;
+}
+for (const id of ["ws-t-stream", "ws-t-lisa"]) $(id).addEventListener("input", wsTrainLayerFields);
+let wsEstTimer = null, wsEstSeq = 0;
+function wsTrainEstimateSoon() { clearTimeout(wsEstTimer); wsEstTimer = setTimeout(wsTrainEstimate, 700); }
+async function wsTrainEstimate() {
+  const req = wsTrainReq();
+  if (!req.model || !req.data) return;
+  const seq = ++wsEstSeq, box = $("ws-t-estimate"), body = $("ws-t-est-body");
+  box.hidden = false;
+  body.innerHTML = '<p class="muted small">Estimating…</p>';
+  try {
+    const e = await wsFetch("v1/workshop/estimate", {method: "POST", body: JSON.stringify(req)});
+    if (seq !== wsEstSeq) return;
+    // per card: fits beside what is loaded now, fits once the chat model is unloaded for the run, or not at all
+    const idle = new Map((e.fits_gpu_idle || []).map((g) => [g.index, g.fits]));
+    const gpus = (e.fits_gpu || []).map((g) => {
+      const empty = idle.get(g.index);
+      const [cls, say] = g.fits ? ["", "fits"] : empty ? ["st-badge--queued", "fits once the chat model is unloaded"] : ["st-badge--error", "does not fit"];
+      return `<span class="st-badge ${cls}">GPU ${g.index}: ${say}</span>`;
+    }).join("");
+    const ram = e.fits_ram != null ? `<span class="st-badge ${e.fits_ram ? "" : "st-badge--error"}">RAM: ${e.fits_ram ? "fits" : "does not fit"}</span>` : "";
+    // the GPUs are checked against what is free now; the chat model gives its share back for the run
+    const chat = $("model-select").selectedOptions[0]?.textContent;
+    const note = req.devices !== "cpu" && (e.fits_gpu || []).some((g) => !g.fits && !idle.get(g.index))
+      ? `<p class="small">The GPU check is against the memory free now, with ${esc(chat || "the chat model")} loaded. It is unloaded for the run, which frees its share of each card: compare the run's need on the busiest card (the line "split over the devices") with each card's total.</p>` : "";
+    body.innerHTML = `<div class="ws-est"><div class="ws-est__fit">${ram}${req.devices !== "cpu" ? gpus : ""}</div>${note}` +
+      `<ul>${(e.lines || []).map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>`;
+  } catch (err) { if (seq === wsEstSeq) body.innerHTML = `<p class="msg-error">${esc(err.message)}</p>`; }
+}
+for (const id of ["ws-t-model", "ws-t-data", "ws-t-rank", "ws-t-epochs", "ws-t-lr", "ws-t-len", "ws-t-layers", "ws-t-ckpt", "ws-t-stream", "ws-t-buffers",
+                  "ws-t-lisa", "ws-t-lisa-every"]) $(id).addEventListener("change", wsTrainEstimateSoon);
+$("ws-t-targets").addEventListener("change", wsTrainEstimateSoon);
+$("ws-t-est").onclick = wsTrainEstimate;
+$("ws-t-start").onclick = (e) => {
+  const req = wsTrainReq();
+  if (req.devices !== "cpu") {
+    const cards = req.devices.split(",").map((d) => `GPU ${d.split(":")[1]}`).join(" and ");
+    const model = $("model-select").selectedOptions[0]?.textContent || "the chat model";
+    if (!confirm(`This training run uses ${cards}.\n\n${model} is unloaded while it runs, chats wait, and the model is loaded again when it ends.\n\nStart it?`)) return;
+  }
+  wsSubmit(req, e.currentTarget);
+};
+// the curve of the latest training run, while the Train step shows (its points come with the job's detail)
+let wsCurveId = null, wsCurveAt = 0;
+function wsChart(points) {
+  const loss = points.filter((p) => p.loss != null), evals = points.filter((p) => p.eval_loss != null);
+  const all = [...loss.map((p) => p.loss), ...evals.map((p) => p.eval_loss)];
+  if (!all.length) return '<p class="muted small">No steps yet.</p>';
+  const steps = points.map((p) => p.step || 0), x0 = Math.min(...steps), x1 = Math.max(...steps, x0 + 1);
+  let y0 = Math.min(...all), y1 = Math.max(...all);
+  const pad = (y1 - y0) * 0.1 || 0.1; y0 -= pad; y1 += pad;
+  const W = 600, H = 220, L = 44, R = 12, T = 12, B = 26;
+  const X = (s) => L + ((s - x0) / (x1 - x0)) * (W - L - R), Y = (v) => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  const ticks = [y1 - pad, (y0 + y1) / 2, y0 + pad];
+  const line = loss.map((p) => `${X(p.step).toFixed(1)},${Y(p.loss).toFixed(1)}`).join(" ");
+  return `<svg class="ws-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Training loss ${fmt(loss[0]?.loss, 3)} to ${fmt(loss.at(-1)?.loss, 3)} over ${loss.length} steps">` +
+    ticks.map((t) => `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(t)}" y2="${Y(t)}"></line><text x="4" y="${Y(t) + 4}">${fmt(t, 2)}</text>`).join("") +
+    `<text x="${L}" y="${H - 6}">step ${x0}</text><text x="${W - R - 60}" y="${H - 6}">step ${x1}</text>` +
+    (loss.length > 1 ? `<polyline class="loss" points="${line}"></polyline>` : loss.map((p) => `<circle cx="${X(p.step)}" cy="${Y(p.loss)}" r="4" fill="var(--st-accent)"></circle>`).join("")) +
+    evals.map((p) => `<circle class="eval" cx="${X(p.step)}" cy="${Y(p.eval_loss)}" r="4.5"></circle>`).join("") + `</svg>` +
+    `<div class="ws-legend"><span><i></i>training ${fmt(loss[0]?.loss, 3)} → ${fmt(loss.at(-1)?.loss, 3)}</span>` +
+    (evals.length ? `<span><i class="e"></i>held out ${fmt(evals.at(-1).eval_loss, 3)}</span>` : "") + `</div>`;
+}
+async function wsCurveRefresh(jobs) {
+  const panel = document.querySelector('[data-ws-panel="train"]');
+  if (!panel || panel.hidden) return;
+  const t = (jobs || ws.jobs).find((x) => x.kind === "train");
+  if (!t) { $("ws-t-curve").hidden = true; return; }
+  const live = t.state === "running" || t.state === "queued";
+  if (t.id === wsCurveId && !live && Date.now() - wsCurveAt < 60000) return;
+  wsCurveId = t.id; wsCurveAt = Date.now();
+  try {
+    const d = await wsFetch(`v1/workshop/jobs/${t.id}`);
+    $("ws-t-curve").hidden = false;
+    $("ws-t-curve-title").textContent = `Loss · training #${t.id}`;
+    $("ws-t-curve-note").textContent = `${t.state}${d.progress?.total ? ` · step ${d.progress.done} of ${d.progress.total}` : ""}`;
+    $("ws-t-chart").innerHTML = wsChart(d.points || []);
+  } catch (e) { /* the chart stays as it was */ }
+}
+
+// ------------------------------------------------------------------ Workshop: Refine › Abliterate's result
+// The newest abliterate job: the layer table (each block's separation of the two prompt sets; the chosen one marked)
+// and, with a check, how often the model refused before and after.
+let wsAblitId = null, wsAblitAt = 0;
+async function wsAblitRefresh(jobs) {
+  const panel = document.querySelector('[data-ws-panel="abliterate"]');
+  if (!panel || panel.hidden) return;
+  const t = (jobs || ws.jobs).find((x) => x.kind === "abliterate");
+  if (!t) { $("ws-a-result").hidden = true; return; }
+  const live = t.state === "running" || t.state === "queued";
+  if (t.id === wsAblitId && !live && Date.now() - wsAblitAt < 60000) return;
+  wsAblitId = t.id; wsAblitAt = Date.now();
+  try {
+    const d = await wsFetch(`v1/workshop/jobs/${t.id}`);
+    const pts = d.points || [], tbl = pts.find((p) => p.layers), checks = pts.filter((p) => p.check);
+    $("ws-a-result").hidden = false;
+    $("ws-a-result-title").textContent = `Result · abliterate #${t.id}`;
+    $("ws-a-result-note").textContent = `${t.state}${d.progress?.total && live ? ` · ${d.progress.done} of ${d.progress.total}` : ""}`;
+    const pct = (v) => v == null ? "–" : `${Math.round(v * 100)}%`;
+    const rate = checks.length ? `<table class="ws-ab__check"><thead><tr><th></th><th>Refused (held-out refused prompts)</th><th>Refused (ordinary)</th><th>Answer loss</th></tr></thead><tbody>` +
+      checks.map((c) => `<tr><th>${c.check === "before" ? "Before" : "After"}</th><td>${pct(c.result?.harmful_refusal_rate)}</td><td>${pct(c.result?.harmless_refusal_rate)}</td>` +
+        `<td class="mono">${c.result?.harmless_loss == null ? "–" : c.result.harmless_loss.toFixed(3)}</td></tr>`).join("") + "</tbody></table>" : "";
+    const layers = tbl?.layers || [], best = Math.max(1e-9, ...layers.map((l) => l.separation || 0));
+    const rows = layers.map((l, i) => `<li${i === tbl.chosen ? ' aria-current="true"' : ""}><span class="mono">${l.block}${l.pass ? `:${l.pass}` : ""}</span>` +
+      `<span class="ws-ab__bar${l.eligible ? "" : " ws-ab__bar--out"}"><i style="width:${(100 * (l.separation || 0) / best).toFixed(1)}%"></i></span>` +
+      `<span class="mono">${(l.separation || 0).toFixed(2)}</span></li>`).join("");
+    $("ws-a-result-body").innerHTML = `<div class="ws-est">${rate}${layers.length ? `<p class="muted small">Separation of the two sets after each block (block:pass in a loop); auto picks the best between 30 and 70 % deep, marked.</p><ol class="ws-ab__layers">${rows}</ol>` : ""}` +
+      (t.state === "done" ? `<p class="small"><span class="ws-tag ws-tag--private">private</span> ${esc(wsJobOut(t))}</p>` : "") + "</div>";
+  } catch (e) { /* the card stays as it was */ }
+}
+
+// ------------------------------------------------------------------ Workshop: Train › Test and Train › Grade and train
+// Both run the regression suite (plan Part G). A run on the GPUs takes them from the chat model, as training does: the
+// confirm dialog is the owner's yes for it (each grade-and-train round's training and tests run in that one job).
+const wsSegDev = (id) => $(id).querySelector('[aria-checked="true"]')?.dataset.dev || "cpu";
+for (const id of ["ws-g-devs", "ws-gt-devs"]) $(id).addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dev]");
+  if (b) for (const x of $(id).children) x.setAttribute("aria-checked", String(x === b));
+});
+function wsGpuYes(devices, what) {
+  if (devices === "cpu") return true;
+  const cards = devices.split(",").map((d) => `GPU ${d.split(":")[1]}`).join(" and ");
+  const model = $("model-select").selectedOptions[0]?.textContent || "the chat model";
+  return confirm(`${what} uses ${cards}.\n\n${model} is unloaded while it runs, chats wait, and the model is loaded again when it ends.\n\nStart it?`);
+}
+$("ws-g-start").onclick = (e) => {
+  const req = {kind: "regress", model: $("ws-g-model").value.trim(), adapter: $("ws-g-adapter").value.trim(), suite: $("ws-g-suite").value.trim(),
+               passes: $("ws-g-passes").value.trim(), against: $("ws-g-against").value.trim(), devices: wsSegDev("ws-g-devs"), output: $("ws-g-out").value.trim()};
+  const gguf = $("ws-g-gguf").value.trim(), eargs = $("ws-g-engine-args").value.trim(), judge = $("ws-g-judge").value.trim();
+  if (gguf) { req.engine_gguf = gguf; if (eargs) req.engine_args = eargs; }
+  if (judge) req.judge_model = judge;
+  // the engine on a GPU takes the GPUs as the Workshop's model does
+  const engineGpu = gguf && /--devices\s+\S*(cuda|hip|wgpu|vulkan|metal):/.test(eargs);
+  const devs = req.devices !== "cpu" ? req.devices : engineGpu ? (eargs.match(/--devices\s+(\S+)/)[1].split(",").filter((d) => !d.startsWith("cpu")).map((d) => d.split("=")[0]).join(",")) : "cpu";
+  if (wsGpuYes(devs, "This test run")) wsSubmit(req, e.currentTarget);
+};
+$("ws-gt-start").onclick = (e) => {
+  const num = (id) => { const v = $(id).value.trim(); return v === "" ? undefined : Number(v); };
+  const req = {kind: "grade-train", model: $("ws-gt-model").value.trim(), adapter: $("ws-gt-adapter").value.trim(), data: $("ws-gt-data").value.trim(),
+               suite: $("ws-gt-suite").value.trim(), grader: $("ws-gt-grader").value, samples: num("ws-gt-samples"), rounds: num("ws-gt-rounds"),
+               temperature: num("ws-gt-temp"), max_tokens: num("ws-gt-tokens"), lr: num("ws-gt-lr"), epochs: num("ws-gt-epochs"),
+               passes: $("ws-gt-passes").value.trim(), devices: wsSegDev("ws-gt-devs"), output: $("ws-gt-out").value.trim()};
+  const rounds = req.rounds || 1;
+  if (wsGpuYes(req.devices, `Grade and train (${rounds} round${rounds > 1 ? "s" : ""}: sampling, training and the tests in each)`)) wsSubmit(req, e.currentTarget);
+};
+// ------------------------------------------------------------------ Workshop: Build › Branch, Merge branches, Grow
+// Growing Mula (docs/MODEL-WORKSHOP-PLAN.md): a branch or heal on the GPUs takes them from the chat model, as training
+// does, so it goes through the same confirm; so does a merge or grow whose centroid pass runs on a GPU.
+for (const id of ["ws-b-devs", "ws-mb-devs", "ws-gr-devs"]) $(id).addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dev]");
+  if (b) for (const x of $(id).children) x.setAttribute("aria-checked", String(x === b));
+});
+const wsNum = (id) => { const v = $(id).value.trim(); return v === "" ? undefined : Number(v); };
+function wsBranchReq(kind) {
+  const r = {kind, model: $("ws-b-root").value.trim(), native: $("ws-b-native").value, rank: wsNum("ws-b-rank"),
+             gate_suite: $("ws-b-gate").value.trim(), devices: wsSegDev("ws-b-devs")};
+  if (kind === "branch") {
+    Object.assign(r, {data: $("ws-b-data").value.trim(), hours: wsNum("ws-b-hours"), branch_name: $("ws-b-name").value.trim(),
+                      output: $("ws-b-out").value.trim()});
+    if ($("ws-b-attn").checked) r.attention = true;
+  } else Object.assign(r, {data: $("ws-h-data").value.trim(), hours: wsNum("ws-h-hours"), merged: $("ws-h-merged").value.trim()});
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  return r;
+}
+$("ws-branch").onclick = (e) => { const r = wsBranchReq("branch"); if (wsGpuYes(r.devices, "This branch training")) wsSubmit(r, e.currentTarget); };
+$("ws-heal").onclick = (e) => { const r = wsBranchReq("heal"); if (wsGpuYes(r.devices, "Healing the root")) wsSubmit(r, e.currentTarget); };
+function wsMbEst() {
+  const k = wsLines("ws-mb-branches").length + ($("ws-mb-rootx").checked ? 1 : 0);
+  const top = Number($("ws-mb-topk").value) || 2;
+  $("ws-mb-est").innerHTML = k ? `<p class="small">K = <b>${k}</b> expert${k > 1 ? "s" : ""} per block, ${Math.min(top, k)} per token${top > k ? ` <span class="msg-error">(top-k is above the ${k} experts)</span>` : ""}.</p>`
+                               : '<p class="muted small">List the branch adapters to merge.</p>';
+}
+for (const id of ["ws-mb-branches", "ws-mb-topk", "ws-mb-rootx"]) $(id).addEventListener("input", wsMbEst);
+$("ws-mb-rootx").addEventListener("change", wsMbEst);
+wsMbEst();
+$("ws-merge-branches").onclick = (e) => {
+  const data = wsLines("ws-mb-data");
+  const r = {kind: "merge-branches", root: $("ws-mb-root").value.trim(), branches: wsLines("ws-mb-branches"), top_k: wsNum("ws-mb-topk"),
+             dense_type: $("ws-mb-dense").value, centroid_rows: wsNum("ws-mb-rows"), pre_tokenizer: $("ws-mb-pre").value.trim(),
+             devices: wsSegDev("ws-mb-devs"), output: $("ws-mb-out").value.trim()};
+  if (data.length) r.data = data;
+  if ($("ws-mb-rootx").checked) { r.root_expert = true; r.root_data = $("ws-mb-rootdata").value.trim(); }
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  if (wsGpuYes(r.devices, "The merge's centroid pass")) wsSubmit(r, e.currentTarget);
+};
+$("ws-grow").onclick = (e) => {
+  const r = {kind: "grow", input: $("ws-gr-in").value.trim(), root: $("ws-gr-root").value.trim(), branch: $("ws-gr-branch").value.trim(),
+             data: $("ws-gr-data").value.trim(), top_k: wsNum("ws-gr-topk"), centroid_rows: wsNum("ws-gr-rows"),
+             devices: wsSegDev("ws-gr-devs"), output: $("ws-gr-out").value.trim()};
+  for (const k of Object.keys(r)) if (r[k] === undefined) delete r[k];
+  if (wsGpuYes(r.devices, "Growing the mixture")) wsSubmit(r, e.currentTarget);
+};
+// the report card: one row per test and pass count, a regression marked (and listed above the table)
+function wsReportTable(r) {
+  const f = (v, d = 3) => v == null ? "–" : Number(v).toFixed(d);
+  const regs = r.regressions || [];
+  const head = regs.length
+    ? `<p class="ws-rep__alert" role="status"><b>${regs.length} regression${regs.length > 1 ? "s" : ""}</b>: ${regs.map((g) => `${esc(g.test)} at ${g.passes} pass${g.passes > 1 ? "es" : ""} (${f(g.before)} → ${f(g.after)})`).join(", ")}</p>`
+    : (r.against || []).length ? '<p class="small">No regressions beyond noise.</p>' : '<p class="muted small">No earlier report to compare with: this one is the first.</p>';
+  const rows = (r.results || []).map((t) => {
+    const c = t.compared;
+    const vs = !c ? "" : c.regressed ? `worse ${f(c.delta)}` : c.improved ? `better +${f(c.delta)}` : `same (${c.delta >= 0 ? "+" : ""}${f(c.delta)})`;
+    const cls = c?.regressed ? ' class="ws-rep__bad"' : c?.improved ? ' class="ws-rep__good"' : "";
+    const val = t.error ? `<span class="msg-error small">${esc(String(t.error).slice(0, 120))}</span>` : `<span class="mono">${f(t.value)}</span>`;
+    return `<tr${cls}><th>${esc(t.test)}</th><td class="mono">${t.passes}</td><td>${esc(t.metric || "")}${t.higher_is_better === false ? " ↓" : ""}</td><td>${val}</td>` +
+      `<td class="mono">${t.ci ? `${f(t.ci[0])} – ${f(t.ci[1])}` : "–"}</td><td class="mono">${t.n ?? 0}${t.skipped ? ` <small class="muted">+${t.skipped} left out</small>` : ""}</td><td>${vs}</td></tr>`;
+  }).join("");
+  const net = r.sandbox ? `<p class="muted small">Code ran with CPU and memory limits${r.sandbox.network_isolated ? " and no network" : "; this PC would not give it a network of its own, so it was not cut off from the network"}.</p>` : "";
+  // repetition: how many answers were flagged; the engine's speed; the samples to read, beside the earlier report's
+  const reps = (r.results || []).filter((t) => t.kind === "repeat" && !t.error).map((t) => `<p class="small">${esc(t.test)} at ${t.passes} pass${t.passes > 1 ? "es" : ""}: ` +
+    `${t.extra?.flagged ?? 0} of ${t.n ?? 0} answers repeat themselves (over ${t.extra?.threshold}); distinct-2 ${f(t.extra?.distinct_2)}, repeated 4-grams ${f(t.extra?.repeated_4grams)}.</p>`).join("");
+  const speed = (r.engine?.speed || []).map((x) => `<p class="muted small">Rust engine at ${x.passes} pass${x.passes > 1 ? "es" : ""}: ${x.requests} answers, ${x.generated} tokens at ${f(x.tokens_per_second, 1)} tokens/s.</p>`).join("");
+  const pre = (txt) => `<pre class="mono small ws-rep__sample">${esc(txt || "")}</pre>`;
+  const samples = (r.results || []).filter((t) => t.kind === "samples" && !t.error).map((t) => {
+    const before = t.extra?.before?.answers || [];
+    return `<details class="ws-rep__samples"><summary>${esc(t.test)} at ${t.passes} pass${t.passes > 1 ? "es" : ""}: ${(t.extra?.answers || []).length} answers${before.length ? ", beside the earlier report's" : ""}</summary>` +
+      (t.extra?.answers || []).map((a) => {
+        const old = before.find((b) => b.id === a.id);
+        return `<div class="ws-rep__pair"><p class="small"><b>${esc(a.id)}</b> ${esc(String(a.prompt || "").slice(0, 400))}</p>${old ? `<p class="muted small">Before</p>${pre(old.answer)}<p class="muted small">Now</p>` : ""}${pre(a.answer)}</div>`;
+      }).join("") + "</details>";
+  }).join("");
+  return `<div class="ws-est">${head}<div class="ws-rep__wrap"><table class="ws-ab__check ws-rep"><thead><tr><th>Test</th><th>Passes</th><th>Metric</th><th>Value</th><th>95% interval</th><th>Items</th><th>Against earlier</th></tr></thead>` +
+    `<tbody>${rows}</tbody></table></div>${reps}${speed}${samples}${net}</div>`;
+}
+let wsTestId = null, wsTestAt = 0;
+async function wsTestRefresh(jobs) {
+  const panel = document.querySelector('[data-ws-panel="test"]');
+  if (!panel || panel.hidden) return;
+  const t = (jobs || ws.jobs).find((x) => x.kind === "regress");
+  if (!t) { $("ws-g-result").hidden = true; return; }
+  const live = t.state === "running" || t.state === "queued";
+  if (t.id === wsTestId && !live && Date.now() - wsTestAt < 60000) return;
+  wsTestId = t.id; wsTestAt = Date.now();
+  try {
+    const d = await wsFetch(`v1/workshop/jobs/${t.id}`);
+    $("ws-g-result").hidden = false;
+    $("ws-g-result-title").textContent = `Report · test #${t.id}`;
+    $("ws-g-result-note").textContent = `${t.state}${live && d.progress?.total ? ` · ${d.progress.message || ""} ${d.progress.done} of ${d.progress.total}` : ""}`;
+    const rep = d.result?.report;
+    $("ws-g-result-body").innerHTML = rep ? wsReportTable(rep) + `<p class="muted small mono">${esc(wsJobOut(t))}</p>`
+      : t.state === "failed" ? `<p class="msg-error">${esc(d.error || "failed")}</p>`
+      : `<ul class="muted small">${(d.log || []).slice(-6).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`;
+  } catch (e) { /* the card stays as it was */ }
+}
+let wsGradeId = null, wsGradeAt = 0;
+async function wsGradeRefresh(jobs) {
+  const panel = document.querySelector('[data-ws-panel="grade"]');
+  if (!panel || panel.hidden) return;
+  const t = (jobs || ws.jobs).find((x) => x.kind === "grade-train");
+  if (!t) { $("ws-gt-result").hidden = true; return; }
+  const live = t.state === "running" || t.state === "queued";
+  if (t.id === wsGradeId && !live && Date.now() - wsGradeAt < 60000) return;
+  wsGradeId = t.id; wsGradeAt = Date.now();
+  try {
+    const d = await wsFetch(`v1/workshop/jobs/${t.id}`);
+    $("ws-gt-result").hidden = false;
+    $("ws-gt-result-title").textContent = `Rounds · grade and train #${t.id}`;
+    $("ws-gt-result-note").textContent = `${t.state}${live && d.progress?.total ? ` · ${d.progress.message || ""}` : ""}`;
+    const rounds = d.result?.rounds || [];
+    const table = rounds.length ? `<table class="ws-ab__check ws-rep"><thead><tr><th>Round</th><th>Answers</th><th>Good</th><th>Prompts kept</th><th>Regressions</th><th>Kept the adapter</th><th></th></tr></thead><tbody>` +
+      rounds.map((r) => `<tr${r.regressions ? ' class="ws-rep__bad"' : r.promoted ? ' class="ws-rep__good"' : ""}><th>${r.round}</th><td class="mono">${r.sampled ?? "–"}</td><td class="mono">${r.passing ?? "–"}</td>` +
+        `<td class="mono">${r.kept}</td><td class="mono">${r.regressions}</td><td>${r.promoted ? "yes" : "no"}</td><td class="small">${esc(r.note || "")}</td></tr>`).join("") + "</tbody></table>" : "";
+    const promoted = t.state === "done" ? `<p class="small">${d.result?.promoted ? `Adapter to use: <span class="mono">${esc(d.result.promoted)}</span>` : "Nothing beat the start: no adapter was kept."}</p>` : "";
+    const curve = (d.points || []).some((p) => p.loss != null) ? wsChart(d.points) : "";
+    $("ws-gt-result-body").innerHTML = t.state === "failed" ? `<p class="msg-error">${esc(d.error || "failed")}</p>`
+      : `<div class="ws-est">${table}${promoted}${curve}${live ? `<ul class="muted small">${(d.log || []).slice(-4).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}</div>`;
+  } catch (e) { /* the card stays as it was */ }
+}
+
+// ------------------------------------------------------------------ Workshop: the context column (wide screens only)
+// This machine (GET api/system) and the queue (GET api/queue: what runs, what waits and for how long, from the
+// server's learnt durations). Read only while the Workshop is open on a screen wide enough to show the column.
+let wsCtxTimer = null;
+const wsCtxOn = () => tab === "workshop" && getComputedStyle($("ws-ctx")).display !== "none";
+const wsMeter = (name, text, pct, note, tone = "") => `<div class="ws-meter"><div class="ws-meter__top"><span>${esc(name)}</span><span class="mono">${esc(text)}</span></div>
+  <div class="st-progress"${tone ? ` data-tone="${tone}"` : ""}><div class="st-progress__bar" style="width:${Math.min(100, Math.max(0, pct)).toFixed(0)}%"></div></div>${note ? `<small>${esc(note)}</small>` : ""}</div>`;
+async function wsCtxRefresh() {
+  clearTimeout(wsCtxTimer);
+  if (!wsCtxOn()) { wsCtxTimer = null; return; }
+  try {
+    const [sys, q] = await Promise.all([fetch("api/system", {headers: headers()}).then((r) => r.ok ? r.json() : null),
+                                        fetch("api/queue", {headers: headers()}).then((r) => r.ok ? r.json() : null)]);
+    if (sys) {
+      const gb = (mib) => (mib / 1024).toFixed(1);
+      const rows = (sys.gpus || []).map((g) => wsMeter(`GPU ${g.index} · ${String(g.name).replace(/^NVIDIA GeForce /, "")}`,
+        `${gb(g.memory_used_mib)} / ${gb(g.memory_total_mib)} GB`, (100 * g.memory_used_mib) / g.memory_total_mib,
+        [`${Math.round(g.util_pct)}% busy`, g.temperature_c != null ? `${Math.round(g.temperature_c)} °C` : "",
+         g.pcie ? `PCIe ${g.pcie.gen_max || g.pcie.gen} x${g.pcie.width}` : ""].filter(Boolean).join(" · ")));
+      if (sys.memory) rows.push(wsMeter("System RAM", `${gb(sys.memory.used_mib)} / ${gb(sys.memory.total_mib)} GB`,
+        (100 * sys.memory.used_mib) / sys.memory.total_mib, `${gb(sys.memory.total_mib - sys.memory.used_mib)} GB available`, "info"));
+      if (sys.cpu) rows.push(wsMeter("CPU", `${Math.round(sys.cpu.util_pct)}%`, sys.cpu.util_pct, `${sys.cpu.cores} cores · ${sys.cpu.threads} threads`, "info"));
+      $("ws-ctx-machine").innerHTML = rows.join("") || '<p class="muted small">No figures from this machine.</p>';
+    }
+    if (q) {
+      const learnt = q.learnt_s || {};
+      const need = (x) => x?.need?.text_model || "";
+      const typical = (x) => learnt[`${x.kind}:${need(x)}`];
+      let ahead = q.running ? Math.max(0, (typical(q.running) || 0) - (q.running.running_s || 0)) : 0;
+      const items = [];
+      if (q.running) {
+        // a prompt being read: how far, and the time left (from the metrics the page already has)
+        const lv = lastMetrics?.live, eta = promptEta(lv);
+        const reading = lv && lv.state === "reading" && lv.prompt_total;
+        if (eta) ahead = eta.left;
+        items.push({what: q.running.kind, state: reading ? "reading" : "running", time: wsDur(q.running.running_s || 0),
+          cls: reading ? "st-badge--reading" : "st-badge--generating", pct: reading ? (100 * lv.prompt_read) / lv.prompt_total : null,
+          id: q.running.id, act: q.running.kind === "chat" ? "Stop" : "",
+          line: `${q.running.label || need(q.running)}` + (reading ? ` · prompt ${fmt(lv.prompt_read)} of ${fmt(lv.prompt_total)}${eta ? ` · about ${wsDur(eta.left)} left` : ""}`
+            : typical(q.running) ? ` · usually about ${wsDur(typical(q.running))}` : "")});
+      }
+      for (const w of q.waiting || []) {
+        const at = queueStarts(q, w) ?? ahead;
+        items.push({what: w.kind, state: "waiting", time: at ? `starts in ~${wsDur(at)}` : "next", cls: "st-badge--queued",
+          line: w.label || need(w) || "", id: w.id, act: "Cancel"});
+        ahead += typical(w) || 0;
+      }
+      $("ws-ctx-count").textContent = items.length ? `${items.length} in the queue` : "";
+      $("ws-ctx-activity").innerHTML = (items.length ? items.map((a) => `<div class="ws-act"><div class="ws-act__top"><b>${esc(a.what)}</b>` +
+          `<span class="st-badge ${a.cls}">${a.state}</span><span class="muted">${esc(a.time)}</span></div><p>${esc(a.line)}</p>` +
+          (a.pct != null ? `<div class="st-progress" data-tone="info"><div class="st-progress__bar" style="width:${a.pct.toFixed(1)}%"></div></div>` : "") +
+          (a.act ? `<div><button class="st-btn st-btn--secondary req-cancel" data-q-cancel="${esc(a.id)}">${a.act}</button></div>` : "") + `</div>`).join("")
+        : '<p class="muted small">Nothing in the queue.</p>') +
+        `<p class="muted small">Loaded: ${esc(q.resident?.text_model || "no model")}</p>`;
+    }
+  } catch (e) { /* the column stays as it was */ }
+  wsCtxTimer = setTimeout(wsCtxRefresh, 5000);
+}
+window.addEventListener("resize", () => { if (wsCtxOn() && !wsCtxTimer) wsCtxRefresh(); });
+
+$("notify-btn").onclick = async () => {
+  let on = false;
+  try { on = localStorage.getItem("notify") === "on"; } catch (e) { /* off */ }
+  if (on) { try { localStorage.setItem("notify", "off"); } catch (e) { /* off */ } notifyButton(); return; }
+  const p = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+  if (p === "granted") { try { localStorage.setItem("notify", "on"); } catch (e) { /* off */ } toast("success", "Notifications on", "you hear when a long reply or a Workshop job finishes"); }
+  notifyButton();
+};
+notifyButton();
 
 // the step chosen last time (after the library and review code above, which it may call)
 wsStep(store.get("ws-step", "overview"));

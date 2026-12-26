@@ -21,7 +21,7 @@ pub async fn models(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let cur = s.mgr.current().await.map(|l| l.entry.id.clone());
     // only the models a request can reach: another name in a client's list would be answered by the loaded model
     let every = s.mgr.switch_on_request.load(std::sync::atomic::Ordering::Relaxed);
-    let shown = cur.clone().unwrap_or_else(|| s.mgr.default_id.clone());
+    let shown = cur.clone().unwrap_or_else(|| s.mgr.wanted_id());
     let data: Vec<Value> = s
         .mgr
         .models()

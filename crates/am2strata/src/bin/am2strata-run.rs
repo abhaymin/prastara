@@ -34,6 +34,10 @@ mod eval_run;
 mod bin_media;
 #[path = "../bin_ops.rs"]
 mod bin_ops;
+#[path = "../bin_vani.rs"]
+mod bin_vani;
+#[path = "../bin_skills.rs"]
+mod bin_skills;
 
 use clap::{Args, Parser, Subcommand};
 use std::io::{Read, Write};
@@ -154,16 +158,36 @@ enum Cmd {
         check_experts: usize,
     },
     /// the Workshop through the running server (its jobs show in the web app's Workshop tab):
-    /// convert <hf-folder> | quantize <gguf> --type q4_k | merge <base> <adapter> | strata <gguf> [--name N]
+    /// convert <hf-folder> | quantize <gguf> --type q4_k | merge <base> <adapter> | strata <gguf> [--name N] [--pack]
+    /// | pack <gguf> [--name N] [--mmproj p.gguf] [--profile f.strp] [--no-install] (a Kosha pack, installed as <name>-pack)
     /// | loop <hf-folder> 12..24x2 (a looped copy: blocks 12-23 run twice, behind gates that start closed)
+    /// | upcycle <hf-folder> 10x1 (a mixture of 10 experts, top-1, that starts as its base; train it, then export-moe)
+    /// | export-moe <upcycled-folder> [<adapter>] [--type q4_k] [--pack] (the real qwen3moe GGUF, quantized as it is written)
+    /// | branch <hf-folder> --data d.jsonl [--hours 2] [--gate-suite s.json] (Growing Mula: a native MXFP4 feed-forward LoRA on the root)
+    /// | heal <hf-folder> --data d.jsonl [--merged <folder>] (the root itself made native MXFP4)
+    /// | merge-branches <root> --branch a --branch b [--top-k 2] [--root-expert] (a qwen3moe GGUF, MXFP4 experts, router from centroids)
+    /// | grow <mula.gguf> --root <root> --branch c (one more expert; the others' bytes stay as they are)
+    /// | abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto] [--check 8] (a private copy)
     /// | datagen [<doc>] --source <doc> --recipe qa|chat|instruct|code|indic|translate --count 100 | upload <file>
     /// | dataset <jsonl> | library [<search>] | library-init <recipe>
+    /// | train <hf-folder> --data train.jsonl [--rank 16] [--devices cuda:0,cuda:1] [--stream-layers ram|disk|auto] [--stream-buffers 2]
+    ///   [--lisa-layers K --lisa-interval N] [--freeze-bottom N] (a LoRA adapter; layer by layer after Soup)
+    /// | regress <hf-folder> [<adapter>] --suite suite.json [--passes 1,2] [--against <report>] (the regression report card)
+    /// | grade-train <hf-folder> --data prompts.jsonl --suite suite.json [--grader code|judge] [--samples 4] [--rounds 1]
+    /// | clean <in.jsonl> [--input more.jsonl] [--tokenizer <hf-folder>] [--max-len 1024] [--min-answer-tokens 4] [--max-repeat 0.5]
+    ///   [--dedupe near|exact|off] [--lang-match] [--exclude held-out.jsonl] [--cap-per-language N] (a dataset cleaned, with its card)
+    /// | private-datasets | private-data-show <name> (kept items and dropped files, by name and reason only)
+    /// | private-data-keep|private-data-delete|private-data-retry <name> <sha256> (the owner's review of a dropped file;
+    ///   a minor-safety or age drop can only be kept blocked or deleted) | private-data-reread <name> --writer <model> (read sent-back files again)
+    /// | private-data-block <name> <id> (block a kept item: it leaves the dataset and its hash is blocked; stricter only)
     /// | jobs | job <id> | cancel <id> | files
+    /// Any job takes --node <worker>|any to run on another machine of the cluster (--keep-on-node leaves its outputs there)
     Workshop {
         action: String,
         /// convert/quantize/loop: the input; merge: the base model; job/cancel: the job id
         first: Option<String>,
-        /// merge: the adapter folder; loop: the blocks and passes, <start>..<end>[x<passes>]
+        /// merge: the adapter folder; loop: the blocks and passes, <start>..<end>[x<passes>]; upcycle: <experts>x<top-k>;
+        /// export-moe: the adapter trained on the upcycled folder
         second: Option<String>,
         #[arg(long)]
         out: Option<String>,
@@ -438,7 +462,7 @@ enum Cmd {
     },
     /// media generation from a terminal (docs/GAPS-PLAN B; docs/MEDIA.md has every example):
     /// image "prompt" [--size WxH] [--model M] [--n N] --out file.png | video "prompt" [--frames N] [--size WxH] [--format mp4|gif|apng] [--model M] --out file |
-    /// speak "text" [--voice V] [--model M] --out file.wav | transcribe <file> [--language xx] [--response-format json|text|srt|vtt|verbose_json] [--translate] [--out file] |
+    /// speak "text" [--voice V] [--model M] --out file.wav (or --words "a|b|c": each word alone, split into syllables; writes file-0.wav ... and file-words.json) | syllables <word.wav> --text <word> | sing-check <take> --score <score.json> [--from S] [--tonic-hz H] | transcribe <file> [--language xx] [--response-format json|text|srt|vtt|verbose_json] [--translate] [--out file] |
     /// song "prompt" [--lyrics file.txt] [--seconds N] --out file.wav | check <file> [--expect "text"] [--language xx] (prints each finding; exit 1 when any is not ok) |
     /// dub <request.json> [--out file.wav] | produce <plan.json> [--out file.wav] (posts the plan, polls step N of M every 3 s, then downloads the content) |
     /// job <id> [--out file] (the job status; with --out also its /content) |
@@ -456,6 +480,24 @@ enum Cmd {
         #[arg(long)]
         url: Option<String>,
         /// its own API key (default: from the run configs; or AM2STRATA_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// Vani, the voice studio (the web app's Vani tab): engines | voices | rm-voice <id> | speak "text" --out a.wav |
+    /// clone <clip> --name N --consent | design "description" | dub <audio> --language xx --out d.wav |
+    /// transcribe <audio> [--format srt] [--diarize] | audiobook <book.md> --out b.wav | dictate <rec> | talk <rec|"text"> [--lines history.json] --out reply.wav | batch <files|folder> |
+    /// watch | watch-add <folder> [--out dir] | watch-rm <id> | jobs | job <id>. Every engine and voice shows
+    /// its licence; --monetised refuses non-commercial ones. A file argument goes after --
+    Vani {
+        action: String,
+        /// the text, description, file or id the action works on
+        first: Option<String>,
+        #[command(flatten)]
+        o: bin_vani::VaniOpts,
+        #[arg(long)]
+        url: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
         #[arg(long, default_value = "~/Development/PolyStrata")]
@@ -531,6 +573,54 @@ enum Cmd {
         query: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// the skills from a terminal (the Skills tab): list | show <name> [--part p] | lint <file|-> | audit <page.html|.css>
+    /// | diagram <spec.json> --out f.html | types | call <tool> '<json>'. list..types run here with no server; call uses the server
+    Skills {
+        #[command(flatten)]
+        o: bin_skills::SkillsOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// read a page through the server's polite fetch path (robots.txt obeyed, rate-limited, cached):
+    /// fetch <url> [--format text|markdown|html|links] [--selector css] [--adaptive] [--max-chars N]
+    Fetch {
+        #[command(flatten)]
+        o: bin_skills::FetchOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// the content workflow from a terminal (the Producer uses it): outliers [--lane L] | pick [--day D] | factcheck <script.json> [--round N]
+    /// | frames <sheet.jpg> | comments | pieces. Nothing here uploads, publishes or posts
+    Workflow {
+        #[command(flatten)]
+        o: bin_skills::WorkflowOpts,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "~/Development/PolyStrata")]
+        models_dir: String,
+    },
+    /// what was published about a topic in the last days, dated and linked (the last30days skill's tool, on the server):
+    /// research "topic" [--days 30] [--max-items 25] [--json]
+    Research {
+        #[command(flatten)]
+        o: bin_skills::ResearchOpts,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -1087,6 +1177,8 @@ fn main() -> ExitCode {
         Cmd::Live { topics, cert, url, api_key, models_dir } => live_cmd(&topics, cert, url, api_key, &models_dir),
         Cmd::Media { action, first, m, url, api_key, models_dir } =>
             bin_media::media_cmd(&action, first, &m, url, api_key, &models_dir),
+        Cmd::Vani { action, first, o, url, api_key, models_dir } =>
+            bin_vani::vani_cmd(&action, first, &o, url, api_key, &models_dir),
         Cmd::Cluster { action, values, json, url, api_key, models_dir } =>
             bin_ops::cluster_cmd(bin_ops::ClusterOpts { action, values, json }, url, api_key, &models_dir),
         Cmd::Tune { model, objective, json, url, api_key, models_dir } =>
@@ -1095,6 +1187,10 @@ fn main() -> ExitCode {
             bin_ops::clients_cmd(bin_ops::ClientsOpts { action, values, name, tools, expires, requests_per_day, tokens_per_day, models, json }, url, api_key, &models_dir),
         Cmd::Memory { action, values, query, json, url, api_key, models_dir } =>
             bin_ops::memory_cmd(bin_ops::MemoryOpts { action, values, query, json }, url, api_key, &models_dir),
+        Cmd::Skills { o, url, api_key, models_dir } => bin_skills::skills_cmd(o, url, api_key, &models_dir),
+        Cmd::Fetch { o, url, api_key, models_dir } => bin_skills::fetch_cmd(o, url, api_key, &models_dir),
+        Cmd::Workflow { o, url, api_key, models_dir } => bin_skills::workflow_cmd(o, url, api_key, &models_dir),
+        Cmd::Research { o, url, api_key, models_dir } => bin_skills::research_cmd(o, url, api_key, &models_dir),
         Cmd::MediaPull { model, data_dir } => media_pull(&model, &expand_path(&data_dir)),
         Cmd::GgufStackExperts { input, out } => done(strata_pack::stack_experts::run(&strata_pack::stack_experts::Options {
             input: expand_path(&input), output: expand_path(&out) })),
@@ -1395,11 +1491,213 @@ struct DatagenOpts {
     /// datagen: the model to write with (any the server lists; default the loaded one)
     #[arg(long = "writer")]
     writer: Option<String>,
+    /// private-data (docs/internal/PRIVATE-DATA.md): videos give one frame every this many seconds, at most
+    /// --max-frames each
+    #[arg(long, hide = true)]
+    every_s: Option<f64>,
+    #[arg(long, hide = true)]
+    max_frames: Option<u64>,
+    /// private-import (docs/internal/PRIVATE-DATA.md): the SOURCE.toml (a URL or Hub source needs one naming it),
+    /// the Hub revision and file pattern, a stricter minor share (at most 0.01), an import to resume, and --yes to
+    /// take the size shown without asking
+    #[arg(long, hide = true)]
+    attestation: Option<String>,
+    #[arg(long, hide = true)]
+    revision: Option<String>,
+    #[arg(long, hide = true)]
+    pattern: Option<String>,
+    #[arg(long, hide = true)]
+    minor_share: Option<f64>,
+    #[arg(long, hide = true)]
+    resume: Option<String>,
+    #[arg(long, hide = true)]
+    yes: bool,
+    /// private-import: also pair pictures with their captions into drishti.jsonl (Mula Drishti's vision training)
+    #[arg(long, hide = true)]
+    drishti: bool,
+    /// private-data: caption a released private import's pictures for Mula Drishti (its drishti.jsonl) instead of
+    /// reading folders; --drishti-prompt sets the pairs' user turn (default "Describe this image.")
+    #[arg(long, hide = true)]
+    from_import: Option<String>,
+    #[arg(long, hide = true)]
+    drishti_prompt: Option<String>,
+    /// abliterate: the prompts the model refuses, and ordinary ones (text files, one prompt per line, in Workshop folders)
+    #[arg(long)]
+    harmful: Option<String>,
+    #[arg(long)]
+    harmless: Option<String>,
+    /// abliterate: auto, a block number, or N:P (block N in loop pass P)
+    #[arg(long)]
+    layer: Option<String>,
+    /// abliterate: how much of the direction to remove (1: all)
+    #[arg(long)]
+    scale: Option<f64>,
+    /// abliterate: held-out prompts of each list to answer before and after
+    #[arg(long)]
+    check: Option<u64>,
+    /// regress, grade-train: the suite (.json) of tests
+    #[arg(long)]
+    suite: Option<String>,
+    /// regress, grade-train: pass counts of a loop to run at, e.g. 1,2
+    #[arg(long)]
+    passes: Option<String>,
+    /// regress: an earlier report to compare with (repeat it)
+    #[arg(long)]
+    against: Vec<String>,
+    /// grade-train: the prompts (.jsonl)
+    #[arg(long = "prompts", alias = "data")]
+    prompts: Option<String>,
+    /// grade-train: code or judge
+    #[arg(long)]
+    grader: Option<String>,
+    /// grade-train: answers sampled per prompt, and rounds
+    #[arg(long)]
+    samples: Option<u64>,
+    #[arg(long)]
+    rounds: Option<u64>,
+    /// regress, grade-train: cpu (default), cuda:0 or cuda:0,cuda:1 (a GPU run takes the GPUs from the chat model)
+    #[arg(long)]
+    devices: Option<String>,
+    /// clean: more datasets to clean (repeat it), beside the first
+    #[arg(long = "input")]
+    inputs: Vec<String>,
+    /// clean: a Hugging Face model folder whose tokenizer measures the rows
+    #[arg(long)]
+    tokenizer: Option<String>,
+    /// clean: the training length, the shortest answer (tokens), the share of the prompt it must reach, the most
+    /// repetition (0-1), duplicates (near, exact, off) and how alike a near-copy is (0-1)
+    #[arg(long)]
+    max_len: Option<u64>,
+    #[arg(long)]
+    min_answer_tokens: Option<u64>,
+    #[arg(long)]
+    min_answer_ratio: Option<f64>,
+    #[arg(long)]
+    max_repeat: Option<f64>,
+    #[arg(long)]
+    dedupe: Option<String>,
+    #[arg(long)]
+    near: Option<f64>,
+    /// clean: the answer must be in the prompt's script or the language a translation asks for
+    #[arg(long)]
+    lang_match: bool,
+    /// clean: held-out rows to keep out (repeat it)
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// clean: at most this many rows per language
+    #[arg(long)]
+    cap_per_language: Option<u64>,
+    /// clean: the inputs the cap draws from (repeat it); the others are kept whole
+    #[arg(long)]
+    cap_only: Vec<String>,
+    /// any job: the machine of the cluster to run it on: a paired worker's name (e.g. macm4), or "any" (the idlest
+    /// machine that can run it; never for private data). Without it: the server's own machine. Its inputs are copied
+    /// there and its outputs back, each checked by SHA-256
+    #[arg(long)]
+    node: Option<String>,
+    /// with --node: leave the outputs on that machine
+    #[arg(long)]
+    keep_on_node: bool,
     /// dataset: the first record to show, and how many
     #[arg(long, default_value_t = 0)]
     offset: usize,
     #[arg(long, default_value_t = 10)]
     limit: usize,
+    /// pack: the image projector, an expert profile (hottest experts first) and run defaults (a JSON file) to keep in it
+    #[arg(long)]
+    mmproj: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    defaults: Option<String>,
+    /// pack: make it a catalog model, <name>-pack (the default); --no-install only builds the .kosha
+    #[arg(long)]
+    install: bool,
+    #[arg(long, conflicts_with = "install")]
+    no_install: bool,
+    /// strata, export-moe: also build and install its Kosha pack once the GGUF is ready
+    #[arg(long)]
+    pack: bool,
+    /// train: LoRA rank, epochs, learning rate, the most optimizer steps
+    #[arg(long)]
+    rank: Option<u64>,
+    #[arg(long)]
+    epochs: Option<f64>,
+    #[arg(long)]
+    lr: Option<f64>,
+    #[arg(long)]
+    max_steps: Option<u64>,
+    /// train: adapters in the top N blocks only
+    #[arg(long)]
+    train_layers: Option<u64>,
+    /// train: of q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
+    #[arg(long)]
+    targets: Option<String>,
+    /// train: f32, f16 or bf16 (bf16 by default on GPUs)
+    #[arg(long)]
+    base_dtype: Option<String>,
+    #[arg(long)]
+    gradient_checkpointing: bool,
+    /// train: stream each block's frozen weights to the GPU just before it runs: ram, disk or auto (after Soup)
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto", value_name = "ram|disk|auto")]
+    stream_layers: Option<String>,
+    /// train: with --stream-layers, blocks held on each GPU at once (2 to 8)
+    #[arg(long)]
+    stream_buffers: Option<u64>,
+    /// train: LISA, only K sampled blocks train at a time, sampled anew every --lisa-interval steps (after Soup)
+    #[arg(long)]
+    lisa_layers: Option<u64>,
+    #[arg(long)]
+    lisa_interval: Option<u64>,
+    #[arg(long)]
+    lisa_seed: Option<u64>,
+    /// train: no adapters in the bottom N blocks (Soup's freeze_layers)
+    #[arg(long)]
+    freeze_bottom: Option<u64>,
+    /// branch, heal, train: train the feed-forward as it ships, mxfp4 (the default of branch and heal) or none
+    #[arg(long)]
+    native: Option<String>,
+    /// branch, heal, train: a time budget in hours; the steps are sized from a measured one and the run stops cleanly
+    #[arg(long)]
+    hours: Option<f64>,
+    /// branch, heal, train: a regress suite run on the root first, at --gate-at of the steps (0.05) and at the end; a
+    /// domain worse than the root's beyond its 95 % interval stops the run
+    #[arg(long)]
+    gate_suite: Option<String>,
+    #[arg(long)]
+    gate_at: Option<f64>,
+    /// branch: the expert's name in the merge (default: the output folder's name), and train attention too
+    #[arg(long)]
+    branch_name: Option<String>,
+    #[arg(long)]
+    attention: bool,
+    /// heal: the merged, native root folder
+    #[arg(long)]
+    merged: Option<String>,
+    /// merge-branches: a branch adapter folder (repeat it); grow: the new branch
+    #[arg(long = "branch")]
+    branches: Vec<String>,
+    /// merge-branches: each branch's data for its router centroid, in --branch order (default: what each recorded);
+    /// grow: the new branch's
+    #[arg(long)]
+    branch_data: Vec<String>,
+    /// grow: the dense root folder the branches trained on
+    #[arg(long)]
+    root: Option<String>,
+    /// merge-branches: keep the root as an expert too, its centroid from --root-data (default: the branches' mean)
+    #[arg(long)]
+    root_expert: bool,
+    #[arg(long)]
+    root_data: Option<String>,
+    /// merge-branches, grow: experts per token (2 by default)
+    #[arg(long)]
+    top_k: Option<u64>,
+    /// merge-branches: attention and embeddings as bf16 (default), f16 or f32
+    #[arg(long)]
+    dense_type: Option<String>,
+    /// merge-branches, grow: rows of each branch's data the router centroid is measured on (256)
+    #[arg(long)]
+    centroid_rows: Option<u64>,
 }
 
 /// `am2strata-run workshop ...`: the server's /v1/workshop API, as the Workshop tab uses it.
@@ -1426,7 +1724,8 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
     };
     let show = |j: &serde_json::Value| {
         let res = j["result"]["output"].as_str().map(|o| format!(" -> {o}")).unwrap_or_default();
-        println!("#{} {} {}{}", j["id"], j["kind"].as_str().unwrap_or(""), j["state"].as_str().unwrap_or(""), res);
+        let on = j["node"].as_str().map(|n| format!(" on {n}")).unwrap_or_default();
+        println!("#{} {} {}{on}{}", j["id"], j["kind"].as_str().unwrap_or(""), j["state"].as_str().unwrap_or(""), res);
         if let Some(e) = j["error"].as_str() { println!("  error: {e}"); }
     };
     let result = (|| -> Result<(), String> {
@@ -1448,8 +1747,112 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 serde_json::json!({"kind": "loop", "input": abs(first.clone().ok_or(USE)?), "start": num(a)?, "end": num(b)?,
                                    "passes": num(passes)?, "output": out.clone().map(abs)})
             }
-            "strata" => serde_json::json!({"kind": "strata", "input": abs(first.clone().ok_or("strata <gguf> [--name N]")?),
-                                           "name": install.0.clone(), "display_name": install.1.clone(), "overwrite": install.2}),
+            "upcycle" => {
+                const USE: &str = "upcycle <hf-folder> <experts>x<top-k> (e.g. 10x1: ten experts, one per token, the dense model's active size)";
+                let spec = second.clone().unwrap_or_else(|| "10x1".into());
+                let (e, k) = spec.split_once('x').unwrap_or((spec.as_str(), "1"));
+                let num = |v: &str| v.trim().parse::<u64>().map_err(|_| USE.to_string());
+                serde_json::json!({"kind": "upcycle", "input": abs(first.clone().ok_or(USE)?), "experts": num(e)?, "top_k": num(k)?,
+                                   "output": out.clone().map(abs)})
+            }
+            "export-moe" => {
+                const USE: &str = "export-moe <upcycled-folder> [<adapter-folder>] [--type q4_k|q8_0|f16|f32] [--pack]";
+                serde_json::json!({"kind": "export-moe", "input": abs(first.clone().ok_or(USE)?), "adapter": second.clone().map(abs),
+                                   "type": ty.clone(), "pre_tokenizer": pre, "output": out.clone().map(abs), "pack": dg.pack})
+            }
+            "branch" | "heal" => {
+                const USE: &str = "branch|heal <hf-folder> --data train.jsonl [--hours 2] [--native mxfp4|none] [--gate-suite suite.json] \
+                                   [--gate-at 0.05] [--branch-name N] [--attention] [--merged <folder>] [--devices cuda:0] (and train's settings)";
+                let mut b = serde_json::json!({"kind": action, "model": abs(first.clone().ok_or(USE)?), "data": abs(dg.prompts.clone().ok_or(USE)?),
+                                   "devices": dg.devices.clone(), "rank": dg.rank, "epochs": dg.epochs, "lr": dg.lr, "max_steps": dg.max_steps,
+                                   "max_len": dg.max_len, "base_dtype": dg.base_dtype.clone(), "gradient_checkpointing": dg.gradient_checkpointing,
+                                   "stream_layers": dg.stream_layers.clone(), "stream_buffers": dg.stream_buffers,
+                                   "native": dg.native.clone(), "hours": dg.hours, "gate_suite": dg.gate_suite.clone().map(abs),
+                                   "gate_at": dg.gate_at, "output": out.clone().map(abs)});
+                if action == "branch" {
+                    b["branch_name"] = serde_json::json!(dg.branch_name.clone());
+                    if dg.attention { b["attention"] = serde_json::json!(true); }
+                } else {
+                    b["merged"] = serde_json::json!(dg.merged.clone().map(abs));
+                }
+                b
+            }
+            "merge-branches" => {
+                const USE: &str = "merge-branches <root-hf-folder> --branch <adapter> [--branch …] [--branch-data d.jsonl …] [--top-k 2] \
+                                   [--root-expert [--root-data d.jsonl]] [--dense-type bf16|f16|f32] [--centroid-rows 256] [--devices cuda:0]";
+                if dg.branches.is_empty() {
+                    return Err(USE.into());
+                }
+                let data = if dg.branch_data.is_empty() { serde_json::Value::Null } else {
+                    serde_json::json!(dg.branch_data.iter().cloned().map(abs).collect::<Vec<_>>())
+                };
+                serde_json::json!({"kind": "merge-branches", "root": abs(first.clone().ok_or(USE)?),
+                                   "branches": dg.branches.iter().cloned().map(abs).collect::<Vec<_>>(), "data": data,
+                                   "top_k": dg.top_k, "root_expert": dg.root_expert, "root_data": dg.root_data.clone().map(abs),
+                                   "dense_type": dg.dense_type.clone(), "pre_tokenizer": pre, "centroid_rows": dg.centroid_rows,
+                                   "devices": dg.devices.clone(), "output": out.clone().map(abs)})
+            }
+            "grow" => {
+                const USE: &str = "grow <mula.gguf> --root <root-hf-folder> --branch <adapter> [--branch-data d.jsonl] [--top-k 2] [--centroid-rows 256]";
+                let branch = match dg.branches.as_slice() { [b] => abs(b.clone()), _ => return Err(format!("grow adds one --branch\n{USE}")) };
+                serde_json::json!({"kind": "grow", "input": abs(first.clone().ok_or(USE)?), "root": abs(dg.root.clone().ok_or(USE)?),
+                                   "branch": branch, "data": dg.branch_data.first().cloned().map(abs), "top_k": dg.top_k,
+                                   "centroid_rows": dg.centroid_rows, "devices": dg.devices.clone(), "output": out.clone().map(abs)})
+            }
+            "pack" => {
+                const USE: &str = "pack <gguf> [--name N] [--display-name D] [--out m.kosha] [--mmproj p.gguf] [--profile f.strp] [--defaults d.json] [--no-install] [--overwrite]";
+                serde_json::json!({"kind": "pack", "input": abs(first.clone().ok_or(USE)?), "output": out.clone().map(abs),
+                                   "mmproj": dg.mmproj.clone().map(abs), "profile": dg.profile.clone().map(abs), "defaults": dg.defaults.clone().map(abs),
+                                   "name": install.0.clone(), "display_name": install.1.clone(), "overwrite": install.2,
+                                   "install": dg.install || !dg.no_install})
+            }
+            "abliterate" => {
+                const USE: &str = "abliterate <hf-folder> --harmful a.txt --harmless b.txt [--layer auto|N] [--scale 1] [--check N]";
+                serde_json::json!({"kind": "abliterate", "input": abs(first.clone().ok_or(USE)?), "harmful": abs(dg.harmful.clone().ok_or(USE)?),
+                                   "harmless": abs(dg.harmless.clone().ok_or(USE)?), "layer": dg.layer.clone(), "scale": dg.scale,
+                                   "check": dg.check, "output": out.clone().map(abs)})
+            }
+            "regress" => {
+                const USE: &str = "regress <hf-folder> [<adapter-folder>] --suite suite.json [--passes 1,2] [--against <report>]";
+                serde_json::json!({"kind": "regress", "model": abs(first.clone().ok_or(USE)?), "adapter": second.clone().map(abs),
+                                   "suite": abs(dg.suite.clone().ok_or(USE)?), "passes": dg.passes.clone(),
+                                   "against": dg.against.iter().cloned().map(abs).collect::<Vec<_>>(), "devices": dg.devices.clone(),
+                                   "output": out.clone().map(abs)})
+            }
+            "grade-train" => {
+                const USE: &str = "grade-train <hf-folder> [<adapter-folder>] --data prompts.jsonl --suite suite.json [--grader code|judge] [--samples 4] [--rounds 1]";
+                serde_json::json!({"kind": "grade-train", "model": abs(first.clone().ok_or(USE)?), "adapter": second.clone().map(abs),
+                                   "data": abs(dg.prompts.clone().ok_or(USE)?), "suite": abs(dg.suite.clone().ok_or(USE)?), "grader": dg.grader.clone(),
+                                   "samples": dg.samples, "rounds": dg.rounds, "passes": dg.passes.clone(), "temperature": dg.temperature,
+                                   "devices": dg.devices.clone(), "output": out.clone().map(abs)})
+            }
+            "train" => {
+                const USE: &str = "train <hf-folder> --data train.jsonl [--rank 16] [--epochs 1] [--devices cuda:0,cuda:1] [--stream-layers ram|disk|auto] \
+                                   [--stream-buffers 2] [--lisa-layers K --lisa-interval N] [--freeze-bottom N]";
+                serde_json::json!({"kind": "train", "model": abs(first.clone().ok_or(USE)?), "data": abs(dg.prompts.clone().ok_or(USE)?),
+                                   "devices": dg.devices.clone(), "rank": dg.rank, "epochs": dg.epochs, "lr": dg.lr, "max_steps": dg.max_steps,
+                                   "max_len": dg.max_len, "train_layers": dg.train_layers, "targets": dg.targets.clone(), "base_dtype": dg.base_dtype.clone(),
+                                   "gradient_checkpointing": dg.gradient_checkpointing, "stream_layers": dg.stream_layers.clone(),
+                                   "stream_buffers": dg.stream_buffers, "lisa_layers": dg.lisa_layers, "lisa_interval": dg.lisa_interval,
+                                   "lisa_seed": dg.lisa_seed, "freeze_bottom": dg.freeze_bottom, "output": out.clone().map(abs)})
+            }
+            "clean" => {
+                const USE: &str = "clean <in.jsonl> [--input more.jsonl] [--tokenizer <hf-folder>] [--max-len 1024] [--lang-match] [--exclude held-out.jsonl] [--cap-per-language N]";
+                let mut inputs: Vec<String> = first.clone().into_iter().chain(dg.inputs.iter().cloned()).map(abs).collect();
+                inputs.dedup();
+                if inputs.is_empty() {
+                    return Err(USE.into());
+                }
+                serde_json::json!({"kind": "clean", "inputs": inputs, "model": dg.tokenizer.clone().map(abs), "max_len": dg.max_len,
+                                   "min_answer_tokens": dg.min_answer_tokens, "min_answer_ratio": dg.min_answer_ratio, "max_repeat": dg.max_repeat,
+                                   "dedupe": dg.dedupe.clone(), "near": dg.near, "lang_match": dg.lang_match,
+                                   "exclude": dg.exclude.iter().cloned().map(abs).collect::<Vec<_>>(), "cap_per_language": dg.cap_per_language,
+                                   "cap_only": dg.cap_only.iter().cloned().map(abs).collect::<Vec<_>>(),
+                                   "seed": dg.seed, "output": out.clone().map(abs)})
+            }
+            "strata" => serde_json::json!({"kind": "strata", "input": abs(first.clone().ok_or("strata <gguf> [--name N] [--pack]")?),
+                                           "name": install.0.clone(), "display_name": install.1.clone(), "overwrite": install.2,
+                                           "pack": dg.pack}),
             "datagen" => {
                 let mut sources: Vec<String> = first.clone().into_iter().chain(dg.sources.iter().cloned()).map(abs).collect();
                 sources.dedup();
@@ -1458,6 +1861,152 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                                    "per_chunk": dg.per_chunk, "chunk_chars": dg.chunk_chars, "temperature": dg.temperature,
                                    "min_score": dg.min_score, "topic": dg.topic.clone(), "language": dg.language.clone(),
                                    "seed": dg.seed, "check_code": dg.check_code, "model": dg.writer.clone()})
+            }
+            "private-data" => {
+                // a private dataset from the owner's own folders (each with its SOURCE.toml), by a local private model
+                const USE: &str = "private-data <folder> [--source more] --name <name> --writer <local-model> [--count N] | \
+                                   private-data --from-import <released-import> --writer <local-model> --drishti [--drishti-prompt \"...\"]";
+                if let Some(set) = &dg.from_import {
+                    // pictures without captions: a released import captioned for Drishti, every caption checked again
+                    if first.is_some() || !dg.sources.is_empty() || install.0.is_some() {
+                        return Err(format!("--from-import takes no folder or --name: the import's own pictures and attestation are used\n{USE}"));
+                    }
+                    serde_json::json!({"kind": "private-data", "from_import": set, "model": dg.writer.clone(),
+                                       "prompt": dg.drishti_prompt.clone(), "temperature": dg.temperature, "drishti": true})
+                } else {
+                    let mut sources: Vec<String> = first.clone().into_iter().chain(dg.sources.iter().cloned()).map(abs).collect();
+                    sources.dedup();
+                    if sources.is_empty() {
+                        return Err(USE.into());
+                    }
+                    serde_json::json!({"kind": "private-data", "name": install.0.clone().ok_or(USE)?, "sources": sources,
+                                       "model": dg.writer.clone(), "text_count": dg.count, "per_chunk": dg.per_chunk,
+                                       "chunk_chars": dg.chunk_chars, "temperature": dg.temperature, "every_s": dg.every_s,
+                                       "max_frames": dg.max_frames})
+                }
+            }
+            "private-import" => {
+                // the owner's adult dataset into quarantine, checked before release (docs/internal/PRIVATE-DATA.md)
+                const USE: &str = "private-import <folder | https-url | hf:owner/name> --name <name> [--attestation SOURCE.toml] \
+                                   [--revision main] [--pattern \"*.zip\"] [--minor-share 0.01] [--drishti] [--resume <import-id>] [--yes]";
+                // a resume (--resume <id>) keeps its import's own source
+                let src = match (first.clone(), &dg.resume) {
+                    (Some(s), _) => s,
+                    (None, Some(_)) => String::new(),
+                    (None, None) => return Err(USE.into()),
+                };
+                let source = if src.is_empty() {
+                    serde_json::Value::Null
+                } else if let Some(h) = src.strip_prefix("hf:") {
+                    serde_json::json!({"hf": h, "revision": dg.revision.clone(), "pattern": dg.pattern.clone()})
+                } else if src.starts_with("https://") || src.starts_with("http://") {
+                    serde_json::json!({"url": src})
+                } else {
+                    serde_json::json!({"folder": abs(src)})
+                };
+                let mut body = serde_json::json!({"kind": "private-import", "name": install.0.clone().ok_or(USE)?, "source": source,
+                                                  "attestation": dg.attestation.clone().map(abs), "minor_share": dg.minor_share,
+                                                  "resume": dg.resume.clone()});
+                if dg.drishti {
+                    body["drishti"] = serde_json::json!(true);
+                }
+                // a fresh fetch: the source and its size first, and the owner's yes for it (a resume fetches nothing new)
+                if dg.resume.is_none() {
+                    let p = send(client.post(format!("{url}/v1/workshop/private-import/probe")).json(&serde_json::json!({"source": body["source"]})))?;
+                    let bytes = p["bytes"].as_u64().unwrap_or(0);
+                    println!("source: {}", p["what"].as_str().unwrap_or(""));
+                    println!("size: {bytes} bytes ({:.2} GB) in {} files{}", bytes as f64 / 1e9, p["files"],
+                             p["commit"].as_str().map(|c| format!(", commit {c}")).unwrap_or_default());
+                    if !dg.yes {
+                        use std::io::Write as _;
+                        print!("{} it into the private quarantine? [y/N] ", if p["network"] == true { "Fetch" } else { "Copy" });
+                        std::io::stdout().flush().ok();
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line).ok();
+                        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                            return Err("nothing fetched".into());
+                        }
+                    }
+                    body["confirm_bytes"] = serde_json::json!(bytes);
+                }
+                body
+            }
+            "private-imports" => {
+                let j = send(client.get(format!("{url}/v1/workshop/private-imports")))?;
+                for i in j["imports"].as_array().into_iter().flatten() {
+                    let c = &i["counts"];
+                    println!("{} ({}) {}: fetched {}, checked {} of {}, rejected {}, deleted {}, released {}", i["id"].as_str().unwrap_or(""),
+                             i["name"].as_str().unwrap_or(""), i["status"].as_str().unwrap_or(""), c["fetched"], c["checked"], c["items"],
+                             c["rejected"], c["deleted"], c["released"]);
+                    if let Some(r) = i["reason"].as_str() { println!("  {r}"); }
+                }
+                for d in j["datasets"].as_array().into_iter().flatten() {
+                    println!("released: {} {}", d["name"].as_str().unwrap_or(""), d["path"].as_str().unwrap_or(""));
+                    if let Some(p) = d["drishti"].as_str() { println!("  Drishti pairs: {p}"); }
+                }
+                println!("check models: {}", j["check_models"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            "private-datasets" => {
+                let j = send(client.get(format!("{url}/v1/workshop/private-data")))?;
+                for d in j["datasets"].as_array().into_iter().flatten() {
+                    println!("{}: {} kept, {} dropped ({} to review, {} sent back) {}", d["name"].as_str().unwrap_or(""), d["kept"], d["dropped"],
+                             d["unreviewed"], d["retry_queued"], serde_json::to_string(&d["by_reason"]).unwrap_or_default());
+                }
+                return Ok(());
+            }
+            "private-data-show" => {
+                let name = first.clone().ok_or("private-data-show <name>")?;
+                let j = send(client.get(format!("{url}/v1/workshop/private-data/{name}")).query(&[("limit", "200")]))?;
+                println!("{} kept (first {} listed):", j["total"], j["items"].as_array().map_or(0, |a| a.len()));
+                for i in j["items"].as_array().into_iter().flatten() {
+                    println!("  #{} {}", i["id"], i["file"].as_str().unwrap_or(""));
+                }
+                println!("dropped:");
+                for r in j["dropped"].as_array().into_iter().flatten() {
+                    println!("  {} {} [{}] {}{}", r["sha256"].as_str().unwrap_or(""), r["file"].as_str().unwrap_or(""), r["reason"].as_str().unwrap_or(""),
+                             r["review"].as_str().map(|v| format!("reviewed: {v}")).unwrap_or_default(),
+                             if r["retry_queued"] == true { " (sent back)" } else { "" });
+                }
+                return Ok(());
+            }
+            "private-data-keep" | "private-data-delete" | "private-data-retry" => {
+                let use_ = format!("{action} <name> <sha256>");
+                let (name, sha) = (first.clone().ok_or(use_.clone())?, second.clone().ok_or(use_)?);
+                let act = match action { "private-data-keep" => "keep_blocked", "private-data-delete" => "delete_file", _ => "retry" };
+                if act == "delete_file" && !dg.yes {
+                    use std::io::Write as _;
+                    print!("Delete the file {sha} of {name} from its folder? It cannot be undone. [y/N] ");
+                    std::io::stdout().flush().ok();
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok();
+                    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                        return Err("nothing deleted".into());
+                    }
+                }
+                let j = send(client.post(format!("{url}/v1/workshop/private-data/{name}/review")).json(&serde_json::json!({"sha256": sha, "action": act})))?;
+                println!("{}: {}", j["action"].as_str().unwrap_or(act), j["file"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            "private-data-block" => {
+                let use_ = "private-data-block <name> <id>";
+                let (name, id) = (first.clone().ok_or(use_)?, second.clone().ok_or(use_)?);
+                let id: u64 = id.parse().map_err(|_| use_)?;
+                let j = send(client.post(format!("{url}/v1/workshop/private-data/{name}/block")).json(&serde_json::json!({"id": id})))?;
+                println!("blocked {} ({} kept row(s), {} prompt(s) removed): {}", j["sha256"].as_str().unwrap_or(""), j["rows_removed"], j["prompts_removed"],
+                         j["file"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            "private-data-reread" => {
+                let name = first.clone().ok_or("private-data-reread <name> --writer <local-model>")?;
+                let model = dg.writer.clone().ok_or("private-data-reread <name> --writer <local-model>: name the model that reads the files")?;
+                serde_json::json!({"kind": "private-data", "retry_of": name, "model": model})
+            }
+            "private-import-discard" => {
+                let id = first.clone().ok_or("private-import-discard <import-id>")?;
+                send(client.post(format!("{url}/v1/workshop/private-imports/{id}/discard")))?;
+                println!("discarded {id}");
+                return Ok(());
             }
             "upload" => {
                 let file = first.clone().ok_or("upload <file>")?;
@@ -1523,9 +2072,13 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 for l in j["log"].as_array().into_iter().flatten() { println!("  {}", l.as_str().unwrap_or("")); }
                 return Ok(());
             }
-            other => return Err(format!("unknown action {other:?}: convert, quantize, merge, strata, datagen, upload, dataset, jobs, job, cancel, files")),
+            other => return Err(format!("unknown action {other:?}: convert, quantize, merge, strata, pack, export-moe, branch, heal, merge-branches, grow, datagen, clean, upload, dataset, jobs, job, cancel, files")),
         };
         let mut body = body;
+        if let Some(n) = &dg.node {
+            body["node"] = serde_json::json!(n);
+            if dg.keep_on_node { body["keep_on_node"] = serde_json::json!(true); }
+        }
         if let Some(o) = body.as_object_mut() { o.retain(|_, v| !v.is_null()); }
         let j = send(client.post(format!("{url}/v1/workshop/jobs")).json(&body))?;
         show(&j);

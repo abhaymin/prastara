@@ -20,10 +20,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use strata_gguf::Gguf;
+use crate::kvcache::{KvStore, KvType};
 
-mod inkling;
+pub(crate) mod inkling;
 #[cfg(test)]
-mod loop_tests;
+pub(crate) mod loop_tests;
+#[cfg(test)]
+mod drishti_tests;
+#[cfg(test)]
+mod qwen4exp_rows_tests;
 pub(crate) use inkling::InkSlot;
 
 /// One weight matrix in the GGUF: `rows` output features of `cols` inputs, in its stored encoding.
@@ -44,6 +49,15 @@ impl QMat {
     fn row_bytes(ty: &str, cols: usize) -> usize {
         let (be, bb) = strata_gguf::block_geometry(ty).unwrap_or((1, 4));
         cols / be as usize * bb as usize
+    }
+
+    /// Rows `start..start + n` as a matrix of their own (a fused tensor's parts: llama.cpp's merged qwen4exp weights).
+    pub fn rows_range(&self, start: usize, n: usize) -> Result<QMat, String> {
+        if start + n > self.rows {
+            return Err(format!("rows {start}..{} of a {}-row tensor", start + n, self.rows));
+        }
+        Ok(QMat { data: &self.data[start * self.row_bytes..(start + n) * self.row_bytes], ty: self.ty.clone(), vdt: self.vdt, rows: n,
+                  cols: self.cols, row_bytes: self.row_bytes, #[cfg(feature = "gpu")] gpu: None })
     }
 
     /// Slice `index` (an expert, or a head) of a 3-D tensor stored as `rows`-row matrices, as a matrix of its own.
@@ -122,9 +136,12 @@ impl QMat {
         if n == 0 {
             return Vec::new();
         }
+        // on a device: every token's rounded input in one product (one upload, one wait), not one round trip per token;
+        // each token's row is computed as matvec computes it alone, so the values are the same
         #[cfg(feature = "gpu")]
-        if self.gpu.is_some() {
-            return xs.iter().map(|x| self.mul(x)).collect();
+        if let Some(g) = &self.gpu {
+            let flat: Vec<f32> = xs.iter().flat_map(|x| self.vdt.round_trip(x)).collect();
+            return g.matvec(&flat).chunks_exact(self.rows).map(|c| c.to_vec()).collect();
         }
         let Some(fast) = self.fast() else {
             return self.matmul_dequant(xs);
@@ -393,7 +410,7 @@ fn f16_round(v: &mut [f32]) {
     v.iter_mut().for_each(|x| *x = strata_pack::num::f16_to_f32(strata_pack::num::f32_to_f16(*x)));
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     // eight accumulators: vectorizes, and does not lose much to one long serial sum
     let mut acc = [0f32; 8];
     let n = a.len() / 8 * 8;
@@ -499,6 +516,9 @@ pub struct Rope {
     corr: [f32; 2],
     pub(crate) neox: bool,
     factors: Option<Vec<f32>>,
+    /// interleaved M-RoPE (llama.cpp's IMROPE, qwen4exp's rope.dimension_sections): pairs take their position from
+    /// time, height or width; None for the 1-D rope
+    pub(crate) sections: Option<[usize; 4]>,
 }
 
 impl Rope {
@@ -529,15 +549,38 @@ impl Rope {
         attn_factor *= f("rope.scaling.attn_factor").unwrap_or(1.0);
         let corr_dim = |rot: f32| n_dims as f32 * ln_f32(n_ctx_orig / (rot * 2.0 * std::f32::consts::PI)) / (2.0 * ln_f32(base));
         let corr = [corr_dim(beta_fast).floor().max(0.0), corr_dim(beta_slow).ceil().min(n_dims as f32 - 1.0)];
-        Rope { n_dims, base, freq_scale, ext_factor, attn_factor, corr, neox, factors }
+        Rope { n_dims, base, freq_scale, ext_factor, attn_factor, corr, neox, factors, sections: None }
     }
 
     /// The (cos, sin) pairs of position `pos` (the device rotates with these).
     pub(crate) fn table(&self, pos: usize) -> Vec<f32> {
+        self.table_multi([pos; 3])
+    }
+
+    /// The (cos, sin) pairs of a (t, h, w) position: ggml's rope_multi with is_imrope, each axis' angle advanced pair by
+    /// pair and pair i taking the axis of its sector (sector = i % sum(sections): % 3 == 1 -> h, == 2 -> w, == 0 -> t,
+    /// each while under 3x its section, else the fourth axis at 0). Equal axes (and the 1-D rope) are `table(t)`.
+    fn table_multi(&self, p: [usize; 3]) -> Vec<f32> {
         let theta_scale = powf_f32(self.base, -2.0 / self.n_dims as f32);
-        let mut theta = pos as f32;
+        let multi = self.sections.filter(|_| !(p[0] == p[1] && p[1] == p[2]));
+        let mut axes = [p[0] as f32, p[1] as f32, p[2] as f32, 0f32];
         let mut out = Vec::with_capacity(self.n_dims);
         for i0 in (0..self.n_dims).step_by(2) {
+            let theta = match multi {
+                None => axes[0],
+                Some(s) => {
+                    let sector = (i0 / 2) % s.iter().sum::<usize>().max(1);
+                    if sector % 3 == 1 && sector < 3 * s[1] {
+                        axes[1]
+                    } else if sector % 3 == 2 && sector < 3 * s[2] {
+                        axes[2]
+                    } else if sector % 3 == 0 && sector < 3 * s[0] {
+                        axes[0]
+                    } else {
+                        axes[3]
+                    }
+                }
+            };
             let ff = self.factors.as_ref().map(|f| f[i0 / 2]).unwrap_or(1.0);
             let extrap = theta / ff;
             let interp = self.freq_scale * extrap;
@@ -550,15 +593,20 @@ impl Rope {
             }
             out.push(cos_f32(th) * mscale);
             out.push(sin_f32(th) * mscale);
-            theta *= theta_scale;
+            axes.iter_mut().for_each(|a| *a *= theta_scale);
         }
         out
     }
 
     /// Rotates the first n_dims values of one head's vector for position `pos`.
     fn apply(&self, x: &mut [f32], pos: usize) {
+        self.apply_at(x, [pos; 3]);
+    }
+
+    /// Rotates for a (t, h, w) position (M-RoPE; the three equal for text).
+    fn apply_at(&self, x: &mut [f32], p: [usize; 3]) {
         let half = self.n_dims / 2;
-        for (p, cs) in self.table(pos).chunks_exact(2).enumerate() {
+        for (p, cs) in self.table_multi(p).chunks_exact(2).enumerate() {
             let (a, b) = if self.neox { (p, p + half) } else { (p * 2, p * 2 + 1) };
             let (x0, x1) = (x[a], x[b]);
             x[a] = x0 * cs[0] - x1 * cs[1];
@@ -632,22 +680,22 @@ fn act(a: Act, x: f32) -> f32 {
 pub struct Moe {
     /// the layer's index in the expert profile
     pub layer: usize,
-    router: Vec<f32>,
-    bias: Option<Vec<f32>>,
-    gating: Gating,
+    pub(crate) router: Vec<f32>,
+    pub(crate) bias: Option<Vec<f32>>,
+    pub(crate) gating: Gating,
     pub n_expert: usize,
-    top_k: usize,
-    w_norm: bool,
-    w_scale: f32,
+    pub(crate) top_k: usize,
+    pub(crate) w_norm: bool,
+    pub(crate) w_scale: f32,
     /// Nemotron's latent MoE: experts work in a smaller space between these two projections
-    latent: Option<(QMat, QMat)>,
+    pub(crate) latent: Option<(QMat, QMat)>,
     pub gate_exps: Option<Experts>,
     pub up_exps: Experts,
     pub down_exps: Experts,
-    act: Act,
-    shared: Option<Dense>,
+    pub(crate) act: Act,
+    pub(crate) shared: Option<Dense>,
     /// the shared expert's output is multiplied by the sigmoid of this row's product with the input (Qwen3.5)
-    shared_gate: Option<Vec<f32>>,
+    pub(crate) shared_gate: Option<Vec<f32>>,
 }
 
 impl Moe {
@@ -669,6 +717,34 @@ impl Moe {
 
     fn expert_local(&self, e: usize, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         self.expert_forward(&self.up_exps.0[e], self.gate_exps.as_ref().map(|g| &g.0[e]), &self.down_exps.0[e], xs)
+    }
+
+    /// Experts computed here, each on its own inputs (`jobs`: an expert and the inputs of the tokens that chose it):
+    /// in two parallel passes (`QMat::matmul_set`: every expert's up and gate, then every down) when all their matrices
+    /// are in RAM, else one expert at a time. -> each job's outputs. The prompt path (`moe_batch`) and the device graph
+    /// (the experts not on its device) both run this, so an expert's outputs are the same bits on either path.
+    pub(crate) fn experts_here(&self, jobs: &[(usize, &[Vec<f32>])]) -> Vec<Vec<Vec<f32>>> {
+        let fused = (|| {
+            let mut first_jobs: Vec<(&QMat, &[Vec<f32>])> = Vec::new();
+            for &(e, x) in jobs {
+                first_jobs.push((&self.up_exps.0[e], x));
+                if let Some(g) = &self.gate_exps {
+                    first_jobs.push((&g.0[e], x));
+                }
+            }
+            let mut first = QMat::matmul_set(&first_jobs)?.into_iter();
+            let mids: Vec<Vec<Vec<f32>>> = jobs.iter().map(|_| {
+                let mut up = first.next().unwrap();
+                match self.gate_exps.as_ref().map(|_| first.next().unwrap()) {
+                    Some(gv) => for (u, g) in up.iter_mut().zip(&gv) { u.iter_mut().zip(g).for_each(|(u, g)| *u *= act(self.act, *g)); },
+                    None => up.iter_mut().for_each(|u| u.iter_mut().for_each(|v| *v = act(self.act, *v))),
+                }
+                up
+            }).collect();
+            let second: Vec<(&QMat, &[Vec<f32>])> = jobs.iter().zip(&mids).map(|(&(e, _), mid)| (&self.down_exps.0[e], &mid[..])).collect();
+            QMat::matmul_set(&second)
+        })();
+        fused.unwrap_or_else(|| jobs.iter().map(|&(e, x)| self.expert_local(e, x)).collect())
     }
 }
 
@@ -717,6 +793,8 @@ pub struct Attn {
     /// q carries a gate per head after its query: the attention's output is multiplied by its sigmoid (Qwen3.5)
     pub(crate) gated: bool,
     pub(crate) qsa: Option<Qsa>,
+    /// a sliding-window layer: query i sees keys i - window < j <= i (`attention.sliding_window_pattern`)
+    pub(crate) window: Option<usize>,
 }
 
 /// QSA: past `top` cells, attention reads the blocks of `r` tokens that an indexer scores best, and the unfinished tail.
@@ -753,6 +831,10 @@ pub struct Ple {
     gram: usize,
     per_gram: usize,
     eos: u64,
+    /// the token a picture's cell hashes as (ple.image_token_id; EOS for files without the key, as llama.cpp)
+    image: u64,
+    /// whether the file names ple.image_token_id
+    has_image: bool,
     mult: Vec<u64>,
     offsets: Vec<u64>,
     vocabs: Vec<u64>,
@@ -815,8 +897,8 @@ pub enum Block {
 pub struct Layer {
     pub parts: Vec<(Vec<f32>, Block)>,
     /// hyper-connections' mixers before the two blocks: `parts`' norms are then empty
-    hc: Option<[HcMix; 2]>,
-    ple: Option<Ple>,
+    pub(crate) hc: Option<[HcMix; 2]>,
+    pub(crate) ple: Option<Ple>,
 }
 
 pub struct Model {
@@ -859,6 +941,8 @@ pub struct Model {
     pub(crate) loop_: Option<Loop>,
     /// How many passes the loop runs (`--loop-passes`): 0 is the model's own count, 1 the base alone
     pub loop_passes: std::sync::atomic::AtomicUsize,
+    /// How the attention caches store keys and values (`--kv`; kvcache.rs), set before any state is made
+    pub kv_type: KvType,
 }
 
 /// A loop over the core blocks, as the Workshop trains it (crates/strata-workshop/src/model.rs `LoopSpec`): pass 1 is
@@ -873,7 +957,7 @@ pub(crate) struct Loop {
 
 /// One step of a forward pass: a layer in a pass of the loop (0 is the base's pass), or the mixing after an extra pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
+pub(crate) enum Step {
     Layer(usize, usize),
     /// before an extra pass: keep the hidden state it starts from
     Save,
@@ -886,12 +970,16 @@ enum Step {
 pub struct State {
     pub pos: usize,
     kv: HashMap<usize, (Vec<f32>, Vec<f32>)>,
+    /// per attention slot: keys and values (kvcache.rs)
+    kvs: HashMap<usize, (KvStore, KvStore)>,
     conv: HashMap<usize, Vec<f32>>,
     ssm: HashMap<usize, Vec<f32>>,
     /// per QSA layer: the unfinished block's raw keys, and the finished blocks' keys
     idx: HashMap<usize, (Vec<f32>, Vec<f32>)>,
     ple_win: Vec<f32>,
     prev: Vec<u32>,
+    /// the cells' rotary positions when a request carries pictures (qwen4exp's M-RoPE, mrope.rs); None: the identity
+    pub mrope: Option<crate::mrope::MPos>,
     /// Inkling's cache slots
     ink: Vec<InkSlot>,
 }
@@ -923,6 +1011,10 @@ impl State {
                 k.truncate(k.len() / self.pos * ck.pos);
                 v.truncate(v.len() / self.pos * ck.pos);
             }
+            for (k, v) in self.kvs.values_mut() {
+                k.cut(ck.pos);
+                v.cut(ck.pos);
+            }
             for s in self.ink.iter_mut() {
                 s.cut(self.pos, ck.pos);
             }
@@ -947,6 +1039,42 @@ fn arr_u64(g: &Gguf, key: &str, i: usize) -> u64 {
     }
 }
 
+/// Newer qwen4exp GGUFs (llama.cpp 72a780e6, AtomicChat's Qwen4-35B-A3B) store pairs of matrices that read the same
+/// input as one tensor, rows of the first then rows of the second: `attn_qkv_gate` = attn_qkv | attn_gate (z, the last
+/// d_state x dt_rank rows), `ssm_beta_alpha` = ssm_beta | ssm_alpha (n_v_heads rows each), `hc_{attn,ffn}_down_inject`
+/// = hc_*_down | hc_*_inject (the last hyper_connection.count rows). Both forms scale alike (1/hc on down and inject),
+/// so the parts are the separate tensors exactly: they are put back under the separate names.
+fn unfuse_qwen4exp(g: &Gguf, tensors: &mut HashMap<String, QMat>) -> Result<(), String> {
+    let key = |n: &str| g.u64(&format!("qwen4exp.{n}")).map(|v| v as usize);
+    let hc = key("hyper_connection.count");
+    let n_z = key("ssm.state_size").zip(key("ssm.time_step_rank")).map(|(a, b)| a * b);
+    let fused: Vec<String> = tensors.keys().filter(|n| {
+        n.ends_with(".attn_qkv_gate.weight") || n.ends_with(".ssm_beta_alpha.weight") || n.ends_with("_down_inject.weight")
+    }).cloned().collect();
+    for name in fused {
+        let t = tensors[&name].clone();
+        let (a, b, n_b) = if let Some(p) = name.strip_suffix(".attn_qkv_gate.weight") {
+            (format!("{p}.attn_qkv.weight"), format!("{p}.attn_gate.weight"), n_z.ok_or("ssm.state_size or ssm.time_step_rank is missing")?)
+        } else if let Some(p) = name.strip_suffix(".ssm_beta_alpha.weight") {
+            (format!("{p}.ssm_beta.weight"), format!("{p}.ssm_alpha.weight"), t.rows / 2)
+        } else if let Some(p) = name.strip_suffix(".hc_attn_down_inject.weight") {
+            (format!("{p}.hc_attn_down.weight"), format!("{p}.hc_attn_inject.weight"), hc.ok_or("hyper_connection.count is missing")?)
+        } else if let Some(p) = name.strip_suffix(".hc_ffn_down_inject.weight") {
+            (format!("{p}.hc_ffn_down.weight"), format!("{p}.hc_ffn_inject.weight"), hc.ok_or("hyper_connection.count is missing")?)
+        } else {
+            continue;
+        };
+        if n_b >= t.rows {
+            return Err(format!("{name}: {} rows cannot hold a {n_b}-row second part", t.rows));
+        }
+        let n_a = t.rows - n_b;
+        tensors.insert(a, t.rows_range(0, n_a).map_err(|e| format!("{name}: {e}"))?);
+        tensors.insert(b, t.rows_range(n_a, n_b).map_err(|e| format!("{name}: {e}"))?);
+        tensors.remove(&name);
+    }
+    Ok(())
+}
+
 pub const ARCHS: &[&str] = &["nemotron_h_moe", "nemotron_h", "llama", "mistral3", "qwen3", "qwen3moe", "deepseek2", "qwen35moe", "qwen4exp", "inkling2", "inkling2_loop"];
 
 impl Model {
@@ -966,6 +1094,9 @@ impl Model {
             None => 0,
         };
         let arch = g.architecture().unwrap_or("").to_string();
+        if arch == "qwen4exp" {
+            unfuse_qwen4exp(&g, &mut tensors)?;
+        }
         if !ARCHS.contains(&arch.as_str()) {
             return Err(format!("this engine runs {} models, not {arch}", ARCHS.join(", ")));
         }
@@ -990,7 +1121,7 @@ impl Model {
                 hc: 0, hc_head: None, layers: vec![],
                 heat: (0..n_layer * profile_experts).map(|_| AtomicU32::new(0)).collect(),
                 prefetch: AtomicBool::new(false), remote: None, profile_experts, ink: Some(Box::new(ink)), arch, file_order, file_map,
-                loop_: None, loop_passes: Default::default(),
+                loop_: None, loop_passes: Default::default(), kv_type: KvType::default(),
             }, from_pack));
         }
         let k = |n: &str| format!("{arch}.{n}");
@@ -1019,6 +1150,23 @@ impl Model {
         };
         let ple_layer = if qwen4 { Some(arr_u64(&g, &k("ple.layers"), 0) as usize) } else { None };
         let full_attn = u("full_attention_interval").unwrap_or(4).max(1) as usize;
+        // sliding-window layers (qwen3 from the Workshop's `context` copy; llama.cpp's keys): a window per layer
+        let swa: Vec<bool> = match g.metadata.get(&k("attention.sliding_window_pattern")) {
+            Some(serde_json::Value::Array(a)) if arch == "qwen3" || arch == "qwen3moe" =>
+                a.iter().map(|v| v.as_bool().unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0)).collect(),
+            _ => vec![],
+        };
+        let swa_window = if swa.iter().any(|s| *s) {
+            if swa.len() != n_layer {
+                return Err(format!("{arch}: the sliding-window pattern has {} entries for {n_layer} layers", swa.len()));
+            }
+            match u("attention.sliding_window")? as usize {
+                0 => return Err(format!("{arch}: attention.sliding_window is 0")),
+                w => Some(w),
+            }
+        } else {
+            None
+        };
         let mut layers = Vec::with_capacity(n_layer);
         let mut max_expert = 0usize;
         let dense_lead = u("leading_dense_block_count").unwrap_or(0) as usize;
@@ -1033,6 +1181,7 @@ impl Model {
                     o: take(&p("attn_output.weight"))?, q_b: optf(&p("attn_q.bias")), k_b: optf(&p("attn_k.bias")),
                     v_b: optf(&p("attn_v.bias")), o_b: optf(&p("attn_output.bias")), q_norm: optf(&p("attn_q_norm.weight")),
                     k_norm: optf(&p("attn_k_norm.weight")), n_head, n_kv, head_dim, rope, gated: qwen35,
+                    window: if swa.get(l) == Some(&true) { swa_window } else { None },
                     qsa: match arr_u64(&g, &k("attention.compress_ratios"), l) as usize {
                         0 => None,
                         r => Some(Qsa {
@@ -1164,6 +1313,8 @@ impl Model {
                     norm_key: vecf(&p("ple_norm_key.weight"))?, norm_query: vecf(&p("ple_norm_query.weight"))?,
                     norm_conv: vecf(&p("ple_norm_conv.weight"))?, conv: vecf(&p("ple_conv1d.weight"))?,
                     kern: u("ple.conv_kernel")? as usize, gram, per_gram, eos: u("ple.eos_token_id")?,
+                    image: u("ple.image_token_id").ok().filter(|&v| v != 0).map_or_else(|| u("ple.eos_token_id"), Ok)?,
+                    has_image: u("ple.image_token_id").ok().is_some_and(|v| v != 0),
                     mult: list("ple.layer_multipliers", gram), offsets: list("ple.head_offsets", n_heads),
                     vocabs: list("ple.head_vocab_sizes", n_heads),
                 })
@@ -1181,7 +1332,13 @@ impl Model {
             let n_rot = u("rope.dimension_count").map(|v| v as usize).unwrap_or(head_k);
             // llama.cpp's rope types: NORM (adjacent pairs) for the llama family and deepseek2, NEOX (halves) for Qwen
             let neox = arch.starts_with("qwen");
-            Some(Rope::from_gguf(&g, &arch, n_rot, neox, optf("rope_freqs.weight")))
+            let mut r = Rope::from_gguf(&g, &arch, n_rot, neox, optf("rope_freqs.weight"));
+            // qwen4exp's interleaved M-RoPE (llama.cpp LLAMA_ROPE_TYPE_IMROPE): text keeps t = h = w, so it rotates as the
+            // 1-D rope; a picture's cells differ in h and w (GENI, mrope.rs)
+            if qwen4 && g.metadata.contains_key(&k("rope.dimension_sections")) {
+                r.sections = Some(std::array::from_fn(|i| arr_u64(&g, &k("rope.dimension_sections"), i) as usize));
+            }
+            Some(r)
         };
         let attn_temp = match fl("attention.temperature_scale") {
             Some(s) if s != 0.0 && (arch == "mistral3" || arch == "deepseek2") => {
@@ -1203,8 +1360,8 @@ impl Model {
         let loop_ = match u("loop.count") {
             Ok(passes) => {
                 let (start, end, passes) = (u("loop.start")? as usize, u("loop.end")? as usize, passes as usize);
-                if !matches!(arch.as_str(), "qwen3" | "llama") {
-                    return Err(format!("{arch}: a loop runs on qwen3 and llama models here"));
+                if !matches!(arch.as_str(), "qwen3" | "qwen3moe" | "llama") {
+                    return Err(format!("{arch}: a loop runs on qwen3, qwen3moe and llama models here"));
                 }
                 if start >= end || end > n_layer || !(2..=16).contains(&passes) {
                     return Err(format!("{arch}: invalid loop: blocks {start}..{end} of {n_layer}, {passes} passes"));
@@ -1228,12 +1385,12 @@ impl Model {
             heat: (0..n_layer * profile_experts).map(|_| AtomicU32::new(0)).collect(),
             prefetch: AtomicBool::new(false),
             remote: None, ink: None, file_order, file_map,
-            profile_experts, layers, arch, loop_, loop_passes: Default::default(),
+            profile_experts, layers, arch, loop_, loop_passes: Default::default(), kv_type: KvType::default(),
         }, from_pack))
     }
 
     pub fn new_state(&self) -> State {
-        State { pos: 0, kv: HashMap::new(), conv: HashMap::new(), ssm: HashMap::new(), idx: HashMap::new(), ple_win: vec![], prev: vec![],
+        State { pos: 0, kv: HashMap::new(), kvs: HashMap::new(), conv: HashMap::new(), ssm: HashMap::new(), idx: HashMap::new(), ple_win: vec![], prev: vec![], mrope: None,
                 ink: self.ink.as_ref().map_or(vec![], |i| vec![InkSlot::default(); i.n_slots()]) }
     }
 
@@ -1247,7 +1404,7 @@ impl Model {
 
     /// The order a token goes through the layers: every layer once, and after the loop's last block the core again
     /// for each extra pass, between a save and a mix.
-    fn schedule(&self) -> Vec<Step> {
+    pub(crate) fn schedule(&self) -> Vec<Step> {
         let mut s = Vec::with_capacity(self.layers.len());
         for l in 0..self.layers.len() {
             s.push(Step::Layer(l, 0));
@@ -1270,16 +1427,49 @@ impl Model {
         }
     }
 
-    /// Whether `forward_embd` takes input rows (GENI's pictures): Inkling 2.
+    /// Whether `forward_embd` takes input rows (GENI's pictures): Inkling 2, and Drishti's qwen3 / qwen3moe (Mula,
+    /// the loop included), whose embedding rows enter the blocks as they are (no scale, no token norm).
     pub fn takes_rows(&self) -> bool {
-        self.ink.is_some()
+        self.ink.is_some() || self.hc == 0 && matches!(self.arch.as_str(), "qwen3" | "qwen3moe") || self.arch == "qwen4exp"
     }
 
-    /// One input row (an image row from the encoder, `n_embd` wide) through the model in place of a token: it skips
-    /// the token norm, as llama.cpp's inkling2 graph does for embeddings (`if (ubatch.token)`).
+    /// The token a qwen4exp picture's cells carry in the prompt and hash as in the per-layer embedding
+    /// (ple.image_token_id), when the file names it.
+    pub fn image_token(&self) -> Option<u32> {
+        self.layers.iter().find_map(|l| l.ple.as_ref()).filter(|p| p.has_image).map(|p| p.image as u32)
+    }
+
+    /// The per-layer embedding's stand-in token for a picture's cell (EOS without ple.image_token_id, as llama.cpp).
+    fn ple_image(&self) -> u32 {
+        self.layers.iter().find_map(|l| l.ple.as_ref()).map_or(0, |p| p.image as u32)
+    }
+
+    /// Several input rows (a picture's run of cells) through a qwen4exp at once, as `forward_embd` row by row computes
+    /// them: -> the logits after the last.
+    pub fn forward_embd_batch(&self, st: &mut State, rows: Vec<Vec<f32>>) -> Vec<f32> {
+        if self.hc == 0 {
+            let mut logits = vec![];
+            for r in rows {
+                logits = self.forward_embd(st, r);
+            }
+            return logits;
+        }
+        let toks = vec![self.ple_image(); rows.len()];
+        self.forward_hc_batch(st, rows, &toks, false).pop().expect("a row")
+    }
+
+    /// One input row (an image row from the encoder, `n_embd` wide) through the model in place of a token: Inkling's
+    /// skips the token norm, as llama.cpp's inkling2 graph does for embeddings (`if (ubatch.token)`); a qwen3's goes
+    /// where the token's embedding row would, at the next position (Drishti's projector rows).
     pub fn forward_embd(&self, st: &mut State, row: Vec<f32>) -> Vec<f32> {
-        let ink = self.ink.as_ref().expect("forward_embd: a model that takes rows");
-        debug_assert_eq!(row.len(), self.n_embd);
+        assert!(self.takes_rows(), "forward_embd: a model that takes rows");
+        assert_eq!(row.len(), self.n_embd, "an input row is n_embd wide");
+        if self.hc > 0 {
+            // qwen4exp: the row starts the hyper-connection streams where the token's embedding would, and the
+            // per-layer embedding hashes the cell as ple.image_token_id (llama.cpp's qwen4exp PLE input, Strata's ids)
+            return self.forward_hc(st, row, self.ple_image());
+        }
+        let Some(ink) = self.ink.as_ref() else { return self.forward_x(st, row) };
         let logits = ink.forward(self, &mut st.ink, st.pos, row);
         st.pos += 1;
         logits
@@ -1293,9 +1483,14 @@ impl Model {
             return logits;
         }
         if self.hc > 0 {
-            return self.forward_hc(st, token);
+            return self.forward_hc(st, self.embd.row(token as usize), token);
         }
-        let mut x = self.embd.row(token as usize);
+        self.forward_x(st, self.embd.row(token as usize))
+    }
+
+    /// An input row (a token's embedding, or a picture's row) through the blocks at the next position.
+    fn forward_x(&self, st: &mut State, x: Vec<f32>) -> Vec<f32> {
+        let mut x = x;
         // AM2_DEBUG_LAYERS=1: a checksum of the hidden state after each block, to compare devices (CPU vs a GPU)
         let dbg = std::env::var_os("AM2_DEBUG_LAYERS").is_some();
         let n_layers = self.layers.len();
@@ -1379,7 +1574,8 @@ impl Model {
             return outs;
         }
         if self.hc > 0 {
-            return self.forward_hc_batch(st, tokens, all);
+            let xs = tokens.iter().map(|&t| self.embd.row(t as usize)).collect();
+            return self.forward_hc_batch(st, xs, tokens, all);
         }
         let base = st.pos;
         let mut xs: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embd.row(t as usize)).collect();
@@ -1448,9 +1644,10 @@ impl Model {
     }
 
     /// The same with hyper-connections: the residual is `hc` streams, mixed down for each block and given its output
-    /// by per-stream weights.
-    fn forward_hc(&self, st: &mut State, token: u32) -> Vec<f32> {
-        let mut res = self.embd.row(token as usize).repeat(self.hc);
+    /// by per-stream weights. `x` is the input row (the token's embedding, or a picture's row), `token` what the
+    /// per-layer embedding hashes the cell as.
+    fn forward_hc(&self, st: &mut State, x: Vec<f32>, token: u32) -> Vec<f32> {
+        let mut res = x.repeat(self.hc);
         for (l, layer) in self.layers.iter().enumerate() {
             let [before_attn, before_ffn] = layer.hc.as_ref().expect("hc layer");
             if let Some(p) = &layer.ple {
@@ -1477,10 +1674,12 @@ impl Model {
     /// A prompt chunk with hyper-connections: what `forward_hc` computes token by token, with the mixer's projections
     /// (GDN or attention) and the MoE batched across the chunk. The stream mixers and the per-layer embedding stay per
     /// token; the embedding reads the tokens before it, so `st.prev` grows token by token there and is reset after.
-    fn forward_hc_batch(&self, st: &mut State, tokens: &[u32], all: bool) -> Vec<Vec<f32>> {
+    /// `xs` are the input rows, `tokens` what the per-layer embedding hashes each cell as.
+    fn forward_hc_batch(&self, st: &mut State, xs: Vec<Vec<f32>>, tokens: &[u32], all: bool) -> Vec<Vec<f32>> {
+        debug_assert_eq!(xs.len(), tokens.len());
         let base = st.pos;
         let n0 = st.prev.len();
-        let mut res: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embd.row(t as usize).repeat(self.hc)).collect();
+        let mut res: Vec<Vec<f32>> = xs.iter().map(|x| x.repeat(self.hc)).collect();
         for (l, layer) in self.layers.iter().enumerate() {
             let [before_attn, before_ffn] = layer.hc.as_ref().expect("hc layer");
             if let Some(p) = &layer.ple {
@@ -1625,6 +1824,9 @@ impl Model {
     fn qsa_cells(&self, slot: usize, q: &Qsa, h: &[f32], st: &mut State) -> Option<Vec<usize>> {
         let rope = self.rope.as_ref().expect("rope");
         let (pos, r, dim) = (st.pos, q.r, q.dim);
+        // the blocks count cells; the rotations take the cells' rotary positions (a block at its first member's, as
+        // llama.cpp's new_pool_pos)
+        let (q_rp, k_rp) = (crate::mrope::pos_of(&st.mrope, pos), crate::mrope::pos_of(&st.mrope, (pos + 1).saturating_sub(r)));
         let mut raw = q.k.mul(h);
         f16_round(&mut raw);
         let (open, done) = st.idx.entry(slot).or_default();
@@ -1635,7 +1837,7 @@ impl Model {
             open.chunks(dim).for_each(|k| mean.iter_mut().zip(k).for_each(|(m, v)| *m += v));
             mean.iter_mut().for_each(|v| *v /= r as f32);
             let mut key = rms_norm(&mean, &q.k_norm, self.eps);
-            rope.apply(&mut key, pos + 1 - r);
+            rope.apply_at(&mut key, k_rp);
             done.extend_from_slice(&key);
             open.clear();
         }
@@ -1647,7 +1849,7 @@ impl Model {
         qv.chunks_mut(dim).for_each(|c| {
             let n = rms_norm(c, &q.q_norm, self.eps);
             c.copy_from_slice(&n);
-            rope.apply(c, pos);
+            rope.apply_at(c, q_rp);
         });
         let blocks = done.len() / dim;
         let scores: Vec<f32> = done.par_chunks(dim).map(|k| qv.chunks(dim).map(|qh| dot(k, qh).max(0.0)).sum()).collect();
@@ -1844,39 +2046,39 @@ impl Model {
             kv.chunks_mut(hd).for_each(|k| k.copy_from_slice(&rms_norm(k, w, eps)));
         }
         if a.rope {
+            // the cell's rotary position: the cell index, or a picture request's M-RoPE (t, h, w)
             let rope = self.rope.as_ref().expect("rope");
-            qv.chunks_mut(hd).for_each(|q| rope.apply(q, pos));
-            kv.chunks_mut(hd).for_each(|k| rope.apply(k, pos));
+            let rp = crate::mrope::pos_of(&st.mrope, pos);
+            qv.chunks_mut(hd).for_each(|q| rope.apply_at(q, rp));
+            kv.chunks_mut(hd).for_each(|k| rope.apply_at(k, rp));
         }
         let ts = self.temp_scale(pos);
         if ts != 1.0 {
             qv.iter_mut().for_each(|v| *v *= ts);
         }
-        // the cache holds f16 values (llama.cpp's default cache type: half the memory of f32)
-        f16_round(&mut kv);
-        f16_round(&mut vv);
-        let cache = st.kv.entry(slot).or_default();
-        cache.0.extend_from_slice(&kv);
-        cache.1.extend_from_slice(&vv);
-        let (kc, vc) = (&cache.0, &cache.1);
+        // the cache (kvcache.rs): f16 by default, llama.cpp's cache type; a sliding layer keeps its window
         let n_kv = a.n_kv;
-        let n = kc.len() / (n_kv * hd);
+        let (ty, window) = (self.kv_type, a.window);
+        let cache = st.kvs.entry(slot).or_insert_with(|| (KvStore::new(ty, hd, n_kv, window), KvStore::new(ty, hd, n_kv, window)));
+        cache.0.push(&kv);
+        cache.1.push(&vv);
+        let (kc, vc) = (&cache.0, &cache.1);
+        let (lo, n) = (kc.first_visible(), kc.end());
         let scale = 1.0 / (hd as f32).sqrt();
         let group = a.n_head / n_kv;
         let mut att = vec![0f32; a.n_head * hd];
         att.par_chunks_mut(hd).enumerate().for_each(|(hh, oh)| {
             let kh = hh / group;
             let qh = &qv[hh * hd..(hh + 1) * hd];
-            let score = |t: usize| dot(qh, &kc[(t * n_kv + kh) * hd..(t * n_kv + kh + 1) * hd]) * scale;
+            let score = |t: usize| kc.dot(t, kh, qh) * scale;
             let mut scores: Vec<f32> = match &top {
                 Some(cells) => cells.iter().map(|&t| score(t)).collect(),
-                None => (0..n).map(score).collect(),
+                None => (lo..n).map(score).collect(),
             };
             softmax(&mut scores);
             for (i, p) in scores.iter().enumerate() {
-                let t = top.as_ref().map_or(i, |c| c[i]);
-                let vt = &vc[(t * n_kv + kh) * hd..(t * n_kv + kh + 1) * hd];
-                oh.iter_mut().zip(vt).for_each(|(o, v)| *o += p * v);
+                let t = top.as_ref().map_or(lo + i, |c| c[i]);
+                vc.axpy(t, kh, *p, oh);
             }
         });
         if let Some(g) = &gate {
@@ -2065,7 +2267,7 @@ impl Model {
     }
 
     /// Asks for these experts' pages all at once (when `prefetch` is on), so the ones on disk load in parallel.
-    fn prefetch_experts(&self, m: &Moe, experts: impl Iterator<Item = usize>) {
+    pub(crate) fn prefetch_experts(&self, m: &Moe, experts: impl Iterator<Item = usize>) {
         if self.prefetch.load(Ordering::Relaxed) {
             experts.for_each(|e| crate::pack::prefetch_expert(m, e));
         }
@@ -2101,41 +2303,16 @@ impl Model {
             let jobs: Vec<(usize, Vec<&[f32]>)> = far.iter().map(|&e| (e, users[e].iter().map(|&(t, _)| &xs[t][..]).collect())).collect();
             r.start(m.layer, &jobs)
         });
-        // the local experts in two parallel passes (matmul_set): every expert's up and gate on its tokens, then every down;
-        // with many experts and few tokens each (Tiel: 256, 8 chosen) one pass per matrix would mostly wait on joins
+        // the local experts in two parallel passes (experts_here: matmul_set): every expert's up and gate on its tokens,
+        // then every down; with many experts and few tokens each (Tiel: 256, 8 chosen) one pass per matrix would mostly
+        // wait on joins
         let local: Vec<usize> = (0..m.n_expert).filter(|&e| !users[e].is_empty() && !(pending.is_some() && far.contains(&e))).collect();
         let ins: Vec<Vec<Vec<f32>>> = local.iter().map(|&e| users[e].iter().map(|&(t, _)| xs[t].clone()).collect()).collect();
-        let fused = (|| {
-            let mut jobs: Vec<(&QMat, &[Vec<f32>])> = Vec::new();
-            for (&e, x) in local.iter().zip(&ins) {
-                jobs.push((&m.up_exps.0[e], x));
-                if let Some(g) = &m.gate_exps {
-                    jobs.push((&g.0[e], x));
-                }
+        let jobs: Vec<(usize, &[Vec<f32>])> = local.iter().zip(&ins).map(|(&e, x)| (e, &x[..])).collect();
+        for (&e, os) in local.iter().zip(m.experts_here(&jobs)) {
+            for (o, &(t, slot)) in os.into_iter().zip(&users[e]) {
+                outs[t][slot] = o;
             }
-            let mut first = QMat::matmul_set(&jobs)?.into_iter();
-            let mids: Vec<Vec<Vec<f32>>> = local.iter().map(|_| {
-                let mut up = first.next().unwrap();
-                match m.gate_exps.as_ref().map(|_| first.next().unwrap()) {
-                    Some(gv) => for (u, g) in up.iter_mut().zip(&gv) { u.iter_mut().zip(g).for_each(|(u, g)| *u *= act(m.act, *g)); },
-                    None => up.iter_mut().for_each(|u| u.iter_mut().for_each(|v| *v = act(m.act, *v))),
-                }
-                up
-            }).collect();
-            let jobs: Vec<(&QMat, &[Vec<f32>])> = local.iter().zip(&mids).map(|(&e, mid)| (&m.down_exps.0[e], &mid[..])).collect();
-            QMat::matmul_set(&jobs)
-        })();
-        match fused {
-            Some(downs) => for (&e, os) in local.iter().zip(downs) {
-                for (o, &(t, slot)) in os.into_iter().zip(&users[e]) {
-                    outs[t][slot] = o;
-                }
-            },
-            None => for (&e, x) in local.iter().zip(&ins) {
-                for (o, &(t, slot)) in m.expert_local(e, x).into_iter().zip(&users[e]) {
-                    outs[t][slot] = o;
-                }
-            },
         }
         if let (Some(r), Some(p)) = (remote, pending) {
             match r.finish(p, rows) {
@@ -2583,6 +2760,54 @@ mod tests {
     }
     const EXP_SWEEP_HASH: u64 = 0xcf06_e9bd_8437_6dda; // measured on x86-64 Linux; must hold on every machine
 
+    /// A prompt chunk of a MoE model (tokens grouped per expert, each chosen expert's matrices applied once to all the
+    /// tokens that chose it) gives every token's logits exactly as token by token does, with and without the loop.
+    #[test]
+    fn moe_chunk_equals_token_by_token_exactly() {
+        use crate::testgguf::{tmp, Spec};
+        let toks: Vec<u32> = (0..23).map(|i| (i * 37 + 5) % 256).collect();
+        for (name, spec) in [("tiny-qwen3moe", Spec::tiny_qwen3moe()),
+                             ("tiny-qwen3moe-loop", Spec { loop_: Some((1, 3, 2)), seed: 0x5EED_0005, ..Spec::tiny_qwen3moe() })] {
+            let (m, _) = Model::load(&tmp(name, &spec), None).unwrap();
+            let mut st = m.new_state();
+            let one: Vec<Vec<f32>> = toks.iter().map(|&t| m.forward(&mut st, t)).collect();
+            let mut st = m.new_state();
+            let mut chunk = m.forward_batch_all(&mut st, &toks[..16]);
+            chunk.extend(m.forward_batch_all(&mut st, &toks[16..]));
+            assert!(one == chunk, "{name}: a chunk's logits are token by token's, bit for bit");
+        }
+    }
+
+    /// The 56B-A5B shape in miniature: 120 experts per layer, top-5, narrow experts (the Workshop's fine-grained
+    /// export: expert_feed_forward_length below the dense width), with the loop. A chunk equals token by token bit for
+    /// bit; with `--resident-experts` (the page prefetch) and Q4_K experts the same; the routing picks 5 experts.
+    #[test]
+    fn a_120_expert_top_5_moe_runs_with_and_without_the_loop() {
+        use crate::testgguf::{tmp, Spec};
+        let toks: Vec<u32> = (0..19).map(|i| (i * 37 + 5) % 256).collect();
+        let fine = Spec { n_expert: 120, top_k: 5, expert_ffn: 32, n_layer: 3, seed: 0x5EED_0120, ..Spec::tiny_qwen3moe() };
+        for (name, spec) in [("tiny-qwen3moe-120", fine.clone()), ("tiny-qwen3moe-120-loop", Spec { loop_: Some((1, 3, 2)), ..fine.clone() }),
+                             ("tiny-qwen3moe-120-q4k", Spec { ty: "Q4_K", n_embd: 256, n_head: 8, expert_ffn: 256, ffn: 256, ..fine.clone() })] {
+            let (m, _) = Model::load(&tmp(name, &spec), None).unwrap();
+            let e = m.moes().next().unwrap();
+            assert_eq!((e.n_expert, e.top_k), (120, 5));
+            let (chosen, w) = m.route(e, &vec![0.1; e.router.len() / 120]);
+            assert_eq!(chosen.len(), 5);
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5, "{name}: the weights are renormalised");
+            let mut st = m.new_state();
+            let one: Vec<Vec<f32>> = toks.iter().map(|&t| m.forward(&mut st, t)).collect();
+            assert!(one.iter().flatten().all(|x| x.is_finite()));
+            let mut st = m.new_state();
+            let mut chunk = m.forward_batch_all(&mut st, &toks[..11]);
+            chunk.extend(m.forward_batch_all(&mut st, &toks[11..]));
+            assert!(one == chunk, "{name}: a chunk's logits are token by token's, bit for bit");
+            m.prefetch.store(true, Ordering::Relaxed);
+            let mut st = m.new_state();
+            let pre: Vec<Vec<f32>> = toks.iter().map(|&t| m.forward(&mut st, t)).collect();
+            assert!(one == pre, "{name}: the resident-experts tier changes nothing but the pages");
+        }
+    }
+
     /// A rows x cols matrix of `ty` with random bytes and finite f16 scales where the type keeps them.
     fn random_qmat(ty: &str, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64) -> QMat {
         let rb = QMat::row_bytes(ty, cols);
@@ -2711,7 +2936,7 @@ mod tests {
 
     #[test]
     fn rope_pairs() {
-        let r = |neox| Rope { n_dims: 4, base: 10000.0, freq_scale: 1.0, ext_factor: 0.0, attn_factor: 1.0, corr: [0.0, 3.0], neox, factors: None };
+        let r = |neox| Rope { n_dims: 4, base: 10000.0, freq_scale: 1.0, ext_factor: 0.0, attn_factor: 1.0, corr: [0.0, 3.0], neox, factors: None, sections: None };
         let x = [1.0f32, 2.0, 3.0, 4.0];
         let mut a = x;
         r(false).apply(&mut a, 0);
@@ -2724,6 +2949,35 @@ mod tests {
         let mut a = x;
         r(true).apply(&mut a, 1);
         assert!((a[0] - (c - 3.0 * s)).abs() < 1e-6 && (a[2] - (s + 3.0 * c)).abs() < 1e-6);
+    }
+
+    /// qwen4exp's interleaved M-RoPE (64 rotated dims, sections 11/11/10/0): equal axes are the 1-D rope bit for bit;
+    /// otherwise pair i takes axis i % 3 (t, h, w), with that axis' own angle chain.
+    #[test]
+    fn imrope_pairs() {
+        let mut r = Rope { n_dims: 64, base: 10_000_000.0, freq_scale: 1.0, ext_factor: 0.0, attn_factor: 1.0, corr: [0.0, 63.0], neox: true,
+                           factors: None, sections: Some([11, 11, 10, 0]) };
+        for p in [0usize, 1, 7, 4093] {
+            let a = r.table_multi([p; 3]);
+            r.sections = None;
+            assert_eq!(a, r.table(p));
+            r.sections = Some([11, 11, 10, 0]);
+        }
+        let p = [5usize, 9, 13];
+        let m = r.table_multi(p);
+        let axes: Vec<Vec<f32>> = p.iter().map(|&v| r.table(v)).collect();
+        for i in 0..32 {
+            assert_eq!(&m[2 * i..2 * i + 2], &axes[i % 3][2 * i..2 * i + 2], "pair {i}");
+        }
+        // the rotation itself: NEOX halves with those pairs
+        let x: Vec<f32> = (0..64).map(|v| v as f32 * 0.1 + 1.0).collect();
+        let mut y = x.clone();
+        r.apply_at(&mut y, p);
+        for i in 0..32 {
+            let (c, s) = (m[2 * i], m[2 * i + 1]);
+            assert_eq!(y[i], x[i] * c - x[i + 32] * s);
+            assert_eq!(y[i + 32], x[i] * s + x[i + 32] * c);
+        }
     }
 }
 

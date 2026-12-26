@@ -35,6 +35,26 @@ It also carries, ported to Rust (crates/strata-media/src/acestep, parler_hf.rs):
 - The loading of Parler-TTS mini multilingual v1.1 (Apache-2.0, Hugging Face) and Indic Parler-TTS (Apache-2.0,
   AI4Bharat) into candle's Parler model; their weights and Flan-T5's tokenizer (Apache-2.0, Google) are downloaded on
   request.
+- OmniVoice (crates/strata-media/src/omnivoice.rs): the generation (prompt layout, iterative masked decoding with
+  classifier-free guidance, the time-step schedule, the rule-based duration estimate, the voice-design tags) ported to
+  Rust from k2-fsa/OmniVoice (https://github.com/k2-fsa/OmniVoice, Apache-2.0, Copyright 2026 Xiaomi Corp., commit
+  4d5ed0f). Its weights are CC-BY-NC-4.0 (non-commercial) and are not shipped; Prastara marks the model non-commercial
+  and private.
+- Kokoro-82M (crates/strata-media/src/kokoro.rs): ported to Rust from hexgrad/kokoro (https://github.com/hexgrad/kokoro,
+  Apache-2.0, commit dfb907a; StyleTTS 2 and iSTFTNet modules); its weights (hexgrad/Kokoro-82M) are Apache-2.0 and are
+  downloaded on request. The English G2P (kokoro_g2p.rs) follows misaki's lexicon rules and reads misaki's lexicons
+  (https://github.com/hexgrad/misaki, Apache-2.0).
+- Demucs v4 "htdemucs" (crates/strata-media/src/demucs.rs): ported to Rust from facebookresearch/demucs
+  (https://github.com/facebookresearch/demucs, MIT, Copyright (c) Meta Platforms, Inc. and affiliates, commit e976d93);
+  its weights (MIT) are downloaded on request. Vani uses it for vocal isolation before dubbing.
+- Maya 2 Native (maya-research/maya2-native, Apache-2.0, https://github.com/MayaResearch/maya2-native) and its
+  components, downloaded on request for Vani: Qwen3-1.7B-Base (Apache-2.0), SpeechBrain ECAPA-TDNN
+  (speechbrain/spkrec-ecapa-voxceleb, Apache-2.0) and Mimi by Kyutai (https://huggingface.co/kyutai/mimi), licensed
+  CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/): attribution "Mimi codec by Kyutai, CC-BY-4.0".
+- The Higgs Audio v2 audio tokenizer (crates/strata-media/src/higgs_codec.rs): written from the structure of
+  transformers' HiggsAudioV2TokenizerModel, DAC and HuBERT modules (Apache-2.0, The HuggingFace Team). Its weights
+  (bosonai/higgs-audio-v2-tokenizer, Boson AI) are under the Boson Higgs Audio 2 Community License, are not shipped and
+  are used only through OmniVoice.
 
 The coding-agent setup (crates/am2strata/src/agents.rs: `am2strata-run agent` start/setup/reset and `agentrun`,
 Settings › Connect) is modelled on Unsloth's `unsloth start` (https://github.com/unslothai/unsloth, Apache-2.0,
@@ -46,6 +66,27 @@ and `unsloth start` can use it as their endpoint.
 The Workshop's trainer (crates/strata-workshop: model.rs, finetune.rs, profile.rs, soup.rs) is modelled on Soup
 (https://github.com/MakazhanAlpamys/Soup, Apache-2.0, Copyright 2026 Makazhan Alpamys): Soup is the reference for the
 `soup.yaml` config format the trainer imports and for the idea of `profile` (estimate memory and time before training),
-`autopilot` (pick the settings from the model, the data and the machine) and the learning-rate range test. The trainer
-is written from scratch in Rust on candle; no code of Soup is used. Three small example configs written by Soup's own
+`autopilot` (pick the settings from the model, the data and the machine) and the learning-rate range test, and of the
+layer-by-layer training in crates/strata-workshop/src/layer_stream.rs, finetune.rs and profile.rs: layer streaming
+(Soup's `training.stream_layers`: the RAM and disk tiers, the 2-8 device buffers, page-locked memory and prefetch,
+the shard cache, the memory and PCIe arithmetic), LISA (layerwise importance sampling, clearing the optimizer state of
+re-frozen layers) and freezing the bottom layers. The trainer is written from scratch in Rust on candle; no code of
+Soup is used. Three small example configs written by Soup's own
 CLI are kept, unchanged, as test fixtures under crates/strata-workshop/tests/fixtures/soup/ (Apache-2.0).
+
+The skills (crates/strata-skills) adapt the text of, or follow the ideas of, these open-source projects; each licence
+text is kept in crates/strata-skills/licenses/. The code is Prastara's own unless noted.
+- Hallmark (https://github.com/Nutlope/hallmark, at 04977e15), MIT, Copyright (c) 2026 Hallmark contributors: the
+  skill text and some reference files (skills/hallmark/), and the floor rules the design audit checks.
+- Humanizer (https://github.com/blader/humanizer, at a32f2440), MIT, Copyright (c) 2025 Siqi Chen: the skill text
+  (skills/humanizer/) and the pattern numbering the writing-tells lint reports against.
+- Impeccable (https://github.com/pbakaus/impeccable, at fd00b34e), Apache-2.0: the skill text and command references
+  (skills/impeccable/) and its antipattern catalog, copied as data into src/impeccable_registry.rs (changes noted in
+  that file's header); its NOTICE is kept as licenses/impeccable-NOTICE.md.
+- Diagram Design (https://github.com/cathrynlavery/diagram-design, at 8a6398c9), MIT, Copyright (c) 2025 Cathryn
+  Lavery: the skill text, its style guide and layout references (skills/diagram-design/) and the default skin the
+  diagram renderer uses.
+- last30days (https://github.com/mvanhorn/last30days-skill, at f9dadcaf), MIT, Copyright (c) 2026 Matt Van Horn: the
+  idea of the last-30-days research skill (text and code here are Prastara's own).
+- Scrapling (https://github.com/D4Vinci/Scrapling, at 6c61f60f), BSD-3-Clause, Copyright (c) 2024 Karim Shoair: the
+  ideas of selector extraction, Markdown output and adaptive element re-finding on the fetch path (no code copied).

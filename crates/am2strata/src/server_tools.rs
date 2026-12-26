@@ -1,7 +1,7 @@
 //! The tools this server runs itself, for every API (OpenAI chat, Anthropic messages, Responses): the config's MCP
 //! servers (`"strata_mcp": true`, this server's own page only), the memory tools (a request with memory, when the
 //! settings allow them), the media tools (`"strata_media": true`), web search (`"strata_web": true`) and asking an expert
-//! (`"strata_experts": true` or a profile with "experts"), or, with no flag at all, the sets of the key's client profile
+//! (`"strata_experts": true` or a profile with "experts"), the skills (`"strata_skills"`: a name, a list or true; skill_tools.rs), or, with no flag at all, the sets of the key's client profile
 //! (clients.rs; `x-strata-tools` narrows them for one request).
 //! They are added to the request's tool list;
 //! the model's calls to them are run in run::start_mcp's loop and the rest of the turn goes on. The request's own
@@ -211,6 +211,23 @@ pub async fn offer(s: &AppState, headers: &HeaderMap, req: &Value, prep: &mut Pr
             if !e.is_empty() {
                 let own = own_names(prep);
                 let extra: Vec<Value> = e.tools().into_iter().filter(|t| !own.iter().any(|o| t["name"] == o.as_str())).collect();
+                if !extra.is_empty() {
+                    add(prep, &mut offered, extra);
+                }
+            }
+        }
+    }
+    // skills: instructions attached to the system prompt (by name, or by topic for `true` / a profile with "skills"), and
+    // their tools; the ones that use the web only where web tools are allowed for this request
+    if let Some(sk) = s.mgr.skills.get() {
+        let profile_auto = sk.auto && has("skills") && !crate::skill_tools::asked(req);
+        if (crate::skill_tools::asked(req) || has("skills")) && !structured && !crate::foreign_origin(s, headers) {
+            let names = crate::skill_tools::requested(req, &prep.messages, profile_auto);
+            crate::skill_tools::attach(&mut prep.messages, &names);
+            if !forced {
+                let web = (req.get("strata_web") == Some(&Value::Bool(true)) || has("web")) && s.mgr.web.get().is_some();
+                let own = own_names(prep);
+                let extra: Vec<Value> = sk.chat_tools(web).into_iter().filter(|t| !own.iter().any(|o| t["name"] == o.as_str())).collect();
                 if !extra.is_empty() {
                     add(prep, &mut offered, extra);
                 }

@@ -14,7 +14,11 @@ trap 'rm -rf "$TMP"' EXIT
 curl -fsSL --retry 3 -o "$TMP/p.zip" "$URL"
 got=$( (sha256sum "$TMP/p.zip" 2>/dev/null || shasum -a 256 "$TMP/p.zip") | cut -d' ' -f1)
 [ "$got" = "$SHA" ] || { echo "poppler: checksum $got, expected $SHA" >&2; exit 1; }
-(cd "$TMP" && unzip -q p.zip)
+# unzip is not on every Windows runner image; Windows' own tar.exe (bsdtar) reads zips, and PowerShell 5's
+# Expand-Archive fails on this one
+if command -v unzip >/dev/null; then (cd "$TMP" && unzip -q p.zip)
+elif [ -x /c/Windows/System32/tar.exe ]; then (cd "$TMP" && /c/Windows/System32/tar.exe -xf p.zip)
+else (cd "$TMP" && pwsh -NoProfile -Command "Add-Type -A System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory('p.zip', '.')"); fi
 SRC="$TMP/poppler-$VER"
 mkdir -p "$DEST/poppler/share"
 rm -rf "$DEST/poppler/bin"

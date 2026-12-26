@@ -881,7 +881,7 @@ fn unsloth_start_finds_this_server() {
 
     assert_eq!(s.post("/api/models/unload", &json!({})).0, 200);
     let (_, m) = s.get("/api/inference/loaded-models", true);
-    assert_eq!(m["data"][0]["id"], "mock-a", "the default model: the agent's first request loads it again");
+    assert_eq!(m["data"][0]["id"], "mock-b", "the model last chosen, not the default: the agent's first request loads it again");
 }
 
 /// A one-page PDF with `text` on it (Helvetica), xref offsets computed.
@@ -3179,6 +3179,131 @@ fn video_frames_come_from_the_media_engine_without_ffmpeg() {
     assert_eq!(c, 200, "a chat video becomes frames without ffmpeg: {r}");
 }
 
+/// The `"[mm:ss]"` timestamps of a GENI prompt in order, and the length of each run of picture pads.
+fn video_segments(geni: &str) -> (Vec<String>, Vec<usize>) {
+    let pad = common::tokenizer().token_id("<|image_pad|>").unwrap();
+    let ids = line_ids(geni);
+    let mut runs = Vec::new();
+    for (j, t) in ids.iter().enumerate() {
+        if *t == pad {
+            if j == 0 || ids[j - 1] != pad { runs.push(0); }
+            *runs.last_mut().unwrap() += 1;
+        }
+    }
+    let text = prompt_text(geni);
+    let stamps = text.split('[').skip(1).filter_map(|p| p.split_once(']').map(|(a, _)| a))
+        .filter(|a| a.len() >= 5 && a.as_bytes()[2] == b':').map(|a| format!("[{a}]")).collect();
+    (stamps, runs)
+}
+
+fn mock_video(seconds: u32) -> String {
+    use base64::Engine as _;
+    format!("data:video/mp4;base64,{}", base64::engine::general_purpose::STANDARD.encode(format!("MOCKVIDEO {seconds}")))
+}
+
+/// Part F2: a chat video is one frame a second, each after its timestamp, in order; the engine gets GENI with
+/// rows=stream and the frames are encoded while it reads (the GENI line goes out before the last frame is encoded); the
+/// cap spreads its frames over the whole clip; an engine without geni_stream gets them all encoded first.
+#[test]
+fn a_video_is_read_frame_by_frame_with_timestamps() {
+    let s = Server::start(&[Model::default()], &[ids("A square moves.")], json!({"env": {"AM2_TEST_NO_FFMPEG": "1", "MOCK_ENCODE_MS": "40"}}));
+    let ask = |extra: Value| {
+        let mut req = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What happens in this video?"}, {"type": "video_url", "video_url": {"url": mock_video(6)}}]}],
+            "chat_template_kwargs": {"enable_thinking": false}, "max_tokens": 16});
+        req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        req
+    };
+    let (c, r) = s.post("/v1/chat/completions", &ask(json!({})));
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["choices"][0]["message"]["content"], "A square moves.");
+    let geni = s.gen_lines().into_iter().rfind(|l| l.starts_with("GENI")).expect("a GENI line");
+    assert!(geni.contains(" rows=stream "), "the frames stream to the engine: {}", &geni[..80]);
+    let (stamps, runs) = video_segments(&geni);
+    assert_eq!(stamps, ["[00:00]", "[00:01]", "[00:02]", "[00:03]", "[00:04]", "[00:05]"], "one a second, in order");
+    assert_eq!(runs, vec![4; 6], "six pictures of 4 rows (the mock encoder's)");
+    assert!(prompt_text(&geni).contains("[A video of 6.0 s, as 6 frames in order, one a second"), "{}", prompt_text(&geni));
+    let cmds = s.commands();
+    assert!(cmds.iter().any(|c| c == &format!("ROWS {} 24", 24 * 16)), "every row reached the engine: {cmds:?}");
+    let at_geni = cmds.iter().position(|c| c.starts_with("GENI")).unwrap();
+    let last_enc = cmds.iter().rposition(|c| c.starts_with("VISION ENC")).unwrap();
+    assert!(at_geni < last_enc, "frames were still being encoded while the engine read: {cmds:?}");
+    assert_eq!(cmds.iter().filter(|c| c.starts_with("VISION ENC")).count(), 6, "each frame encoded once");
+
+    // a cap: 4 frames over the whole 10 s clip (one each 2.5 s), not its first 4 seconds
+    let mut req = ask(json!({"video_max_frames": 4}));
+    req["messages"][0]["content"][1]["video_url"]["url"] = json!(mock_video(10));
+    let (c, r) = s.post("/v1/chat/completions", &req);
+    assert_eq!(c, 200, "{r}");
+    let geni = s.gen_lines().into_iter().rfind(|l| l.starts_with("GENI")).unwrap();
+    let (stamps, runs) = video_segments(&geni);
+    assert_eq!(stamps, ["[00:00.0]", "[00:02.5]", "[00:05.0]", "[00:07.5]"], "{geni}");
+    assert_eq!(runs.len(), 4);
+    assert!(prompt_text(&geni).contains("as 4 frames in order, one every 2.5 s (spread to the 4-frame cap)"), "{}", prompt_text(&geni));
+
+    // two a second: tenths in the timestamps
+    let mut req = ask(json!({"video_fps": 2}));
+    req["messages"][0]["content"][1]["video_url"]["url"] = json!(mock_video(2));
+    let (c, _) = s.post("/v1/chat/completions", &req);
+    assert_eq!(c, 200);
+    let geni = s.gen_lines().into_iter().rfind(|l| l.starts_with("GENI")).unwrap();
+    assert_eq!(video_segments(&geni).0, ["[00:00.0]", "[00:00.5]", "[00:01.0]", "[00:01.5]"]);
+    assert!(prompt_text(&geni).contains("as 4 frames in order, 2.0 a second,"), "{}", prompt_text(&geni));
+}
+
+/// An engine without geni_stream (strata-poly): the frames are all encoded first and sent as one file, with the same
+/// timestamps.
+#[test]
+fn a_video_without_streaming_is_encoded_first() {
+    let s = Server::start(&[Model::default()], &[ids("ok")], json!({"env": {"AM2_TEST_NO_FFMPEG": "1", "MOCK_NO_GENI_STREAM": "1"}}));
+    let (c, r) = s.post("/v1/chat/completions", &json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe."}, {"type": "video_url", "video_url": {"url": mock_video(3)}}]}],
+        "chat_template_kwargs": {"enable_thinking": false}, "max_tokens": 8}));
+    assert_eq!(c, 200, "{r}");
+    let geni = s.gen_lines().into_iter().find(|l| l.starts_with("GENI")).unwrap();
+    assert!(!geni.contains("rows=stream") && geni.contains(" img_keys="), "{}", &geni[..80]);
+    let (stamps, runs) = video_segments(&geni);
+    assert_eq!((stamps.len(), runs), (3, vec![4; 3]));
+    let cmds = s.commands();
+    let at_geni = cmds.iter().position(|c| c.starts_with("GENI")).unwrap();
+    assert!(cmds[at_geni..].iter().all(|c| !c.starts_with("VISION ENC")), "all encoded before GENI: {cmds:?}");
+}
+
+/// The token budget: frames x tokens per frame + the text must fit the context with room for the answer. Over it, the
+/// frames are thinned evenly (a lower rate, said in the note); with "video_fit": "error", or when one frame a video is
+/// still too many, a clear 400.
+#[test]
+fn video_frames_are_thinned_to_fit_the_context() {
+    let m = Model { context: 600, ..Model::default() };
+    let s = Server::start(&[m], &[ids("ok")], json!({"env": {"AM2_TEST_NO_FFMPEG": "1", "MOCK_IMAGE_TOKENS": "20"}}));
+    let req = |secs: u32, extra: Value| {
+        let mut r = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Describe."}, {"type": "video_url", "video_url": {"url": mock_video(secs)}}]}],
+            "chat_template_kwargs": {"enable_thinking": false}, "max_tokens": 32});
+        r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        r
+    };
+    // 20 frames x (20 rows + its timestamp) and the system prompt are far over 600
+    let (c, r) = s.post("/v1/chat/completions", &req(20, json!({})));
+    assert_eq!(c, 200, "{r}");
+    let geni = s.gen_lines().into_iter().find(|l| l.starts_with("GENI")).unwrap();
+    let (stamps, runs) = video_segments(&geni);
+    assert!(runs.len() >= 2 && runs.len() < 20 && runs.iter().all(|r| *r == 20), "thinned: {runs:?}");
+    assert_eq!(stamps.len(), runs.len());
+    assert_eq!(stamps[0], "[00:00]");
+    assert!(line_ids(&geni).len() + 32 + 8 <= 600, "it fits: {} ids", line_ids(&geni).len());
+    let text = prompt_text(&geni);
+    assert!(text.contains(&format!("as {} frames", runs.len())) && text.contains("fewer, to fit"), "{text}");
+    // asked not to thin: a 400 that says what to change
+    let (c, r) = s.post("/v1/chat/completions", &req(20, json!({"video_fit": "error"})));
+    assert_eq!(c, 400, "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("over the context of 600") && msg.contains("video_fps"), "{msg}");
+    // even one frame cannot fit beside a big max_tokens
+    let (c, r) = s.post("/v1/chat/completions", &req(5, json!({"max_tokens": 560})));
+    assert_eq!(c, 400, "{r}");
+}
+
 /// The media library (media_files.rs): what the server makes and what it is sent is kept once, by its content, and used
 /// again by id; a client key sees only its own files, the main key all; a file goes when deleted.
 #[test]
@@ -3334,4 +3459,156 @@ fn a_streaming_api_chat_follows_its_video_to_the_end() {
         .timeout(Duration::from_secs(120)).send().unwrap();
     let text = r.text().unwrap();
     assert!(!text.contains("is ready: /v1/media"), "{text}");
+}
+
+/// Cancel from the Monitor (POST /api/queue/{id}/cancel): a waiting chat leaves the queue and is told so; the running
+/// one is stopped where it is and finishes early with what it has.
+#[test]
+fn a_running_chat_can_be_stopped_and_a_waiting_one_cancelled() {
+    let long: Vec<u32> = (0..80).flat_map(|_| ids("word ")).collect();
+    let s = Server::start(&[Model::default()], &[long], json!({"delay_ms": 150}));
+    let chat = |base: String| std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = reqwest::blocking::Client::new().post(format!("{base}/v1/chat/completions")).bearer_auth(common::KEY)
+            .json(&json!({"model": "mock-a", "max_tokens": 200, "messages": [{"role": "user", "content": "go"}]}))
+            .timeout(Duration::from_secs(60)).send().unwrap();
+        let code = r.status().as_u16();
+        (code, r.json::<Value>().unwrap_or(Value::Null), t0.elapsed())
+    });
+    let first = chat(s.base.clone());
+    std::thread::sleep(Duration::from_millis(800));
+    let second = chat(s.base.clone());
+    std::thread::sleep(Duration::from_millis(400));
+    let (_, q) = s.get("/api/queue", true);
+    let running = match q["running"]["id"].as_u64() {
+        Some(r) => r,
+        None => { let (c, j, t) = first.join().unwrap(); panic!("a chat runs: {q}; the first chat: {c} {j} after {t:?}") }
+    };
+    let waiting = q["waiting"][0]["id"].as_u64().expect("a chat waits");
+    let (code, c) = s.post(&format!("/api/queue/{waiting}/cancel"), &json!({}));
+    assert_eq!((code, c["cancelled"].as_str()), (200, Some("waiting")), "{c}");
+    let (code2, j2, _) = second.join().unwrap();
+    assert_ne!(code2, 200, "the cancelled chat is not answered: {j2}");
+    assert!(j2.to_string().contains("cancelled"), "{j2}");
+    let (code, c) = s.post(&format!("/api/queue/{running}/cancel"), &json!({}));
+    assert_eq!((code, c["cancelled"].as_str()), (200, Some("running")), "{c}");
+    let (code1, j1, took) = first.join().unwrap();
+    assert_eq!(code1, 200, "{j1}");
+    assert!(took < Duration::from_secs(8), "stopped early, not after the whole reply (160 tokens at 150 ms): {took:?}");
+    assert_eq!(s.post("/api/queue/999999/cancel", &json!({})).0, 404, "a job that has ended");
+}
+
+/// A master and its worker's media: wait until the master has heard worker `i` (ready, its media kinds read), and
+/// return what it says of it.
+fn worker_seen(master: &Server, i: usize, kind: &str) -> Value {
+    let t0 = Instant::now();
+    loop {
+        let (_, c) = master.get("/api/cluster", true);
+        let w = c["workers"][i].clone();
+        if w["ready"] == true && w["media"].as_array().is_some_and(|m| m.iter().any(|k| k == kind)) {
+            return w;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "the worker was not heard: {c}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn master_of(workers: &[(&str, &Server)], cluster: Value, extra: Value) -> Server {
+    let mut cl = cluster;
+    for (name, w) in workers {
+        cl["workers"][*name] = json!({"url": w.base, "key": KEY});
+    }
+    let m = Model { extra: json!({"cluster": cl}), ..Model::default() };
+    Server::start(&[m], &[ids("x")], extra)
+}
+
+fn song(s: &Server, body: Value) -> (u16, Option<String>, Option<String>, Value) {
+    let r = reqwest::blocking::Client::new().post(format!("{}/v1/audio/music", s.base)).bearer_auth(KEY).json(&body).send().unwrap();
+    let h = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (code, worker, note) = (r.status().as_u16(), h("x-strata-worker"), h("x-strata-note"));
+    let v = if r.headers().get("content-type").is_some_and(|c| c.to_str().unwrap_or("").contains("json")) { r.json().unwrap_or(Value::Null) }
+            else { let b = r.bytes().unwrap(); json!({"bytes": b.len(), "riff": b.starts_with(b"RIFF")}) };
+    (code, worker, note, v)
+}
+
+/// A media job goes to a worker only when it has the memory for it (2026-11-27: a 16 GB Mac with 3.7 GB free was sent
+/// a song and ran out of Metal memory 35 minutes in). The worker says its free memory in the queue the master polls;
+/// one short of the kind's floor is skipped (another worker, else here) with an x-strata-note saying why; the run
+/// config overrides the floors; an older worker that says nothing is sent it as before.
+#[test]
+fn a_worker_short_of_memory_is_not_sent_a_song() {
+    let low = Server::start(&[Model { id: "mock-b", ..Model::default() }], &[ids("x")], json!({"mem_gb": 3.7}));
+    let roomy = Server::start(&[Model { id: "mock-b", ..Model::default() }], &[ids("x")], json!({"mem_gb": 64}));
+    let old = Server::start(&[Model { id: "mock-b", ..Model::default() }], &[ids("x")],
+                            json!({"mem_gb": 3.7, "env": {"AM2_TEST_OLD_WORKER": "1"}}));
+    // the status the master polls carries it
+    let q = low.get("/api/queue", true).1;
+    assert_eq!((q["memory"]["ram_free_gb"].as_f64(), q["memory"]["media_unloads_text"].as_bool()), (Some(3.7), Some(true)), "{q}");
+    assert!(old.get("/api/queue", true).1.get("memory").is_none());
+    let body = json!({"style": "calm piano", "lyrics": "[instrumental]", "duration": 10});
+    // this PC cannot make music (not downloaded) and its only worker is short: kept here, with the reason
+    let m1 = master_of(&[("macm4", &low)], json!({}), json!({"no_music": true}));
+    let w = worker_seen(&m1, 0, "music");
+    assert_eq!(w["memory"]["ram_free_gb"], 3.7, "{w}");
+    let (_, worker, note, v) = song(&m1, body.clone());
+    assert_eq!(worker, None, "{v}");
+    assert_eq!(note.as_deref(), Some("kept local: macm4 has 3.7 GB free, music needs 8 GB"), "{v}");
+    assert!(!low.get("/metrics", true).1["requests"].to_string().contains("\"song\""), "the worker made no song");
+    // two workers: the one with room makes it
+    let m2 = master_of(&[("macm4", &low), ("pc2", &roomy)], json!({}), json!({"no_music": true}));
+    worker_seen(&m2, 0, "music");
+    worker_seen(&m2, 1, "music");
+    let (code, worker, _, v) = song(&m2, body.clone());
+    assert_eq!((code, worker.as_deref(), &v["riff"]), (200, Some("pc2"), &json!(true)), "{v}");
+    // the master's floor for music raised past what pc2 has: kept here too
+    let m3 = master_of(&[("pc2", &roomy)], json!({"media_min_free_gb": {"music": 100}}), json!({"no_music": true}));
+    worker_seen(&m3, 0, "music");
+    let (_, worker, note, _) = song(&m3, body.clone());
+    assert_eq!((worker, note.as_deref()), (None, Some("kept local: pc2 has 64.0 GB free, music needs 100 GB")));
+    // an older worker that does not say its memory: sent it, as before
+    let m4 = master_of(&[("old", &old)], json!({}), json!({"no_music": true}));
+    let w = worker_seen(&m4, 0, "music");
+    assert!(w["memory"].is_null(), "{w}");
+    let (_, worker, note, v) = song(&m4, body);
+    assert_eq!((worker.as_deref(), note), (Some("old"), None), "{v}");
+}
+
+/// A routed song that runs the worker out of memory (Metal's "Insufficient Memory") is said to be the worker's memory,
+/// not a bare 502, and is made here once when this PC can make it ("strata_fallback": false keeps the error).
+#[test]
+fn a_song_that_runs_a_worker_out_of_memory_is_made_here() {
+    let worker = Server::start(&[Model { id: "mock-b", ..Model::default() }], &[ids("x")],
+                               json!({"mem_gb": 64, "env": {"MOCK_MEDIA_OOM": "1"}}));
+    let master = master_of(&[("macm4", &worker)], json!({}), json!({"mem_gb": 64, "media_delay_ms": 2500}));
+    worker_seen(&master, 0, "music");
+    // this PC busy with an image: the song goes to the idle worker
+    let busy = |s: &Server| {
+        let base = s.base.clone();
+        let h = std::thread::spawn(move || reqwest::blocking::Client::new().post(format!("{base}/v1/images/generations")).bearer_auth(KEY)
+            .json(&json!({"prompt": "a lighthouse", "size": "512x512", "steps": 2})).send().unwrap().status().as_u16());
+        let t0 = Instant::now();
+        while s.get("/api/queue", true).1["running"]["kind"] != "media" {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h
+    };
+    let body = json!({"style": "calm piano", "lyrics": "[instrumental]", "duration": 10});
+    let img = busy(&master);
+    let (code, worker_h, note, v) = song(&master, body.clone());
+    assert_eq!(img.join().unwrap(), 200);
+    assert_eq!((code, worker_h, &v["riff"]), (200, None, &json!(true)), "made here: {v}");
+    assert_eq!(note.as_deref(), Some("worker macm4 ran out of memory making music; made here instead"));
+    let rec = std::fs::read_to_string(worker.dir.join("media-record.txt")).unwrap_or_default();
+    assert!(rec.lines().any(|l| l.contains("\"op\":\"song\"")), "the worker was asked first");
+    // "strata_fallback": false: the worker's memory is named, not a bare 502
+    let img = busy(&master);
+    let mut no = body;
+    no["strata_fallback"] = json!(false);
+    let (code, _, note, v) = song(&master, no);
+    img.join().unwrap();
+    assert_eq!((code, v["error"]["type"].as_str()), (503, Some("worker_out_of_memory")), "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("worker macm4 ran out of memory") && msg.contains("Insufficient Memory"), "{msg}");
+    assert_eq!(note.as_deref(), Some("worker macm4 ran out of memory"));
 }

@@ -13,13 +13,19 @@
 
 mod cpu_dot;
 mod cpu_q8;
+mod kvcache;
 mod model;
+mod mrope;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
 mod graph;
+#[cfg(feature = "gpu")]
+mod graph_inkling;
 mod pack;
 mod remote;
+#[cfg(test)]
+mod testgguf;
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
@@ -116,6 +122,48 @@ fn sample(logits: &[f32], s: &mut Sampling) -> u32 {
     idx[p.len() - 1] as u32
 }
 
+/// AM2_PROFILE=1: per request, for the prompt and for the decode, what each token cost on average: wall time, the time
+/// the host waited for a device (reads back; the rest is the CPU's, or the host queueing kernels), host syncs, kernel
+/// launches and bytes each way over the bus. One INFO line per phase:
+///   INFO profile=decode tokens=31 ms_per_token=1.92 wait_ms_per_token=0.80 cpu_ms_per_token=1.12 syncs_per_token=57.0
+///        launches_per_token=210.0 h2d_bytes_per_token=12288 d2h_bytes_per_token=6144
+#[derive(Clone, Copy)]
+struct Prof {
+    t: Instant,
+    #[cfg(feature = "gpu")]
+    g: strata_gpu::stats::Stats,
+}
+
+impl Prof {
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("AM2_PROFILE").is_some())
+    }
+
+    fn now() -> Prof {
+        Prof { t: Instant::now(), #[cfg(feature = "gpu")] g: strata_gpu::stats::snapshot() }
+    }
+
+    /// The INFO line for `tokens` tokens since `self`.
+    fn line(&self, phase: &str, tokens: usize) -> String {
+        let wall = self.t.elapsed().as_secs_f64() * 1e3;
+        let n = tokens.max(1) as f64;
+        #[cfg(feature = "gpu")]
+        let d = strata_gpu::stats::snapshot() - self.g;
+        #[cfg(not(feature = "gpu"))]
+        let d = Stats0::default();
+        let wait = d.wait_ns as f64 / 1e6;
+        format!("INFO profile={phase} tokens={tokens} ms_per_token={:.3} wait_ms_per_token={:.3} cpu_ms_per_token={:.3} syncs_per_token={:.1} \
+                 launches_per_token={:.1} h2d_bytes_per_token={:.0} h2d_copies_per_token={:.1} d2h_bytes_per_token={:.0}",
+                wall / n, wait / n, (wall - wait) / n, d.syncs as f64 / n, d.launches as f64 / n, d.h2d_bytes as f64 / n,
+                d.h2d_copies as f64 / n, d.d2h_bytes as f64 / n)
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+#[derive(Default)]
+struct Stats0 { wait_ns: u64, syncs: u64, launches: u64, h2d_bytes: u64, h2d_copies: u64, d2h_bytes: u64 }
+
 /// Free RAM in bytes (0 when unknown), on Linux, macOS and Windows (strata_pack::sysmem).
 fn mem_available() -> u64 {
     let sys = strata_pack::sysmem::available_mib() * 1024 * 1024;
@@ -178,6 +226,8 @@ fn main() {
     #[allow(unused_mut)]
     let (mut m, from_pack) = model::Model::load(std::path::Path::new(&model_path), pk.as_ref()).unwrap_or_else(|e| fail(e));
     m.loop_passes.store(loop_passes, std::sync::atomic::Ordering::Relaxed);
+    // --kv f16|f32|q8: how the attention caches store keys and values (f16 by default; q8 about a quarter of f32)
+    m.kv_type = arg("--kv").map(|v| kvcache::KvType::parse(&v).unwrap_or_else(|e| fail(e))).unwrap_or_default();
     let n_layers = m.profile_layers();
     // the expert host: this machine lends its memory to a paired master (remote.rs); it serves until stopped
     if let Some(addr) = arg("--serve-experts") {
@@ -241,7 +291,10 @@ fn main() {
     #[cfg(feature = "gpu")]
     if let Some(spec) = arg("--devices") {
         let devs = gpu::parse(&spec).unwrap_or_else(|e| fail(e));
-        let (summary, dense_on_device, experts_on_device) = gpu::place(&mut m, &devs, profile.as_ref()).unwrap_or_else(|e| fail(e));
+        // the device graph's KV cache is kept free on the first device when the graph can run this model (its experts
+        // would otherwise fill the budget first and leave the graph no room)
+        let reserve = if !args.iter().any(|a| a == "--no-graph") && graph_inkling::refusal(&m).is_none() { graph_inkling::kv_need(&m, max_ctx) } else { 0 };
+        let (summary, dense_on_device, experts_on_device) = gpu::place(&mut m, &devs, profile.as_ref(), reserve).unwrap_or_else(|e| fail(e));
         placement = format!("{placement} {summary}");
         // findings item 2: --devices asked the GPU to take weights but nothing landed on it (the device opened and its
         // self-check passed, yet no matrix fit or a kernel was absent). A chat then only keep-alives for minutes. So
@@ -313,7 +366,7 @@ fn main() {
     // after every product (about 6x slower on a Mac M4's Metal); --no-graph keeps that path
     #[cfg(feature = "gpu")]
     let graph = if args.iter().any(|a| a == "--graph") {
-        let g = graph::Graph::new(&m, max_ctx).unwrap_or_else(|e| fail(e));
+        let g = graph_inkling::AnyGraph::new(&m, max_ctx).unwrap_or_else(|e| fail(e));
         placement = format!("{placement} graph=1");
         Some(g)
     } else if args.iter().any(|a| a == "--devices") && !args.iter().any(|a| a == "--no-graph") && std::env::var_os("AM2_DEBUG_LAYERS").is_some() {
@@ -321,8 +374,12 @@ fn main() {
         eprintln!("AM2_DEBUG_LAYERS: matrix by matrix on the device, not the graph, so every layer's checksum is printed");
         None
     } else if args.iter().any(|a| a == "--devices") && !args.iter().any(|a| a == "--no-graph") {
-        match graph::Graph::new(&m, max_ctx) {
-            Ok(g) => { placement = format!("{placement} graph=auto"); Some(g) }
+        match graph_inkling::AnyGraph::new(&m, max_ctx) {
+            Ok(g) => {
+                let (on, all) = g.experts_on();
+                placement = format!("{placement} graph=auto{}", if all > 0 { format!(" graph_experts_on_device={on}/{all}") } else { String::new() });
+                Some(g)
+            }
             Err(why) => { eprintln!("matrix by matrix on the device ({why})"); None }
         }
     } else {
@@ -346,6 +403,19 @@ fn main() {
     let (on_graph, graph_batches) = (graph.is_some(), graph.as_ref().is_some_and(|g| g.batches()));
     #[cfg(not(feature = "gpu"))]
     let (on_graph, graph_batches) = (false, false);
+    // whether a GENI's picture rows can be read where the model runs (the CPU path, or Inkling's graph)
+    #[cfg(feature = "gpu")]
+    let rows_here = graph.as_ref().is_none_or(|g| g.takes_rows());
+    #[cfg(not(feature = "gpu"))]
+    let rows_here = true;
+    // a picture's row in place of its token: on Inkling's graph when it runs there
+    let forward_embd = |st: &mut model::State, row: Vec<f32>| -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = graph.as_ref().filter(|g| g.takes_rows()) {
+            return g.forward_embd(&m, st, row);
+        }
+        m.forward_embd(st, row)
+    };
     let batch: usize = if (m.batchable() && !on_graph) || graph_batches {
         std::env::var("AM2_PROMPT_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(if graph_batches { 128 } else { 32 }).max(1)
     } else {
@@ -366,7 +436,9 @@ fn main() {
         Some(p) => format!(" expert_profile={}", p.ranked.len()),
         None => String::new(),
     };
-    out(&format!("INFO engine=am2strata-hybrid arch={} context={max_ctx} {} placement={placement}{packed}{prof} load_ms={}", m.arch,
+    // geni_stream=1: GENI takes rows=stream (a video's frames read as they are encoded)
+    placement = format!("{placement} kv={}", m.kv_type.name());
+    out(&format!("INFO engine=am2strata-hybrid geni_stream=1 arch={} context={max_ctx} {} placement={placement}{packed}{prof} load_ms={}", m.arch,
                  m.summary(), t0.elapsed().as_millis()));
     let mut last_heat: Vec<u32> = Vec::new();
     out("READY");
@@ -391,7 +463,9 @@ fn main() {
             continue;
         }
         // GENI <max_new> [key=value ...] <embeddings file> <ids>: each `image_pad` id is the next row of the file
-        // (raw f32, n_embd wide, the request's pictures in prompt order: am2strata-vision's rows)
+        // (raw f32, n_embd wide, the request's pictures in prompt order: am2strata-vision's rows). For qwen4exp the file
+        // is strata-vision records (mrope.rs: 'SVE1', n, nx, ny, n_embd, then the rows), whose grids give the cells'
+        // M-RoPE positions; image_pad defaults to the model's ple.image_token_id there.
         let (geni, rest) = match (line.strip_prefix("GEN "), line.strip_prefix("GENI ")) {
             (Some(r), _) => (false, r),
             (_, Some(r)) => (true, r),
@@ -413,10 +487,12 @@ fn main() {
         // drafted tokens per step from prompt lookup (0: off); the CPU path only, where a chunk's logits come back
         let mut lookup: usize = std::env::var("AM2_LOOKUP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut image_pad: Option<u32> = None;
+        let mut stream_rows = false;
         for kv in &parts[1..keys_end] {
             if let Some((k, v)) = kv.split_once('=') {
                 match k {
                     "image_pad" => image_pad = v.parse().ok(),
+                    "rows" => stream_rows = v == "stream",
                     "temperature" => s.temperature = v.parse().unwrap_or(0.0),
                     "top_k" => s.top_k = v.parse().unwrap_or(64),
                     "top_p" => s.top_p = v.parse().unwrap_or(1.0),
@@ -427,19 +503,79 @@ fn main() {
                 }
             }
         }
+        // qwen4exp's pictures: SVE1 records and M-RoPE positions (Strata's vision path)
+        let sve = geni && m.arch == "qwen4exp";
+        if sve && image_pad.is_none() {
+            image_pad = m.image_token();
+        }
         if ids.is_empty() || ids.len() + max_new + 8 > max_ctx {
             out(&format!("ERR the prompt ({} tokens) and {max_new} new tokens do not fit the context of {max_ctx}", ids.len()));
             continue;
         }
-        // the pictures' rows: as many as the prompt has image_pad ids, n_embd wide
+        // the pictures' rows: as many as the prompt has image_pad ids, n_embd wide; with rows=stream the file is
+        // still being written (a video's frames, encoded one by one) and is read as each picture is reached
         let mut rows: Vec<f32> = Vec::new();
-        if geni {
+        let mut stream: Option<RowStream> = None;
+        let mut mpos: Option<mrope::MPos> = None;
+        if sve && stream_rows {
+            out(&format!("ERR GENI: {} takes no rows=stream (its embeddings file is strata-vision records, read whole)", m.arch));
+            continue;
+        }
+        if sve {
+            if !rows_here {
+                out(&format!("ERR GENI: {} takes no image rows on the device graph", m.arch));
+                continue;
+            }
+            let Some(pad) = image_pad else {
+                out("ERR GENI: no image_pad (and the model names no ple.image_token_id)");
+                continue;
+            };
+            let bytes = match std::fs::read(parts[parts.len() - 2]) {
+                Ok(b) => b,
+                Err(e) => {
+                    out(&format!("ERR GENI: the embeddings file could not be read ({e})"));
+                    continue;
+                }
+            };
+            let imgs = match mrope::parse_sve1(&bytes, m.n_embd) {
+                Ok(v) => v,
+                Err(e) => {
+                    out(&format!("ERR GENI: {e}"));
+                    continue;
+                }
+            };
+            let grids: Vec<(usize, usize)> = imgs.iter().map(|i| (i.nx, i.ny)).collect();
+            match mrope::positions(&ids, pad, &grids) {
+                Ok(p) => mpos = Some(p),
+                Err(e) => {
+                    out(&format!("ERR GENI: {e}"));
+                    continue;
+                }
+            }
+            rows = imgs.into_iter().flat_map(|i| i.rows).collect();
+        } else if geni && stream_rows {
             let Some(pad) = image_pad else {
                 out("ERR GENI: no image_pad");
                 continue;
             };
-            if !m.takes_rows() || on_graph {
-                out(&format!("ERR GENI: {} takes no image rows{}", m.arch, if on_graph { " on the device graph" } else { "" }));
+            if !m.takes_rows() || !rows_here {
+                out(&format!("ERR GENI: {} takes no image rows{}", m.arch, if !rows_here { " on the device graph" } else { "" }));
+                continue;
+            }
+            match std::fs::File::open(parts[parts.len() - 2]) {
+                Ok(f) => stream = Some(RowStream { file: f, pending: Vec::new(), want: ids.iter().filter(|&&t| t == pad).count() * m.n_embd }),
+                Err(e) => {
+                    out(&format!("ERR GENI: the embeddings file could not be read ({e})"));
+                    continue;
+                }
+            }
+        } else if geni {
+            let Some(pad) = image_pad else {
+                out("ERR GENI: no image_pad");
+                continue;
+            };
+            if !m.takes_rows() || !rows_here {
+                out(&format!("ERR GENI: {} takes no image rows{}", m.arch, if !rows_here { " on the device graph" } else { "" }));
                 continue;
             }
             let bytes = match std::fs::read(parts[parts.len() - 2]) {
@@ -462,27 +598,73 @@ fn main() {
         let reused = if !geni && ids.len() > history.len() && ids[..history.len()] == history[..] { history.len() } else { 0 };
         if reused == 0 {
             st = m.new_state();
+            st.mrope = mpos.take();
             history.clear();
         } else {
             out(&format!("RESUME {reused}"));
         }
         let tp = Instant::now();
+        let prof_prompt = Prof::now();
         let mut logits = Vec::new();
         let todo = &ids[reused..];
+        // a STOP while the prompt is read ends the request there (a long prompt can take minutes on a slow path):
+        // nothing is generated and DONE says "stop"; the state keeps what was read, and the history says so
+        let mut stopped = false;
+        let mut stop_asked = || matches!(rx.try_recv(), Ok(ref c) if c.trim() == "STOP");
         if let Some(pad) = pad {
             // runs of text in chunks as below, each picture row in place of its pad token
             let (mut i, mut row) = (0usize, 0usize);
+            let mut failed: Option<String> = None;
             while i < todo.len() {
                 if todo[i] == pad {
-                    logits = m.forward_embd(&mut st, rows[row * m.n_embd..(row + 1) * m.n_embd].to_vec());
-                    row += 1;
-                    i += 1;
+                    if let Some(rs) = stream.as_mut() {
+                        // wait for this row: the picture may still be in the encoder
+                        let (t_wait, mut beat) = (Instant::now(), Instant::now());
+                        let limit = std::env::var("AM2_ROWS_WAIT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(600u64);
+                        loop {
+                            match rs.fill(&mut rows, (row + 1) * m.n_embd) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(e) => { failed = Some(format!("the embeddings file could not be read ({e})")); break; }
+                            }
+                            if stop_asked() { stopped = true; break; }
+                            if t_wait.elapsed().as_secs() >= limit {
+                                failed = Some(format!("picture row {row} did not arrive within {limit} s"));
+                                break;
+                            }
+                            if beat.elapsed().as_millis() >= 1000 {
+                                out(&format!("PP {i} {} {}", ids.len(), tp.elapsed().as_millis()));
+                                beat = Instant::now();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if stopped || failed.is_some() { break; }
+                    }
+                    if sve && stream.is_none() {
+                        // a picture's run of cells in chunks (qwen4exp: the CPU path; the graph does not run it)
+                        let run = todo[i..].iter().take_while(|&&t| t == pad).count().min(batch.max(1));
+                        let chunk: Vec<Vec<f32>> = (row..row + run).map(|r| rows[r * m.n_embd..(r + 1) * m.n_embd].to_vec()).collect();
+                        logits = m.forward_embd_batch(&mut st, chunk);
+                        row += run;
+                        i += run;
+                    } else {
+                        logits = forward_embd(&mut st, rows[row * m.n_embd..(row + 1) * m.n_embd].to_vec());
+                        row += 1;
+                        i += 1;
+                    }
                 } else {
                     let run = todo[i..].iter().take_while(|&&t| t != pad).count().min(batch.max(1));
                     logits = if run > 1 { forward_batch(&mut st, &todo[i..i + run]) } else { forward(&mut st, todo[i]) };
                     i += run;
                 }
                 out(&format!("PP {i} {} {}", ids.len(), tp.elapsed().as_millis()));
+                if stop_asked() { stopped = true; break; }
+            }
+            if let Some(why) = failed {
+                out(&format!("ERR GENI: {why}"));
+                st = m.new_state();
+                history.clear();
+                continue;
             }
             history.extend_from_slice(todo);
         } else if batch > 1 {
@@ -494,6 +676,7 @@ fn main() {
                 history.extend_from_slice(&todo[i..end]);
                 i = end;
                 out(&format!("PP {} {} {}", reused + i, ids.len(), tp.elapsed().as_millis()));
+                if i < todo.len() && stop_asked() { stopped = true; break; }
             }
         } else {
             for (i, &t) in todo.iter().enumerate() {
@@ -502,12 +685,18 @@ fn main() {
                 if (i + 1) % 16 == 0 || i + 1 == todo.len() {
                     out(&format!("PP {} {} {}", reused + i + 1, ids.len(), tp.elapsed().as_millis()));
                 }
+                if i + 1 < todo.len() && stop_asked() { stopped = true; break; }
             }
         }
         let prompt_ms = tp.elapsed().as_millis();
         let force: Option<Vec<u32>> = std::env::var("AM2_DEBUG_FORCE").ok().map(|v| v.split(',').filter_map(|t| t.parse().ok()).collect());
         let td = Instant::now();
-        let (mut n, mut finish) = (0usize, "length");
+        if Prof::on() {
+            out(&prof_prompt.line("prompt", todo.len()));
+        }
+        let prof_decode = Prof::now();
+        let (mut n, mut finish) = (0usize, if stopped { "stop" } else { "length" });
+        let max_new = if stopped { 0 } else { max_new };
         if on_graph || batch <= 1 || force.is_some() {
             lookup = 0;
         }
@@ -535,7 +724,9 @@ fn main() {
                 ix.truncate(5);
                 ix.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
                 let top: Vec<String> = ix.iter().map(|&i| format!("[{i},{:.4}]", logits[i])).collect();
-                eprintln!("{{\"step\":{n},\"top\":[{}]}}", top.join(","));
+                // and every logit's bits hashed (FNV-1a), for bit-exact comparisons between builds
+                let bits = logits.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
+                eprintln!("{{\"step\":{n},\"top\":[{}],\"bits\":\"{bits:016x}\"}}", top.join(","));
             }
             let mut t = match next.take() {
                 Some(t) => t,
@@ -609,6 +800,10 @@ fn main() {
                 break;
             }
         }
+        if Prof::on() {
+            // the first token comes from the prompt's logits: n tokens sampled, n - 1 (or n, after a stop) passes
+            out(&prof_decode.line("decode", n));
+        }
         if lookup > 0 {
             out(&format!("INFO lookup_checks={checks} lookup_drafted={drafted} lookup_accepted={accepted}"));
         }
@@ -636,5 +831,42 @@ fn main() {
         }
         // fields 6 and 7: drafted tokens kept and offered (strata-protocol's drafts_accepted / drafts_offered)
         out(&format!("DONE {n} {} {prompt_ms} {} {finish} {accepted} {drafted} 0 {reused}", ids.len(), td.elapsed().as_millis()));
+    }
+}
+
+/// A GENI embeddings file still being written (`rows=stream`): what has arrived so far, read without blocking.
+struct RowStream {
+    file: std::fs::File,
+    /// bytes of a row value cut by the end of what was written
+    pending: Vec<u8>,
+    /// the floats the whole prompt takes
+    want: usize,
+}
+
+impl RowStream {
+    /// Read what the file has gained into `rows`; true once it holds `need` floats.
+    fn fill(&mut self, rows: &mut Vec<f32>, need: usize) -> std::io::Result<bool> {
+        use std::io::Read;
+        if rows.len() >= need {
+            return Ok(true);
+        }
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            let n = self.file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+            let whole = self.pending.len() / 4 * 4;
+            rows.extend(self.pending[..whole].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            self.pending.drain(..whole);
+            if rows.len() >= need {
+                break;
+            }
+        }
+        if rows.len() > self.want {
+            return Err(std::io::Error::other(format!("{} values written for the {} the prompt's pictures take", rows.len(), self.want)));
+        }
+        Ok(rows.len() >= need)
     }
 }
