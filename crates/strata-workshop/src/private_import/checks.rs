@@ -26,7 +26,7 @@ mod deberta;
 mod names;
 mod ner;
 mod ops;
-#[cfg(test)]
+#[cfg(all(test, unix))] // getrusage
 mod real;
 
 pub use composite::minor_context;

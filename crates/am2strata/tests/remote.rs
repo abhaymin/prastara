@@ -3,6 +3,7 @@
 //! nothing changes; on, every client API reaches both provider APIs, streamed and not, with the server's own tool
 //! loop, the usage counts, the key's permissions and the mix; the provider's key is never in an answer, the log or
 //! the API monitor.
+#![cfg(unix)] // the content gate's stand-in is a shell script
 
 mod common;
 

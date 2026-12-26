@@ -365,6 +365,14 @@ async fn say(s: &AppState, cfg: &Cfg, text: &str, seed: u64) -> Result<Vec<u8>, 
 
 pub type Send = Arc<dyn Fn(Value) + std::marker::Send + Sync>;
 
+/// Stops a spawned task when dropped: an aborted reply (barge-in, stop) takes its speaker with it.
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// One turn: the reply streamed from the model, cut into sentences, each spoken and sent as it is made. Returns the
 /// reply text as far as it went. `spoken` holds the text of the pieces already sent (for an interrupted turn).
 async fn reply(s: AppState, cfg: Cfg, history: Vec<Value>, user: String, turn: u64, t_end: Instant, timings: Arc<Mutex<Value>>,
@@ -399,6 +407,7 @@ async fn reply(s: AppState, cfg: Cfg, history: Vec<Value>, user: String, turn: u
             }
         })
     };
+    let _stop_speaker = AbortOnDrop(sp.abort_handle());
     let r = crate::openai::chat(State(s.clone()), crate::media_jobs::own_key(&s), Json(req)).await;
     let mut text = String::new();
     if !r.status().is_success() {

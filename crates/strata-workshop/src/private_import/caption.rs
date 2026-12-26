@@ -502,7 +502,7 @@ pub fn run(s: &Settings, writer: &dyn Writer, loader: &mut dyn FnMut(CheckKind) 
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // file modes and links
 mod tests {
     //! Synthetic stand-ins only: solid-colour PNGs, invented descriptions, and fake check models that flag a caption
     //! by a stand-in word ("zebra" for the minor check, "statue" for the real-person check), never by content.

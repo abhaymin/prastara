@@ -1155,5 +1155,5 @@ fn card(s: &Settings, st: &State, checks: &BTreeMap<CheckKind, Check>) -> String
     o
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // file modes and links
 mod tests;

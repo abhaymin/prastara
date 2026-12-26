@@ -353,6 +353,7 @@ fn pooled_f16_cache_trains_as_the_uncached_features() {
     assert!(raw.0 != half.0 || dw > 0.0, "the f16 rounding is there (the features are not f16-exact)");
 }
 
+#[cfg(unix)]
 /// A stand-in encoder with am2strata-vision's protocol: for `ENC <picture> <out>` it copies `<picture>.raw` (the
 /// test's raw f32 features) to `<out>`, or answers ERR when there is none.
 fn fake_encoder(dir: &Path) -> PathBuf {
@@ -367,6 +368,7 @@ fn fake_encoder(dir: &Path) -> PathBuf {
 /// hit equals a recompute, byte for byte when recomputed); a second fill finds everything (it resumes); pictures
 /// that cannot be read or encoded are skipped and counted; the first format's raw f32 entries are converted, not
 /// encoded again; another layout never reads these entries. drishti-encode does the same from the command line.
+#[cfg(unix)] // the stand-in encoder is a shell script
 #[test]
 fn a_cache_hit_equals_a_recompute() {
     let (root, _model, enc) = setup("hit");

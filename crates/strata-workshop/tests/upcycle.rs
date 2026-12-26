@@ -424,5 +424,5 @@ fn quantizing_on_several_threads_writes_the_same_bytes() {
         println!("{ty}: {:.0} M values/s on one thread, {:.0} M/s split", v.len() as f64 / t1 / 1e6, v.len() as f64 / tp / 1e6);
     }
     // a matrix the export cannot split by rows is encoded on one thread
-    assert_eq!(encode_par(&v[..1000], "Q8_0", 0), encode(&v[..1000], "Q8_0"));
+    assert_eq!(encode_par(&v[..1024], "Q8_0", 0), encode(&v[..1024], "Q8_0"));
 }

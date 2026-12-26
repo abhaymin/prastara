@@ -135,7 +135,7 @@
       if (!r.ok) { el("sk-r-out").innerHTML = `<p class="msg-warn small">${esc(r.text)}</p>`; return; }
       const d = r.data;
       const item = (i) => `<li><span class="mono small">${esc(i.date || "undated")}</span> · <span class="small">${esc(i.source)}</span>
-        <div><a href="${esc(i.url)}" target="_blank" rel="noopener noreferrer">${esc(i.title || i.url)}</a></div>
+        <div>${/^https?:\/\//i.test(i.url || "") ? `<a href="${esc(i.url)}" target="_blank" rel="noopener noreferrer">${esc(i.title || i.url)}</a>` : `<span>${esc(i.title || i.url || "")}</span>`}</div>
         <div class="small muted">${esc((i.snippet || "").slice(0, 240))}</div></li>`;
       el("sk-r-out").innerHTML = `<p class="small">${esc(d.from)} to ${esc(d.to)}: ${d.items.length} dated items, ${d.undated.length} to check.</p>
         <ul class="sk-items">${d.items.map(item).join("")}</ul>
